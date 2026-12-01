@@ -1,4 +1,6 @@
 use core::ptr::read_volatile;
+use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+
 
 pub static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static PROBE_FAULTED: AtomicBool = AtomicBool::new(false);
@@ -17,5 +19,14 @@ pub fn probe_read_u32(addr: usize) -> Option<u32> {
         None
     } else {
         Some(val)
+    }
+}
+
+pub fn handle_fault() -> bool {
+    if PROBE_ACTIVE.load(Ordering::SeqCst) {
+        PROBE_FAULTED.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
     }
 }

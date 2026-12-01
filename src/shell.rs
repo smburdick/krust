@@ -5,6 +5,7 @@ use crate::exception::*;
 use core::sync::atomic::Ordering;
 use core::ptr::{read_volatile};
 use crate::utils::*;
+use crate::probe::probe_read_u32;
 use core::arch::asm;
 
 const BUF_LEN: usize = 128;
@@ -50,11 +51,12 @@ impl Shell {
                     Some(addr) => {
                         if addr % 4 != 0 {
                             println!("Address {:#010x} is not word-aligned.", addr);
-                            self.escape();
-                            return;
+                        } else {
+                            match probe_read_u32(addr) {
+                                Some(val) => println!("{:#010x}: {:#010x}", addr, val),
+                                None => println!("Bus error at address {:#010x}", addr),
+                            }
                         }
-                        let val = unsafe { read_volatile(addr as *const u32) };
-                        println!("{:#010x}: {:#010x}", addr, val);
                     },
                     _ => {
                         println!("usage: peek <addr>");

@@ -14,6 +14,7 @@ use crate::gic::*;
 use crate::timer::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::println;
+use crate::probe::handle_fault;
 
 pub static GLOBAL_TICK_CTR: AtomicU64 = AtomicU64::new(0);
 
@@ -26,6 +27,10 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) -> () {
             println!("Invalid instruction.");
         }
         0x25 => { // faulty address
+            if handle_fault() {
+                frame.elr += 4;
+                return;
+            }
             let far_el1: u64;
             unsafe {
                 unsafe {

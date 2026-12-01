@@ -13,6 +13,7 @@ mod timer;
 mod ringbuf;
 mod shell;
 mod utils;
+mod probe;
 
 use uart::*;
 use gic::*;
