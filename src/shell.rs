@@ -3,9 +3,8 @@ use core::fmt::Write;
 use crate::println;
 use crate::exception::*;
 use core::sync::atomic::Ordering;
-use core::ptr::{read_volatile};
 use crate::utils::*;
-use crate::probe::probe_read_u32;
+use crate::probe::{probe_read_u32, probe_write_u32};
 use core::arch::asm;
 
 const BUF_LEN: usize = 128;
@@ -46,7 +45,7 @@ impl Shell {
                 }
                 println!("EL{:x}", current_el >> 2);
             },
-            "peek" => {
+            "peek" => { // read <addr>
                 match tokens.next().and_then(parse_hex) {
                     Some(addr) => {
                         if addr % 4 != 0 {
@@ -60,24 +59,36 @@ impl Shell {
                     },
                     _ => {
                         println!("usage: peek <addr>");
-                        self.escape();
-                        return;
                     }
                 }
-            }
+            },
+            "poke" => { // poke <addr> <val>: set memory address <addr> to have <val>
+                match (tokens.next().and_then(parse_hex), tokens.next().and_then(parse_hex).and_then(|v| u32::try_from(v).ok())) {
+                    (Some(addr), Some(val)) => {
+                        match probe_write_u32(addr, val) {
+                            true => {},
+                            false => println!("Bus error at address {:#010x}", addr),
+                        }
+                    }
+                    _ => println!("usage: poke <addr> <val>")
+                }
+            },
             _ => {
                 println!("Unknown command: {}", cmd);
             }
         }
         self.escape();
     }
+
     fn escape(&mut self) {
         self.len = 0;
         self.prompt();
     }
+
     pub fn prompt(&self) {
         write_str("krust> ");
     }
+
     pub fn handle_byte(&mut self, b: u8) {
         match b {
             0x20..=0x7E => { // printable
