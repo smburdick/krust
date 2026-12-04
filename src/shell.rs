@@ -75,6 +75,7 @@ impl Shell {
                 println!("TTBR0_EL1 = {:#018x}", state.ttbr0);
                 println!("MAIR_EL1  = {:#018x}", state.mair);
             },
+            "layout" => crate::layout::layout().print(),
             _ => {
                 println!("Unknown command: {}", cmd);
             }

@@ -15,6 +15,7 @@ mod utils;
 mod probe;
 mod mmu;
 mod board;
+mod layout;
 
 use uart::*;
 use gic::*;

@@ -1,6 +1,8 @@
 
 .section .text.boot // subsequent instructions go in this section
-.global _start // globally visible symbol
+.global _start
+.global _stack_top
+.global _stack_bottom
 
 _start:
     // Clear BSS
