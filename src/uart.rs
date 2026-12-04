@@ -2,8 +2,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::hint::spin_loop;
 use core::fmt::{self, Write};
 use crate::ringbuf::RingBuffer;
-
-const UART_BASE: usize = 0x0900_0000; // QEMU VIRT_UART PL011 device
+use crate::board::UART_BASE;
 
 const UART_DR: *mut u32 = UART_BASE as *mut u32; // data reg
 const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32; // flag reg

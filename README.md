@@ -1,9 +1,12 @@
 ## KRust
 
-This is an exercise in implementing a bare-metal AArch64 kernel in Rust.
+This is an exercise in implementing a bare-metal Coretex-A57 kernel in Rust.
 
 ### Features
 
-* Exception and interrupt handling with timer
+* Exception handling
+* GIC signals/interrupt
 * GIC registers set up
-* Recieve and print keystrokes
+* Interactive shell
+* Address poking (read w/out faulting on bus error)
+* MMU: setup page table

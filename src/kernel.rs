@@ -2,7 +2,6 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::arch::asm;
 
@@ -14,6 +13,8 @@ mod ringbuf;
 mod shell;
 mod utils;
 mod probe;
+mod mmu;
+mod board;
 
 use uart::*;
 use gic::*;
@@ -21,12 +22,11 @@ use timer::*;
 use exception::*;
 use shell::*;
 
-use core::sync::atomic::Ordering;
-
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> () {
 
     write_str("Kernel booted.\n");
+    mmu::init();
 
     unsafe {
         init_cpu_interface();
@@ -65,30 +65,7 @@ pub extern "C" fn kernel_main() -> () {
         while let Some(b) = RX.pop() {
             shell.handle_byte(b);
         }
-        // write_str("Back in kernel main\n");
-        // if !woke {
-        //     write_str("WFI returned\n");
-        //     woke = true;
-        // }
-        // let ticks = GLOBAL_TICK_CTR.load(Ordering::Relaxed);
-        // write_str("Tick: ");
-        // write_hex(ticks as u32);
-        // write_str("\n");
-        // write_str("Timer control: ");
-        // write_hex(read_physical_timer_control() as u32);
-        // write_str("\n");
     }
-
-    // unsafe {
-    //     asm!("msr DAIFSet, #2"); // Mask IRQs
-    //     asm!("msr CNTP_CTL_EL0, xzr"); // Disable physical timer
-    // }
-
-    // loop {
-    //     unsafe {
-    //         asm!("wfi");
-    //     }
-    // }
 
 }
 

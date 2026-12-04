@@ -1,11 +1,12 @@
 use crate::uart::*;
-use core::fmt::Write;
 use crate::println;
 use crate::exception::*;
 use core::sync::atomic::Ordering;
 use crate::utils::*;
 use crate::probe::{probe_read_u32, probe_write_u32};
 use core::arch::asm;
+use crate::mmu::*;
+use crate::read_sysreg;
 
 const BUF_LEN: usize = 128;
 
@@ -36,14 +37,7 @@ impl Shell {
             },
             "el" => {
                 let current_el: u64;
-                unsafe {
-                    asm!(
-                        "mrs {}, CurrentEL",
-                        out(reg) current_el,
-                        options(nomem, nostack, preserves_flags)
-                    );
-                }
-                println!("EL{:x}", current_el >> 2);
+                println!("EL{:x}", read_sysreg!("CurrentEL") >> 2);
             },
             "peek" => { // read <addr>
                 match tokens.next().and_then(parse_hex) {
@@ -52,8 +46,8 @@ impl Shell {
                             println!("Address {:#010x} is not word-aligned.", addr);
                         } else {
                             match probe_read_u32(addr) {
-                                Some(val) => println!("{:#010x}: {:#010x}", addr, val),
-                                None => println!("Bus error at address {:#010x}", addr),
+                                Ok(val) => println!("{:#010x}: {:#010x}", addr, val),
+                                Err(dfsc) => println!("Bus error at address {:#010x} (DFSC {:#04x})", addr, dfsc),
                             }
                         }
                     },
@@ -72,6 +66,14 @@ impl Shell {
                     }
                     _ => println!("usage: poke <addr> <val>")
                 }
+            },
+            "mmu" => {
+                let state = read_state();
+                let bts = |b: bool| if b { "on" } else { "off" };
+                println!("SCTLR_EL1 = {:#018x} MMU={} D-cache={} I-cache={}", state.sctlr, bts(state.mmu_on), bts(state.d_cache_on), bts(state.i_cache_on));
+                println!("TCR_EL1   = {:#018x}", state.tcr);
+                println!("TTBR0_EL1 = {:#018x}", state.ttbr0);
+                println!("MAIR_EL1  = {:#018x}", state.mair);
             },
             _ => {
                 println!("Unknown command: {}", cmd);

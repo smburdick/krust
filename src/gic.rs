@@ -1,5 +1,6 @@
-pub const GICD_BASE: usize = 0x800_0000;
-pub const GICC_BASE: usize = 0x801_0000;
+use core::ptr::{read_volatile, write_volatile};
+use crate::board::{GICC_BASE, GICD_BASE, UART0_IRQ};
+
 pub const GICC_PMR: usize = 0x004;
 pub const GICC_IAR: usize = 0x00C;
 pub const GICC_EOIR: usize = 0x010;
@@ -10,9 +11,6 @@ pub const GICD_ISENABLER: usize = 0x100;
 pub const GICD_IPRIORITYR: usize = 0x400;
 pub const GICD_ITARGETSR: usize = 0x800;
 
-pub const UART0_IRQ: u32 = 33;
-
-use core::ptr::{read_volatile, write_volatile};
 
 pub unsafe fn gicd_write(offset: usize, value: u32) {
     let reg = (GICD_BASE + offset) as *mut u32;

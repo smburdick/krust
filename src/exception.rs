@@ -8,7 +8,6 @@ pub struct ExceptionFrame {
 }
 
 use crate::uart::*;
-use core::fmt::Write;
 use core::arch::asm;
 use crate::gic::*;
 use crate::timer::*;
@@ -27,7 +26,7 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) -> () {
             println!("Invalid instruction.");
         }
         0x25 => { // faulty address
-            if handle_fault() {
+            if handle_fault(frame.esr) {
                 frame.elr += 4;
                 return;
             }
