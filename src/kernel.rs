@@ -23,18 +23,20 @@ use timer::*;
 use exception::*;
 use shell::*;
 
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> () {
 
-    write_str("Kernel booted.\n");
+    println!("Kernel booted.");
     mmu::init();
+    println!("MMU initialized.");
 
     unsafe {
         init_cpu_interface();
         init_distributor();
     }
 
-    write_str("GIC initialized.\n");
+    println!("GIC initialized.");
 
     // Ensure that GICD registers are properly set up
     unsafe {
@@ -45,7 +47,7 @@ pub extern "C" fn kernel_main() -> () {
     }
 
     let freq = timer_frequency();
-    write_str("Arming timer.\n");
+    println!("Arming timer.");
 
     start_physical_timer(freq);
 
