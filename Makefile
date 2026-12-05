@@ -20,6 +20,7 @@ all:
 		-nostdlib \
 		-T src/linker.ld \
 		-Wl,-Map=bin/kernel.map \
+		-Wl,--orphan-handling=warn \
 		bin/boot.o bin/libkernel.a \
 		-o bin/kernel.elf
 

@@ -49,6 +49,27 @@ SECTIONS
     __guard_end = .;
     .stack (NOLOAD) :  { *(.stack) }
 
-    /DISCARD/ : { *(.eh_frame*) }
+    /* Linker-generated dynamic-linking sections. A bare-metal kernel has no
+       loader to process them, so they must stay empty. */
+    .rela.dyn : { *(.rela.*) }
+    .iplt     : { *(.iplt) }
+    .igot.plt : { *(.igot.plt) }
 
+    ASSERT(SIZEOF(.rela.dyn) == 0, "unexpected dynamic relocations")
+    ASSERT(SIZEOF(.iplt)     == 0, "unexpected .iplt entries")
+    ASSERT(SIZEOF(.igot.plt) == 0, "unexpected .igot.plt entries")
+
+    /* Metadata: not loaded into memory (address 0). Kept for objdump/gdb. */
+    .comment        0 : { *(.comment) }
+    .debug_info     0 : { *(.debug_info) }
+    .debug_abbrev   0 : { *(.debug_abbrev) }
+    .debug_aranges  0 : { *(.debug_aranges) }
+    .debug_ranges   0 : { *(.debug_ranges) }
+    .debug_line     0 : { *(.debug_line) }
+    .debug_str      0 : { *(.debug_str) }
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note.GNU-stack)
+    }
 }
