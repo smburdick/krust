@@ -38,9 +38,8 @@ hang:
     wfe // wait for event
     b hang // infinite recursion?
 
-.section .bss // global/static data
-.align 12 // 2^12 byte boundary
-
+.section .stack, "aw", %nobits
+.balign 4096
 _stack_bottom:
     .skip 4096 * 4 // reserve 16 KiB
 _stack_top: // gives us the above data for the stack

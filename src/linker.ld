@@ -28,6 +28,7 @@ SECTIONS
     } :rodata
 
     .data : {
+        . = ALIGN(4096);
         __data_start = .;
         *(.data*)
         . = ALIGN(4096);
@@ -39,6 +40,15 @@ SECTIONS
         __bss_start = .;
         *(.bss*)
         *(COMMON)
+        . = ALIGN(4096);
         __bss_end = .;
     } :data
+
+    __guard_start = .;
+    . += 4096;
+    __guard_end = .;
+    .stack (NOLOAD) :  { *(.stack) }
+
+    /DISCARD/ : { *(.eh_frame*) }
+
 }
