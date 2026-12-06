@@ -26,11 +26,10 @@ tail latency.
     * Address peeking, poking, and translation
     * Memory layout
 * Memory management unit with identity mapping and caches
-
-### In progress:
-
 * Per-section memory permissions (W^X)
 * Stack guard page
+
+### In progress:
 
 ### Planned:
 
