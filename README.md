@@ -2,41 +2,44 @@
 
 **This project is in early development, and should not be used in its current state.**
 
-Fault-tolerant quantum computing requires real-time decoding on a classical
-coprocessor. Software decoders on general-purpose CPUs usually run on Linux,
+Fault-tolerant quantum computers require real-time decoding via classical
+coprocessing. Software decoders on general-purpose CPUs usually run on Linux,
 which adds unpredictable latency (scheduling, interrupts, page faults). Krust
 is a bare-metal AArch64 kernel for measuring how much of a decoder's tail
 latency comes from the OS, and how much a minimal kernel can remove, on
 inexpensive off-the-shelf boards.
 
+**Research question: How much of a quantum decoder's tail latency can a minimal
+bare-metal kernel remove, compared to tuned Linux?**
+
 The target is superconducting architectures, where syndrome rounds arrive
 about every microsecond, so a decoder must keep pace at that rate with bounded
 tail latency.
 
-### Features
+## Features
 
-#### Working:
+### Working:
 
 * Exception handling
 * GICv2 interrupt handling (timer, UART receive)
 * Interactive shell
-    * memory peeking and poking
-    * memory layout and address translation
+    * Address peeking, poking, and translation
+    * Memory layout
 * Memory management unit with identity mapping and caches
 
-#### In progress:
+### In progress:
 
 * Per-section memory permissions (W^X)
 * Stack guard page
 
-#### Planned:
+### Planned:
 
 * Page allocator
 * Dedicated core(s) for decoder
 * Cycle-accurate timing
 * Raspberry Pi 4 port (planned testbed)
 
-### Toolchain
+## Toolchain
 
 Requirements:
 
@@ -47,19 +50,19 @@ Requirements:
 
 Build & run: `make qemu`
 
-### AI usage disclosure
+## AI usage disclosure
 
 This work was conducted with assistance from Claude Code and ChatGPT. Most of
 the code was written by the author.
 
-### License
+## License
 
 Licensed under the Apache License, Version 2.0. See LICENSE.
 
-### References and further reading
+## References and further reading
 
-* Y. Chen et al., "Real-Time Quantum Error Correction System Stack: Architecture, Algorithms, and Engineering Practice," (2026), arXiv:2605.30765.
-* M. Ye, A. Maksymov and N. Delfosse, "Real-Time Decoder for a MegaQuOp Quantum Computer Using a Single CPU," (2026), arXiv:2608.25027.
-* F. Battistel et al., "Real-Time Decoding for Fault-Tolerant Quantum Computing: Progress, Challenges and Outlook," (2023), arXiv:2303.00054.
-* Google Quantum AI and Collaborators, "Quantum error correction below the surface code threshold," Nature (2025), arXiv:2408.13687.
-* O. Higgott and C. Gidney, "Sparse Blossom: correcting a million errors per core second with minimum-weight matching," Quantum 9, 1600 (2025), arXiv:2303.15933.
+* Y. Chen et al., "Real-Time Quantum Error Correction System Stack: Architecture, Algorithms, and Engineering Practice," [arXiv:2605.30765](https://arxiv.org/abs/2605.30765) (2026).
+* M. Ye, A. Maksymov and N. Delfosse, "Real-Time Decoder for a MegaQuOp Quantum Computer Using a Single CPU," [arXiv:2608.25027](https://arxiv.org/abs/2608.25027) (2026).
+* F. Battistel et al., "Real-Time Decoding for Fault-Tolerant Quantum Computing: Progress, Challenges and Outlook," [arXiv:2303.00054](https://arxiv.org/abs/2303.00054) (2023).
+* Google Quantum AI and Collaborators, "Quantum error correction below the surface code threshold," Nature (2025), [arXiv:2408.13687](https://arxiv.org/abs/2408.13687).
+* O. Higgott and C. Gidney, "Sparse Blossom: correcting a million errors per core second with minimum-weight matching," Quantum 9, 1600 (2025) [arXiv:2303.15933](https://arxiv.org/abs/2303.15933).
