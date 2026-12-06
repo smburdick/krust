@@ -12,8 +12,9 @@ use core::arch::asm;
 use crate::gic::*;
 use crate::timer::*;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::println;
+use crate::{println, read_sysreg};
 use crate::probe::handle_fault;
+
 
 pub static GLOBAL_TICK_CTR: AtomicU64 = AtomicU64::new(0);
 
@@ -30,18 +31,14 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) -> () {
                 frame.elr += 4;
                 return;
             }
-            let far_el1: u64;
-            unsafe {
-                unsafe {
-                    asm!(
-                        "mrs {}, FAR_EL1",
-                        out(reg) far_el1,
-                        options(nomem, nostack, preserves_flags)
-                    );
-                }
+            let far_el1: u64 = read_sysreg!("FAR_EL1");
+            let guard = crate::layout::layout().guard;
+            if guard.contains(far_el1 as usize) {
+                println!("Kernel stack overflow.");
+            } else {
+                println!("Faulty address.");
             }
-            println!("Faulty address.");
-            println!("FAR_EL1 = {:#010x}, ELS = {:#010x}, DFSC = {:#05x}", far_el1, frame.elr, frame.esr & 0x3F);
+            println!("FAR_EL1 = {:#010x}, ELR = {:#010x}, DFSC = {:#05x}", far_el1, frame.elr, frame.esr & 0x3F);
         },
         _ => {
             println!("Unexpected exception EC={:#x} ESR={:#x}", ec, frame.esr);

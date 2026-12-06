@@ -17,6 +17,8 @@ extern "C" {
     static _stack_top: u8;
     static __guard_start: u8;
     static __guard_end: u8;
+    static _stack_el1_bottom: u8;
+    static _stack_el1_top: u8;
 }
 
 /// A half-open address range: [start, end).
@@ -42,6 +44,7 @@ pub struct Layout {
     pub bss: Region,
     pub stack: Region,
     pub guard: Region,
+    pub stack_el1: Region,   // exception stack (SP_EL1)
 }
 
 // Taking the address of an extern static needed `unsafe` on older
@@ -73,7 +76,11 @@ pub fn layout() -> Layout {
             guard: Region {
                 start: addr_of!(__guard_start) as usize,
                 end: addr_of!(__guard_end) as usize,
-            }
+            },
+            stack_el1: Region {
+                start: addr_of!(_stack_el1_bottom) as usize,
+                end: addr_of!(_stack_el1_top) as usize,
+            },
         }
     }
 }
@@ -85,8 +92,9 @@ impl Layout {
             (".rodata", self.rodata),
             (".data", self.data),
             (".bss", self.bss),
-            ("stack", self.stack),
             ("guard", self.guard),
+            ("stack", self.stack),
+            ("exc stk", self.stack_el1),
         ];
         for (name, r) in rows {
             println!("{:<8} {:#010x} - {:#010x}  ({:#x} bytes)", name, r.start, r.end, r.size());

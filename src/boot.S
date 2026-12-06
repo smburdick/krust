@@ -3,6 +3,8 @@
 .global _start
 .global _stack_top
 .global _stack_bottom
+.global _stack_el1_top
+.global _stack_el1_bottom
 
 _start:
     // Clear BSS
@@ -17,12 +19,17 @@ clear_bss:
 
 bss_done:
 
+    // Exception stack -> SP_EL1 (hardware switches to it on every exception)
     msr SPSel, #1
     isb
+    ldr x0, =_stack_el1_top
+    mov sp, x0
 
-    // Set up our stack.
-    ldr x0, =_stack_top // load stack top cst into x0
-    mov sp, x0 // set sp = x0
+    // Main stack -> SP_EL0 (kernel_main and everything it calls)
+    msr SPSel, #0
+    isb
+    ldr x0, =_stack_top
+    mov sp, x0
 
     // Setup interrupt vector table
     adrp x0, vectors
@@ -44,6 +51,12 @@ _stack_bottom:
     .skip 4096 * 4 // reserve 16 KiB
 _stack_top: // gives us the above data for the stack
 
+.section .stack_el1, "aw", %nobits
+.balign 4096
+_stack_el1_bottom:
+    .skip 4096 * 2 // reserve 8K
+_stack_el1_top:
+
 .section .text.vectors, "ax"
 .balign 2048
 
@@ -55,9 +68,9 @@ vectors:
     .space 124
 .endm
 
-    // Current EL, using SP_EL0
-    vector_entry default_handler
-    vector_entry default_handler
+    // Current EL, using SP_EL0: normal kernel code (runs on SP_EL0)
+    vector_entry sync_handler
+    vector_entry irq_handler
     vector_entry default_handler
     vector_entry default_handler
 
@@ -101,7 +114,7 @@ sync_handler:
     str x30, [sp, #240]
 
     // Capture exception state
-    add x0, sp, #288
+    mrs x0, SP_EL0          // interrupted code's stack pointer
     str x0, [sp, #248]
     mrs x0, ELR_EL1
     str x0, [sp, #256]
@@ -168,7 +181,7 @@ irq_handler:
     str x30, [sp, #240]
 
     // Capture exception state
-    add x0, sp, #288
+    mrs x0, SP_EL0          // interrupted code's stack pointer
     str x0, [sp, #248]
 
     mrs x0, ELR_EL1
@@ -217,48 +230,3 @@ irq_handler:
 default_handler:
     wfe
     b default_handler
-
-
-// TODO: DRY he exception handlers.
-/**
-
-
-alloc_exception: // (TODO: PROLOGUE)
-    // Allocate exception frame
-    sub sp, sp, #288
-
-    // Save general-purpose registers
-    stp x0, x1, [sp, #0]
-    stp x2, x3, [sp, #16]
-    stp x4, x5, [sp, #32]
-    stp x6, x7, [sp, #48]
-    stp x8, x9, [sp, #64]
-    stp x10, x11, [sp, #80]
-    stp x12, x13, [sp, #96]
-    stp x14, x15, [sp, #112]
-    stp x16, x17, [sp, #128]
-    stp x18, x19, [sp, #144]
-    stp x20, x21, [sp, #160]
-    stp x22, x23, [sp, #176]
-    stp x24, x25, [sp, #192]
-    stp x26, x27, [sp, #208]
-    stp x28, x29, [sp, #224]
-    str x30, [sp, #240]
-
-    // Capture exception state
-    add x0, sp, #288
-    str x0, [sp, #248]
-
-    mrs x0, ELR_EL1
-    str x0, [sp, #256]
-
-    mrs x0, SPSR_EL1
-    str x0, [sp, #264]
-
-    // ESR_EL1 isn't needed for IRQ classification
-    str xzr, [sp, #272]
-
-    // Pass exception frame to Rust
-    mov x0, sp
-
-**/

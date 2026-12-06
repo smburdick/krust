@@ -16,18 +16,20 @@ mod probe;
 mod mmu;
 mod board;
 mod layout;
+mod banner;
 
 use uart::*;
 use gic::*;
 use timer::*;
 use exception::*;
 use shell::*;
+use banner::print_banner;
 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> () {
 
-    println!("Kernel booted.");
+    // println!("Kernel booted.");
     mmu::init();
     println!("MMU initialized.");
 
@@ -46,18 +48,18 @@ pub extern "C" fn kernel_main() -> () {
         assert_eq!((gicd_read_byte(GICD_ITARGETSR + 33) as u32), 0x1);
     }
 
-    let freq = timer_frequency();
-    println!("Arming timer.");
-
-    start_physical_timer(freq);
+    start_physical_timer(timer_frequency());
+    println!("Timer armed.");
 
     unsafe {
         enable_rx_interrupt();
     }
-
     unmask_irq();
+    println!("Enabled interrupts.");
 
-    // let mut woke = false;
+    // print_banner();
+    // println!("\n\n");
+
     let mut shell = Shell::new();
     shell.prompt();
     loop {

@@ -46,7 +46,7 @@ pub(super) const fn build_l1() -> [u64; PAGE_TABLE_LEN] {
 }
 
 pub(super) fn build_tables(l: &Layout) {
-    assert!((l.stack.end as u64) <= RAM_BASE + L2_BLOCK_SIZE, "kernel image exceeds the first 2 MB covered by L3");
+    assert!((l.stack_el1.end as u64) <= RAM_BASE + L2_BLOCK_SIZE, "kernel image exceeds the first 2 MB covered by L3");
     L1_TABLE.set(0, block_desc(DEVICE_BASE, DEVICE));
     L1_TABLE.set(1, table_desc(L2_TABLE.addr()));
     L2_TABLE.set(0, table_desc(L3_TABLE.addr()));

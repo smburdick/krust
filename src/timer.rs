@@ -1,15 +1,8 @@
 use crate::asm;
+use crate::read_sysreg;
 
 pub fn timer_frequency() -> u64 {
-    let frequency: u64;
-    unsafe {
-        asm!(
-            "mrs {0}, CNTFRQ_EL0",
-            out(reg) frequency,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    frequency
+    read_sysreg!("CNTFRQ_EL0")
 }
 
 pub fn start_physical_timer(ticks: u64) {
@@ -48,17 +41,5 @@ pub fn stop_physical_timer() {
 }
 
 pub fn read_physical_timer_control() -> u64 {
-    let val: u64;
-    unsafe {
-        asm!(
-            "mrs {0}, CNTP_CTL_EL0",
-            out(reg) val,
-            options(nomem, nostack)
-        );
-    }
-    val
-}
-
-pub fn handle_irq() {
-    
+    read_sysreg!("CNTP_CTL_EL0")
 }

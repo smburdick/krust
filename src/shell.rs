@@ -93,6 +93,13 @@ impl Shell {
                     _ => println!("usage: at <addr>"),
                 }
             },
+            "overflow" => {
+                fn recurse(depth: u64) -> u64 {
+                    let buf = core::hint::black_box([depth; 64]);   // 512 bytes per frame
+                    recurse(depth + 1) + buf[0]                     // work after the call: no tail-call shortcut
+                }
+                recurse(0);
+            }
             _ => {
                 println!("Unknown command: {}", cmd);
             }

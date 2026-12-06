@@ -48,6 +48,7 @@ SECTIONS
     . += 4096;
     __guard_end = .;
     .stack (NOLOAD) :  { *(.stack) }
+    .stack_el1 (NOLOAD) : { *(.stack_el1) }
 
     /* Linker-generated dynamic-linking sections. A bare-metal kernel has no
        loader to process them, so they must stay empty. */
