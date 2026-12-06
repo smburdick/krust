@@ -76,6 +76,23 @@ impl Shell {
                 println!("MAIR_EL1  = {:#018x}", state.mair);
             },
             "layout" => crate::layout::layout().print(),
+            "at" => { // translate address on demand
+                match tokens.next().and_then(parse_hex) {
+                    Some(addr) => {
+                        let read: Result<Translation, u8> = translate(addr as u64, Access::Read);
+                        let write: Result<Translation, u8> = translate(addr as u64, Access::Write);
+                        let report = |label: &str, res: Result<Translation, u8>| {
+                            match res {
+                                Ok(tr) => println!("{:<5}: PA {:#010x}  attr {:#04x}  sh {:#04b}", label, tr.pa, tr.attr, tr.sh),
+                                Err(status) => println!("{:<5}: fault {:#04x}", label, status),
+                            }
+                        };
+                        report("read", read);
+                        report("write", write);
+                    },
+                    _ => println!("usage: at <addr>"),
+                }
+            },
             _ => {
                 println!("Unknown command: {}", cmd);
             }

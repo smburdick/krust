@@ -30,6 +30,9 @@ impl Region {
     pub fn size(&self) -> usize {
         self.end - self.start
     }
+    pub fn contains(&self, addr: usize) -> bool {
+        self.start <= addr && addr < self.end
+    }
 }
 
 pub struct Layout {

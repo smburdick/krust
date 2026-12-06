@@ -3,9 +3,8 @@ mod table;
 
 use core::arch::asm;
 use crate::read_sysreg;
-use descriptor::{MT_DEVICE, MT_NORMAL};
-use table::{PageTable};
-use crate::mmu::table::{build_l1, PAGE_TABLE_LEN, L1_TABLE};
+use descriptor::{MT_DEVICE, MT_NORMAL, ADDR_MASK};
+use table::{PageTable, build_l1, PAGE_TABLE_LEN, L1_TABLE, build_tables};
 
 const MAIR_DEVICE_NGNRNE: u64 = 0x0;
 const MAIR_NORMAL_WB: u64 = 0xFF;
@@ -50,18 +49,59 @@ pub fn read_state() -> MmuState {
     }
 }
 
+pub struct Translation {
+    pub pa: u64,      // physical address the VA maps to
+    pub attr: u8,     // MAIR attribute byte: 0xFF = Normal WB, 0x00 = Device
+    pub sh: u8,       // shareability: 0b00 non, 0b10 outer, 0b11 inner
+}
+
+pub enum Access { Read, Write }
+
+pub fn translate(va: u64, access: Access) -> Result<Translation, u8>  { // Err = fault status
+    let par: u64;
+    unsafe {
+        match access {
+            // at + isb + mrs in one block: PAR_EL1 is a single shared
+            // register, so nothing may run between writing and reading it.
+            Access::Read => asm!(
+                "at s1e1r, {va}",
+                "isb",
+                "mrs {par}, PAR_EL1",
+                va = in(reg) va,
+                par = out(reg) par,
+                options(nostack),
+            ),
+            Access::Write => asm!(
+                "at s1e1w, {va}",
+                "isb",
+                "mrs {par}, PAR_EL1",
+                va = in(reg) va,
+                par = out(reg) par,
+                options(nostack),
+            ),
+        }
+    }
+    if (par & 0x1) == 0x1 { // failure
+        Err(((par >> 1) & 0x3F) as u8)
+    } else {
+        Ok(Translation {
+            pa: (par & ADDR_MASK) | (va & 0xFFF), // PAR gives the page; offset comes from the VA
+            attr: (par >> 56) as u8,
+            sh: ((par >> 7) & 0b11) as u8
+        })
+    }
+}
+
 pub fn init() {
     unsafe {
-        let t: [u64; PAGE_TABLE_LEN] = build_l1();
-        L1_TABLE.set(0, t[0]);
-        asm!("dsb ishst");
-        L1_TABLE.set(1, t[1]);
+        build_tables(&crate::layout::layout());
+        asm!("dsb ishst"); // table writes complete before the walker can see them
         let mmfr0: u64 = read_sysreg!("ID_AA64MMFR0_EL1");
         let ips = (mmfr0 & 0xF) << 32;
         asm!("msr MAIR_EL1, {}", in(reg) MAIR_VALUE, options(nomem, nostack));
         asm!("msr TCR_EL1, {}", in(reg) TCR_STATIC | ips, options(nomem, nostack));
         // use page tables
-        let table_addr = &L1_TABLE as *const PageTable as u64;
+        let table_addr = L1_TABLE.addr() as u64;  
         asm!(
             "msr TTBR0_EL1, {ttbr}",           // where the walk starts
             "isb",                             // MAIR/TCR/TTBR0 take effect

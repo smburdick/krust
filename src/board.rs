@@ -7,5 +7,6 @@ pub const GICC_BASE: usize = 0x801_0000;
 
 pub const DEVICE_BASE: u64 = 0x0000_0000; // first GB: flash, GIC, UART
 pub const RAM_BASE: u64 = 0x4000_0000;    // second GB: RAM
+pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // 128 MB
 
 pub const UART0_IRQ: u32 = 33;
