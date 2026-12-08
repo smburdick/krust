@@ -1,10 +1,9 @@
-use crate::board::{RAM_BASE, RAM_SIZE, DEVICE_BASE};
+use crate::board::{RAM_BASE, RAM_SIZE, DEVICE_BASE, PAGE_SIZE};
 use super::descriptor::*;
 use core::cell::UnsafeCell;
 use crate::layout::Layout;
 
 pub(super) const PAGE_TABLE_LEN: usize = 512;
-pub(super) const PAGE_SIZE: u64 = 4 * 1024;            // L3 entry
 pub(super) const L2_BLOCK_SIZE: u64 = 2 * 1024 * 1024; // L2 entry
 
 #[repr(C, align(4096))]

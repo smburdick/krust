@@ -1,0 +1,106 @@
+use crate::board::*;
+use core::cell::UnsafeCell;
+use crate::layout::Layout;
+
+const BITMAP_WORDS: usize = (RAM_SIZE / PAGE_SIZE) as usize / 64;
+
+#[repr(C)]
+struct PmmState {
+    bitmap: [u64; BITMAP_WORDS], // Bit index i -> word i / 64, bit i % 64.
+    base: u64, // physical address of page 0 in bitmap
+    pages: usize, // how many pages are tracked
+    free: usize // number of free pages
+}
+
+impl PmmState {
+
+    fn is_set(&self, i: usize) -> bool {
+        (self.bitmap[i / 64] & (1u64 << (i % 64))) != 0
+    }
+
+    fn set(&mut self, i: usize, used: bool) {
+        let word = i / 64;                 // which u64 holds bit i
+        let mask = 1u64 << (i % 64);       // a u64 with only bit (i % 64) set
+        if used {
+            self.bitmap[word] |= mask;     // OR:  force that bit to 1
+        } else {
+            self.bitmap[word] &= !mask;    // AND with the inverted mask: force that bit to 0
+        }
+    }
+}
+
+
+pub struct Pmm(UnsafeCell<PmmState>);
+
+unsafe impl Sync for Pmm {}
+
+pub static PMM: Pmm = Pmm::new();
+
+impl Pmm {
+
+    fn state(&self) -> &mut PmmState {
+        unsafe { &mut *self.0.get() }
+    }
+
+    const fn new() -> Self {
+        Pmm(UnsafeCell::new(PmmState { bitmap: [0; BITMAP_WORDS], base: 0, pages: 0, free: 0 }))
+    }
+
+    // compute range, mark everything free
+    pub fn init(&self, layout: &Layout) {
+        let s = self.state();
+        assert!(s.pages == 0, "pmm initialized twice");
+        let x = layout.stack_el1.end as u64;
+        s.base = (x + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        s.pages = ((RAM_BASE + RAM_SIZE - s.base) / PAGE_SIZE) as usize;
+        assert!(s.pages <= BITMAP_WORDS * 64);
+        s.free = s.pages;
+    }
+
+    // physical addr of first page, or None
+    pub fn alloc_pages(&self, count: usize) -> Option<u64> {
+        let s = self.state();                  // exactly one state() call
+        if count == 0 || count > s.free {      // quick rejects
+            return None;
+        }
+
+        let mut run_start = 0;
+        let mut run_len = 0;
+        for i in 0..s.pages {
+            if s.is_set(i) {
+                // used page breaks the run
+                run_len = 0;
+                run_start = i + 1;
+            } else {
+                run_len += 1;
+                if run_len == count {
+                    for j in run_start..run_start + count {
+                        s.set(j, true);
+                    }
+                    s.free -= count;
+                    let addr = s.base + run_start as u64 * PAGE_SIZE;
+                    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, count * PAGE_SIZE as usize); }
+                    return Some(addr);
+                }
+            }
+        }
+        
+        None
+
+    }
+
+    pub fn free_pages(&self, addr: u64, count: usize) {
+        let s = self.state();
+        // 1. validate
+        
+        // 2. convert addr → index
+        // 3. check every page is currently allocated
+        // 4. clear the bits, update free
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        let s = self.state();
+        (s.pages, s.free)
+    }    
+
+}

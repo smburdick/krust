@@ -17,6 +17,7 @@ mod mmu;
 mod board;
 mod layout;
 mod banner;
+mod pmm;
 
 use uart::*;
 use gic::*;
@@ -25,13 +26,15 @@ use exception::*;
 use shell::*;
 use banner::print_banner;
 
-
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> () {
 
     // println!("Kernel booted.");
     mmu::init();
     println!("MMU initialized.");
+
+    pmm::PMM.init(&layout::layout());
+    println!("PMM initialized.");
 
     unsafe {
         init_cpu_interface();

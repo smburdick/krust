@@ -7,6 +7,7 @@ use crate::probe::{probe_read_u32, probe_write_u32};
 use core::arch::asm;
 use crate::mmu::*;
 use crate::read_sysreg;
+use crate::pmm::PMM;
 
 const BUF_LEN: usize = 128;
 
@@ -99,7 +100,25 @@ impl Shell {
                     recurse(depth + 1) + buf[0]                     // work after the call: no tail-call shortcut
                 }
                 recurse(0);
-            }
+            },
+            "mem" => { // print free/total pages in mb
+                let (pages, free) = PMM.stats();
+                println!("pages: {} free / {} total  ({} / {} MB)", free, pages, free * 4 / 1024, pages * 4 / 1024);
+            },
+            "alloc" => { // alloc <n>: alloc n pages and print address
+                match tokens.next().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) => {
+                        match PMM.alloc_pages(n) {
+                            Some(addr) => println!("allocated {} page(s) at {:#010x}", n, addr),
+                            None       => println!("out of memory (no run of {} free pages)", n),
+                        }
+                    },
+                    _ => println!("usage: alloc <n>"),
+                }              
+            },
+            "free" => { // free <addr> <n>
+
+            },
             _ => {
                 println!("Unknown command: {}", cmd);
             }
