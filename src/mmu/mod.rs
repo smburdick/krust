@@ -27,9 +27,7 @@ const SCTLR_C: u64 = 1 << 2;   // data cache enable
 const SCTLR_I: u64 = 1 << 12;  // instruction cache enable
 
 pub struct MmuState {
-    pub mmu_on: bool,
-    pub d_cache_on: bool,
-    pub i_cache_on: bool,
+    pub flags: SctlrFlags,
     pub sctlr: u64,
     pub tcr: u64,
     pub ttbr0: u64,
@@ -39,9 +37,7 @@ pub struct MmuState {
 pub fn read_state() -> MmuState {
     let sctlr = read_sysreg!("SCTLR_EL1");
     MmuState {
-        mmu_on: sctlr & SCTLR_M != 0,
-        d_cache_on: sctlr & SCTLR_C != 0,
-        i_cache_on: sctlr & SCTLR_I != 0,
+        flags: SctlrFlags::from_raw(sctlr),
         sctlr: sctlr,
         tcr: read_sysreg!("TCR_EL1"),
         ttbr0: read_sysreg!("TTBR0_EL1"),
@@ -96,6 +92,12 @@ pub fn init() {
     unsafe {
         build_tables(&crate::layout::layout());
         asm!("dsb ishst"); // table writes complete before the walker can see them
+    }
+    enable();
+}
+
+pub fn enable() {
+    unsafe {
         let mmfr0: u64 = read_sysreg!("ID_AA64MMFR0_EL1");
         let ips = (mmfr0 & 0xF) << 32;
         asm!("msr MAIR_EL1, {}", in(reg) MAIR_VALUE, options(nomem, nostack));
@@ -117,5 +119,28 @@ pub fn init() {
             tmp = out(reg) _,
             options(nostack),
         );
+    }
+}
+
+pub struct SctlrFlags {
+    pub mmu: bool,
+    pub dcache: bool,
+    pub icache: bool,
+}
+
+impl SctlrFlags {
+    pub fn from_raw(sctlr: u64) -> Self {
+        Self {
+            mmu:    sctlr & SCTLR_M != 0,
+            dcache: sctlr & SCTLR_C != 0,
+            icache: sctlr & SCTLR_I != 0,
+        }
+    }
+}
+
+impl core::fmt::Display for SctlrFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let on = |b: bool| if b { "on" } else { "off" };
+        write!(f, "MMU={} D-cache={} I-cache={}", on(self.mmu), on(self.dcache), on(self.icache))
     }
 }

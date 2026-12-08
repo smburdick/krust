@@ -4,6 +4,13 @@
 
 use core::panic::PanicInfo;
 use core::arch::asm;
+use core::sync::atomic::Ordering;
+use uart::*;
+use gic::*;
+use timer::*;
+use exception::*;
+use shell::*;
+use banner::print_banner;
 
 mod uart;
 mod exception;
@@ -18,13 +25,8 @@ mod board;
 mod layout;
 mod banner;
 mod pmm;
+mod smp;
 
-use uart::*;
-use gic::*;
-use timer::*;
-use exception::*;
-use shell::*;
-use banner::print_banner;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> () {
@@ -32,9 +34,16 @@ pub extern "C" fn kernel_main() -> () {
     // println!("Kernel booted.");
     mmu::init();
     println!("MMU initialized.");
+    let st = mmu::read_state();
+    assert!(st.flags.mmu && st.flags.dcache && st.flags.icache, "MMU/caches not enabled after mmu::init");
 
     pmm::PMM.init(&layout::layout());
     println!("PMM initialized.");
+
+    match smp::start_secondary() {
+        Ok(())  => println!("SMP: core 1 online"),
+        Err(e)  => println!("SMP: {}", e),
+    }
 
     unsafe {
         init_cpu_interface();
@@ -59,6 +68,9 @@ pub extern "C" fn kernel_main() -> () {
     }
     unmask_irq();
     println!("Enabled interrupts.");
+
+    let (major, minor) = crate::smp::psci_version();
+    println!("SMP: using PSCI version {}.{}", major, minor);
 
     // print_banner();
     // println!("\n\n");

@@ -8,6 +8,7 @@ use core::arch::asm;
 use crate::mmu::*;
 use crate::read_sysreg;
 use crate::pmm::PMM;
+use crate::smp;
 
 const BUF_LEN: usize = 128;
 
@@ -71,8 +72,7 @@ impl Shell {
             },
             "mmu" => {
                 let state = read_state();
-                let bts = |b: bool| if b { "on" } else { "off" };
-                println!("SCTLR_EL1 = {:#018x} MMU={} D-cache={} I-cache={}", state.sctlr, bts(state.mmu_on), bts(state.d_cache_on), bts(state.i_cache_on));
+                println!("SCTLR_EL1 = {:#018x} {}", state.sctlr, state.flags);
                 println!("TCR_EL1   = {:#018x}", state.tcr);
                 println!("TTBR0_EL1 = {:#018x}", state.ttbr0);
                 println!("MAIR_EL1  = {:#018x}", state.mair);
@@ -124,6 +124,13 @@ impl Shell {
                         println!("freed {} page(s) at {:#010x}", n, addr);
                     },
                     _ => println!("usage: free <addr> <n>")
+                }
+            },
+            "cores" => {
+                println!("core 0: online (MPIDR {:#010x})", read_sysreg!("MPIDR_EL1"));
+                match smp::core1_info() {
+                    Some((mpidr, sctlr)) => println!("core 1: online (MPIDR {:#010x}) {}", mpidr, SctlrFlags::from_raw(sctlr)),
+                    None => println!("core 1: offline"),
                 }
             },
             _ => {

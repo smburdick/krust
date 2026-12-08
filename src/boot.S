@@ -45,6 +45,34 @@ hang:
     wfe // wait for event
     b hang // infinite recursion?
 
+.global _secondary_start
+_secondary_start:
+    // PSCI CPU_ON delivers our context argument in x0: &SecondaryBoot.
+    // MMU and caches are off; no stack yet. Use registers only.
+
+    // Exception stack -> SP_EL1
+    ldr x1, [x0, #8]            // x1 = exc_stack_top
+    msr SPSel, #1
+    isb
+    mov sp, x1
+
+    // Main stack -> SP_EL0
+    ldr x1, [x0, #0]            // x1 = main_stack_top
+    msr SPSel, #0
+    isb
+    mov sp, x1
+
+    // Same vector table as core 0 (VBAR_EL1 is per-core, so set it here too)
+    adrp x1, vectors
+    add  x1, x1, :lo12:vectors
+    msr VBAR_EL1, x1
+    isb
+
+    bl secondary_main           // Rust; first thing it does is mmu::enable()
+
+1:  wfe                         // park if secondary_main ever returns
+    b 1b
+
 .section .stack, "aw", %nobits
 .balign 4096
 _stack_bottom:

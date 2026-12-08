@@ -22,17 +22,20 @@ tail latency.
 
 * Exception handling
 * GICv2 interrupt handling (timer, UART receive)
-* Interactive shell
-    * Address peeking, poking, and translation
-    * Memory layout
 * Memory management unit with identity mapping and caches
 * Per-section memory permissions (W^X)
 * Stack guard page
 * Page allocator
+* Dedicated core(s) for decoder
+* Shell commands:
+    * Address peeking, poking, and translation
+    * Memory layout
+    * Allocate/free page
+    * SMP info
 
 ### In progress:
 
-* Dedicated core(s) for decoder
+* Locks, core ownership
 
 ### Planned:
 
