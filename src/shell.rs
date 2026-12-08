@@ -24,6 +24,7 @@ impl Shell {
         let line = core::str::from_utf8(&self.buf[..self.len]).unwrap_or("?");
         let mut tokens = line.split_whitespace();
         let Some(cmd) = tokens.next() else { self.escape(); return; };
+        let parse_usize = |s: &str| s.parse::<usize>().ok();
         match cmd {
             "help" => {
                 println!("The available commands are:\n");
@@ -117,7 +118,13 @@ impl Shell {
                 }              
             },
             "free" => { // free <addr> <n>
-
+                match (tokens.next().and_then(parse_hex), tokens.next().and_then(parse_usize)) {
+                    (Some(addr), Some(n)) => {
+                        PMM.free_pages(addr as u64, n);
+                        println!("freed {} page(s) at {:#010x}", n, addr);
+                    },
+                    _ => println!("usage: free <addr> <n>")
+                }
             },
             _ => {
                 println!("Unknown command: {}", cmd);

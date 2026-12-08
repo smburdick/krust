@@ -91,11 +91,16 @@ impl Pmm {
 
     pub fn free_pages(&self, addr: u64, count: usize) {
         let s = self.state();
-        // 1. validate
-        
-        // 2. convert addr → index
-        // 3. check every page is currently allocated
-        // 4. clear the bits, update free
+        assert!(count > 0, "No pages to free.");
+        assert!(addr % PAGE_SIZE == 0, "Page is not aligned");
+        assert!(addr >= s.base, "Address is below managed range.");
+        let start = ((addr - s.base) / PAGE_SIZE) as usize;
+        assert!(start + count <= s.pages, "Invalid index.");
+        for i in start..start + count {
+            assert!(s.is_set(i), "double free or freeing unallocated page");
+        }
+        for i in start..start + count { s.set(i, false); }
+        s.free += count;
     }
 
     pub fn stats(&self) -> (usize, usize) {
