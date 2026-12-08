@@ -28,15 +28,19 @@ tail latency.
 * Memory management unit with identity mapping and caches
 * Per-section memory permissions (W^X)
 * Stack guard page
+* Page allocator
 
 ### In progress:
 
+* Dedicated core(s) for decoder
+
 ### Planned:
 
-* Page allocator
-* Dedicated core(s) for decoder
+* Custom BFS decoder
 * Cycle-accurate timing
-* Raspberry Pi 4 port (planned testbed)
+* Raspberry Pi 4 port
+* Heap allocation
+* C++ stdlib + pymatching port
 
 ## Toolchain
 
@@ -51,8 +55,7 @@ Build & run: `make qemu`
 
 ## AI usage disclosure
 
-This work was conducted with assistance from Claude Code and ChatGPT. Most of
-the code was written by the author.
+This work was conducted with assistance from Claude Code and ChatGPT.
 
 ## License
 
