@@ -1,6 +1,6 @@
 use crate::board::*;
-use core::cell::UnsafeCell;
 use crate::layout::Layout;
+use crate::sync::SpinLock;
 
 const BITMAP_WORDS: usize = (RAM_SIZE / PAGE_SIZE) as usize / 64;
 
@@ -30,25 +30,19 @@ impl PmmState {
 }
 
 
-pub struct Pmm(UnsafeCell<PmmState>);
-
-unsafe impl Sync for Pmm {}
+pub struct Pmm(SpinLock<PmmState>);
 
 pub static PMM: Pmm = Pmm::new();
 
 impl Pmm {
 
-    fn state(&self) -> &mut PmmState {
-        unsafe { &mut *self.0.get() }
-    }
-
     const fn new() -> Self {
-        Pmm(UnsafeCell::new(PmmState { bitmap: [0; BITMAP_WORDS], base: 0, pages: 0, free: 0 }))
+        Pmm(SpinLock::new(PmmState { bitmap: [0; BITMAP_WORDS], base: 0, pages: 0, free: 0 }))
     }
 
     // compute range, mark everything free
     pub fn init(&self, layout: &Layout) {
-        let s = self.state();
+        let mut s = self.0.lock();
         assert!(s.pages == 0, "pmm initialized twice");
         let x = layout.stack_el1.end as u64;
         s.base = (x + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -59,7 +53,7 @@ impl Pmm {
 
     // physical addr of first page, or None
     pub fn alloc_pages(&self, count: usize) -> Option<u64> {
-        let s = self.state();                  // exactly one state() call
+        let mut s = self.0.lock();                  // exactly one state() call
         if count == 0 || count > s.free {      // quick rejects
             return None;
         }
@@ -90,7 +84,7 @@ impl Pmm {
     }
 
     pub fn free_pages(&self, addr: u64, count: usize) {
-        let s = self.state();
+        let mut s = self.0.lock();
         assert!(count > 0, "No pages to free.");
         assert!(addr % PAGE_SIZE == 0, "Page is not aligned");
         assert!(addr >= s.base, "Address is below managed range.");
@@ -104,7 +98,7 @@ impl Pmm {
     }
 
     pub fn stats(&self) -> (usize, usize) {
-        let s = self.state();
+        let mut s = self.0.lock();
         (s.pages, s.free)
     }    
 

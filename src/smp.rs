@@ -1,15 +1,17 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, Ordering};
 use crate::board::{PAGE_SIZE};
 use crate::pmm::PMM;
-use crate::read_sysreg;
+use crate::{read_sysreg, println};
 
 // PSCI function IDs (Arm DEN 0022). The 0xC4... IDs are the 64-bit
 // (SMC64/HVC64) calling convention; 0x84... are 32-bit and take no
 // 64-bit arguments.
 pub const PSCI_VERSION: u32 = 0x8400_0000;
 pub const PSCI_CPU_ON: u32 = 0xC400_0003;
+pub const CMD_PRINT_TEST: u32 = 1;
+
 
 #[repr(C)]
 pub struct SecondaryBoot {
@@ -26,7 +28,8 @@ static SECONDARY_BOOT: BootCell = BootCell(UnsafeCell::new(SecondaryBoot { main_
 static CORE1_ALIVE: AtomicBool = AtomicBool::new(false);
 static CORE1_MPIDR: AtomicU64  = AtomicU64::new(0);
 static CORE1_SCTLR: AtomicU64  = AtomicU64::new(0);
-
+static CORE1_CMD: AtomicU32 = AtomicU32::new(0);   // 0 = nothing to do
+pub static CORE1_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Make a PSCI call through the HVC conduit (QEMU `virt`: method = "hvc").
 ///
@@ -67,7 +70,19 @@ pub extern "C" fn secondary_main() -> ! {
     CORE1_MPIDR.store(read_sysreg!("MPIDR_EL1"), Ordering::Relaxed);
     CORE1_SCTLR.store(read_sysreg!("SCTLR_EL1"), Ordering::Relaxed);
     CORE1_ALIVE.store(true, Ordering::Release);
-    loop { unsafe { core::arch::asm!("wfe"); } }
+    // Test multicore printing
+    loop {
+        unsafe { core::arch::asm!("wfe"); }
+        match CORE1_CMD.swap(0, Ordering::Acquire) {
+            CMD_PRINT_TEST => {
+                for i in 0..20 {
+                    println!("core 1: line {}", i);
+                }
+                CORE1_DONE.store(true, Ordering::Release);
+            }
+            _ => {}   // spurious wakeup or no command: go back to sleep
+        }
+    }
 }
 
 extern "C" {
@@ -112,4 +127,9 @@ pub fn core1_info() -> Option<(u64, u64)> {
         return Some((CORE1_MPIDR.load(Ordering::Relaxed), CORE1_SCTLR.load(Ordering::Relaxed)));
     }
     return None;
+}
+
+pub fn send_core1(cmd: u32) {
+    CORE1_CMD.store(cmd, Ordering::Release);
+    unsafe { core::arch::asm!("sev"); }   // wake cores sleeping in wfe
 }

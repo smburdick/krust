@@ -1,5 +1,5 @@
 use crate::uart::*;
-use crate::println;
+use crate::{print, println};
 use crate::exception::*;
 use core::sync::atomic::Ordering;
 use crate::utils::*;
@@ -9,6 +9,7 @@ use crate::mmu::*;
 use crate::read_sysreg;
 use crate::pmm::PMM;
 use crate::smp;
+use crate::smp::CORE1_DONE;
 
 const BUF_LEN: usize = 128;
 
@@ -133,6 +134,13 @@ impl Shell {
                     None => println!("core 1: offline"),
                 }
             },
+            "smptest" => {
+                crate::smp::send_core1(crate::smp::CMD_PRINT_TEST);
+                for i in 0..20 {
+                    println!("core 0: line {}", i);
+                }
+                while !CORE1_DONE.load(Ordering::Acquire) { core::hint::spin_loop(); }
+            },
             _ => {
                 println!("Unknown command: {}", cmd);
             }
@@ -146,7 +154,7 @@ impl Shell {
     }
 
     pub fn prompt(&self) {
-        write_str("krust> ");
+        print!("krust> ");
     }
 
     pub fn handle_byte(&mut self, b: u8) {
@@ -155,19 +163,19 @@ impl Shell {
                 if self.len < self.buf.len() {
                     self.buf[self.len] = b;
                     self.len += 1;
-                    write_byte(b);
+                    print!("{}", b as char);
                 } else { // too many characters
-                    write_byte(0x07); // bell
+                    print!("\x07"); // bell
                 }
             },
             0x7F | 0x08 => { // backspace
                 if self.len > 0 {
                     self.len -= 1;
-                    write_str("\x08 \x08");
+                    print!("\x08 \x08");
                 }
             },
             b'\r' => { // enter
-                write_str("\r\n");
+                print!("\r\n");
                 self.execute();
             },
             _ => {}

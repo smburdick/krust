@@ -32,10 +32,11 @@ tail latency.
     * Memory layout
     * Allocate/free page
     * SMP info
+* Spin locks
 
 ### In progress:
 
-* Locks, core ownership
+* Job queue
 
 ### Planned:
 
@@ -71,3 +72,4 @@ Licensed under the Apache License, Version 2.0. See LICENSE.
 * F. Battistel et al., "Real-Time Decoding for Fault-Tolerant Quantum Computing: Progress, Challenges and Outlook," [arXiv:2303.00054](https://arxiv.org/abs/2303.00054) (2023).
 * Google Quantum AI and Collaborators, "Quantum error correction below the surface code threshold," Nature (2025), [arXiv:2408.13687](https://arxiv.org/abs/2408.13687).
 * O. Higgott and C. Gidney, "Sparse Blossom: correcting a million errors per core second with minimum-weight matching," Quantum 9, 1600 (2025) [arXiv:2303.15933](https://arxiv.org/abs/2303.15933).
+* F. Petrini, D. J. Kerbyson, and S. Pakin, "The Case of the Missing Supercomputer Performance: Achieving Optimal Performance on the 8,192 Processors of ASCI Q," SC '03, p. 55, 2003.

@@ -3,6 +3,7 @@ use core::hint::spin_loop;
 use core::fmt::{self, Write};
 use crate::ringbuf::RingBuffer;
 use crate::board::UART_BASE;
+use crate::sync::SpinLock;
 
 const UART_DR: *mut u32 = UART_BASE as *mut u32; // data reg
 const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32; // flag reg
@@ -13,19 +14,19 @@ const UARTIMSC: *mut u32 = (UART_BASE + 0x38) as *mut u32;
 const RXIM: u32 = 1 << 4;
 const RXFE: u32 = 1 << 4;
 
+pub static UART_LOCK: SpinLock<()> = SpinLock::new(());
 pub static RX: RingBuffer = RingBuffer::new();
 
 pub struct UartWriter;
 
 impl Write for UartWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_str(s);
+        write_str_raw(s);
         Ok(())
     }
 }
 
-pub fn write_byte(byte: u8) {
-
+fn write_byte_raw(byte: u8) {
     unsafe {
         while read_volatile(UART_FR) & UART_FR_TXFF != 0 {
             spin_loop();
@@ -34,18 +35,9 @@ pub fn write_byte(byte: u8) {
     }
 }
 
-pub fn write_hex(num: u32) {
-    write_str("0x");
-    const HEX: &[u8] = b"0123456789ABCDEF";
-    for i in (0..8).rev() {
-        let nibble = ((num >> (i * 4)) & 0xF) as usize;
-        write_byte(HEX[nibble]);
-    }
-}
-
-pub fn write_str(message: &str) {
+fn write_str_raw(message: &str) {
     for byte in message.bytes() {
-        write_byte(byte);
+        write_byte_raw(byte);
     }
 }
 
@@ -67,6 +59,7 @@ pub unsafe fn try_read_byte() -> Option<u8> {
 macro_rules! print {
     ($($arg:tt)*) => {{
         use core::fmt::Write;
+        let _guard = $crate::uart::UART_LOCK.lock_irqsave();
         let _ = write!($crate::uart::UartWriter, $($arg)*);
     }};
 }
