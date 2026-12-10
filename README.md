@@ -33,16 +33,17 @@ tail latency.
     * Allocate/free page
     * SMP info
 * Spin locks
+* Job queue
 
 ### In progress:
 
-* Job queue
+* Decoding job
 
 ### Planned:
 
 * Custom BFS decoder
 * Cycle-accurate timing
-* Raspberry Pi 4 port
+* Raspberry Pi 4/5 port
 * Heap allocation
 * C++ stdlib + pymatching port
 
