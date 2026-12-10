@@ -1,9 +1,11 @@
 use crate::ringbuf::RingBuffer;
+use crate::println;
 
 #[derive(Clone, Copy)]
 pub enum JobKind {
     Nop,          // do nothing: measures pure queue overhead
     Spin(u32),    // busy-loop n iterations: a known amount of work
+    PrintTest(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -31,5 +33,6 @@ pub fn run(kind: JobKind) {
     match kind {
         JobKind::Nop => {},
         JobKind::Spin(n) => for i in 0..n { core::hint::black_box(i); },
+        JobKind::PrintTest(n) => for i in 0..n { println!("core 1: line {}", i); },
     }
 }

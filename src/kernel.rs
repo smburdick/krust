@@ -28,6 +28,7 @@ mod pmm;
 mod smp;
 mod sync;
 mod jobs;
+mod stats;
 
 
 #[unsafe(no_mangle)]

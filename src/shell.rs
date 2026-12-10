@@ -9,8 +9,9 @@ use crate::mmu::*;
 use crate::read_sysreg;
 use crate::pmm::PMM;
 use crate::smp;
-use crate::jobs::{Job, JobKind, submit, collect};
+use crate::jobs::{Job, JobKind, JobResult, submit, collect};
 use crate::timer::now;
+use crate::stats;
 
 const BUF_LEN: usize = 128;
 
@@ -135,29 +136,56 @@ impl Shell {
                     None => println!("core 1: offline"),
                 }
             },
-            "smptest" => {
-                
-            },
-            "job" => {
-                let job = Job { id: 42, kind: JobKind::Nop };
-                if !submit(job) {
+            "smptest" => { // both cores print at once: exercises the UART lock
+                if !submit(Job { id: 0, kind: JobKind::PrintTest(20) }) {
                     println!("job queue full");
                 } else {
-                    // wait for core 1's answer, with a 1-second timeout
-                    let deadline = now() + read_sysreg!("CNTFRQ_EL0");
-                    loop {
-                        if let Some(r) = collect() {
-                            println!("result: id {} took {} ticks on core 1", r.id, r.end - r.start);
-                            break;
-                        }
-                        if now() > deadline {
-                            println!("no result from core 1 (timeout)");
-                            break;
-                        }
-                        core::hint::spin_loop();
+                    for i in 0..20 {
+                        println!("core 0: line {}", i);
+                    }
+                    // Core 1 posts its result only after its last line, so
+                    // once we have it, core 1 is done and the prompt comes last.
+                    if wait_result().is_none() {
+                        println!("no result from core 1 (timeout)");
                     }
                 }
             },
+            "job" => { // one Nop round trip: checks the job queue end to end
+                if !submit(Job { id: 42, kind: JobKind::Nop }) {
+                    println!("job queue full");
+                } else {
+                    match wait_result() {
+                        Some(r) => println!("result: id {} took {} ticks on core 1", r.id, r.end - r.start),
+                        None => println!("no result from core 1 (timeout)"),
+                    }
+                }
+            },
+            "ping" => {
+                let n: usize;
+                match tokens.next().and_then(parse_usize) {
+                    Some(k) => n = k,
+                    _ => n = 1000,
+                }
+                let mut rtt = stats::RTT.lock();
+                rtt.reset();
+                let mut c1  = stats::ON_CORE1.lock();
+                c1.reset();
+                for i in 0..n {
+                    let mut t0 = now();
+                    submit(Job { id: i as u32, kind: JobKind::Nop });
+                    match wait_result() {
+                        Some(r) => {
+                            let t1 = now();
+                            r.id == i as u32;
+                            rtt.record(t1 - t0);
+                            c1.record(r.end - r.start);
+                        },
+                        _ => {},
+                    }    
+                }
+                rtt.print("round trip");
+                c1.print("on core 1");
+            }
             _ => {
                 println!("Unknown command: {}", cmd);
             }
@@ -197,5 +225,21 @@ impl Shell {
             },
             _ => {}
         }
+    }
+}
+
+/// Wait for the next result from core 1, giving up after one second.
+/// Every submitted job's result must be collected, or a later command
+/// (e.g. ping) will pick up the stale result and see the wrong id.
+fn wait_result() -> Option<JobResult> {
+    let deadline = now() + read_sysreg!("CNTFRQ_EL0");
+    loop {
+        if let Some(r) = collect() {
+            return Some(r);
+        }
+        if now() > deadline {
+            return None;
+        }
+        core::hint::spin_loop();
     }
 }
