@@ -43,3 +43,11 @@ pub fn stop_physical_timer() {
 pub fn read_physical_timer_control() -> u64 {
     read_sysreg!("CNTP_CTL_EL0")
 }
+
+/// Current virtual counter value, for timing. The isb makes sure every
+/// instruction before this point has finished before the counter is read;
+/// without it the CPU may read the counter early and under-measure.
+pub fn now() -> u64 {
+    unsafe { core::arch::asm!("isb", options(nostack)); }
+    read_sysreg!("CNTVCT_EL0")
+}

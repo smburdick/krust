@@ -27,6 +27,7 @@ mod banner;
 mod pmm;
 mod smp;
 mod sync;
+mod jobs;
 
 
 #[unsafe(no_mangle)]

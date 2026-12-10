@@ -15,7 +15,7 @@ const RXIM: u32 = 1 << 4;
 const RXFE: u32 = 1 << 4;
 
 pub static UART_LOCK: SpinLock<()> = SpinLock::new(());
-pub static RX: RingBuffer = RingBuffer::new();
+pub static RX: RingBuffer<u8, 256> = RingBuffer::new();
 
 pub struct UartWriter;
 

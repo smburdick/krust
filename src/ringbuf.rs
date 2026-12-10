@@ -1,65 +1,61 @@
-use core::sync::atomic::*;
-use core::cell::*;
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-const BUF_LEN: usize = 256;
-
-struct ByteBuffer {
-    data: UnsafeCell<[u8; BUF_LEN]>
+/// Lock-free single-producer / single-consumer ring buffer of N elements.
+///
+/// Exactly one context may call `push` and exactly one may call `pop`.
+/// `head` is written only by the producer, `tail` only by the consumer;
+/// both grow without wrapping and are reduced mod N to find a slot.
+pub struct RingBuffer<T: Copy, const N: usize> {
+    // Slots start uninitialized: for a generic T there is no "zero" value to
+    // fill them with in a const fn. A slot is only read after push wrote it.
+    data: UnsafeCell<MaybeUninit<[T; N]>>,
+    head: AtomicUsize, // next slot to write (producer)
+    tail: AtomicUsize, // next slot to read (consumer)
 }
 
-impl ByteBuffer {
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
     pub const fn new() -> Self {
-        Self { data: UnsafeCell::new([0; BUF_LEN]) }
+        Self {
+            data: UnsafeCell::new(MaybeUninit::uninit()),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
     }
-    pub unsafe fn get(&self, index: usize) -> u8 {
-        debug_assert!(index < BUF_LEN);
-        *self.data.get().cast::<u8>().add(index)
+
+    /// Raw pointer to slot `index % N`.
+    fn slot(&self, index: usize) -> *mut T {
+        (self.data.get() as *mut T).wrapping_add(index % N)
     }
-    pub unsafe fn set(&self, index: usize, value: u8) {
-        debug_assert!(index < BUF_LEN);
-        *self.data.get().cast::<u8>().add(index) = value;
+
+    /// Producer side. Returns false (and drops `value`) if the buffer is full.
+    pub fn push(&self, value: T) -> bool {
+        let head = self.head.load(Ordering::Relaxed); // our own index
+        let tail = self.tail.load(Ordering::Acquire); // consumer's: has it finished reading the slot?
+        if head.wrapping_sub(tail) == N {
+            return false; // full
+        }
+        unsafe { core::ptr::write(self.slot(head), value) };
+        self.head.store(head + 1, Ordering::Release); // publish the element
+        true
+    }
+
+    /// Consumer side. Returns None if the buffer is empty.
+    pub fn pop(&self) -> Option<T> {
+        let head = self.head.load(Ordering::Acquire); // producer's: element is visible
+        let tail = self.tail.load(Ordering::Relaxed); // our own index
+        if head == tail {
+            return None; // empty
+        }
+        // Safe: slots in [tail, head) were written by push before head was published.
+        let value = unsafe { core::ptr::read(self.slot(tail)) };
+        self.tail.store(tail + 1, Ordering::Release); // free the slot
+        Some(value)
     }
 }
 
-pub struct RingBuffer {
-    buffer: ByteBuffer,
-    head: AtomicUsize,
-    tail: AtomicUsize,
-}
-
-impl RingBuffer {
-
-    pub const fn new() -> Self { // ensure staticness of RingBuffer
-        Self { buffer: ByteBuffer::new(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0)}
-    }
-
-    pub fn push(&self, b: u8) -> bool {
-        let _head: usize = self.head.load(Ordering::Relaxed);
-        let _tail: usize = self.tail.load(Ordering::Acquire);
-        if _head - _tail == BUF_LEN { // full
-            return false;
-        }
-        unsafe {
-            self.buffer.set(_head % BUF_LEN, b);
-        }
-        self.head.fetch_add(1, Ordering::Release);
-        return true;
-    }
-
-    pub fn pop(&self) -> Option<u8> {
-        let _head: usize = self.head.load(Ordering::Acquire);
-        let _tail: usize = self.tail.load(Ordering::Relaxed);
-        if _head == _tail { // empty
-            return None;
-        }
-        let mut val: u8 = 0;
-        unsafe {
-            val = self.buffer.get(_tail % BUF_LEN);
-        }
-        self.tail.fetch_add(1, Ordering::Release);
-        return Some(val);
-    }
-
-}
-
-unsafe impl Sync for RingBuffer {}
+// Safety: single producer, single consumer (see each static's declaration for
+// who they are). The Acquire/Release pairs on head/tail order every slot
+// access, so the producer and consumer never touch the same slot at once.
+unsafe impl<T: Copy + Send, const N: usize> Sync for RingBuffer<T, N> {}

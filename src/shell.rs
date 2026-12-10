@@ -9,7 +9,8 @@ use crate::mmu::*;
 use crate::read_sysreg;
 use crate::pmm::PMM;
 use crate::smp;
-use crate::smp::CORE1_DONE;
+use crate::jobs::{Job, JobKind, submit, collect};
+use crate::timer::now;
 
 const BUF_LEN: usize = 128;
 
@@ -135,11 +136,27 @@ impl Shell {
                 }
             },
             "smptest" => {
-                crate::smp::send_core1(crate::smp::CMD_PRINT_TEST);
-                for i in 0..20 {
-                    println!("core 0: line {}", i);
+                
+            },
+            "job" => {
+                let job = Job { id: 42, kind: JobKind::Nop };
+                if !submit(job) {
+                    println!("job queue full");
+                } else {
+                    // wait for core 1's answer, with a 1-second timeout
+                    let deadline = now() + read_sysreg!("CNTFRQ_EL0");
+                    loop {
+                        if let Some(r) = collect() {
+                            println!("result: id {} took {} ticks on core 1", r.id, r.end - r.start);
+                            break;
+                        }
+                        if now() > deadline {
+                            println!("no result from core 1 (timeout)");
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
                 }
-                while !CORE1_DONE.load(Ordering::Acquire) { core::hint::spin_loop(); }
             },
             _ => {
                 println!("Unknown command: {}", cmd);

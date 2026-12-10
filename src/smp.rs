@@ -4,6 +4,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, Ordering};
 use crate::board::{PAGE_SIZE};
 use crate::pmm::PMM;
 use crate::{read_sysreg, println};
+use crate::jobs;
+use crate::timer::now;
+use crate::jobs::JobResult;
+use crate::jobs::run;
 
 // PSCI function IDs (Arm DEN 0022). The 0xC4... IDs are the 64-bit
 // (SMC64/HVC64) calling convention; 0x84... are 32-bit and take no
@@ -70,17 +74,15 @@ pub extern "C" fn secondary_main() -> ! {
     CORE1_MPIDR.store(read_sysreg!("MPIDR_EL1"), Ordering::Relaxed);
     CORE1_SCTLR.store(read_sysreg!("SCTLR_EL1"), Ordering::Relaxed);
     CORE1_ALIVE.store(true, Ordering::Release);
-    // Test multicore printing
     loop {
-        unsafe { core::arch::asm!("wfe"); }
-        match CORE1_CMD.swap(0, Ordering::Acquire) {
-            CMD_PRINT_TEST => {
-                for i in 0..20 {
-                    println!("core 1: line {}", i);
-                }
-                CORE1_DONE.store(true, Ordering::Release);
-            }
-            _ => {}   // spurious wakeup or no command: go back to sleep
+        if let Some(job) = jobs::JOBS.pop() {
+            let start = now();
+            run(job.kind);
+            let end = now();
+            let r = JobResult { id: job.id, start, end };
+            while !jobs::RESULTS.push(r) { core::hint::spin_loop(); }   // results full: wait for core 0
+        } else {
+            core::hint::spin_loop();
         }
     }
 }
