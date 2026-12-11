@@ -29,6 +29,8 @@ mod smp;
 mod sync;
 mod jobs;
 mod stats;
+mod decoder;
+mod rng;
 
 
 #[unsafe(no_mangle)]

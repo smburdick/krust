@@ -185,7 +185,8 @@ impl Shell {
                 }
                 rtt.print("round trip");
                 c1.print("on core 1");
-            }
+            },
+            "dtest" => crate::decoder::self_test(),
             _ => {
                 println!("Unknown command: {}", cmd);
             }
