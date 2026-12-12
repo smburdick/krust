@@ -1,6 +1,5 @@
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
-
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROBE_FAULTED: AtomicBool = AtomicBool::new(false);
@@ -11,9 +10,7 @@ pub fn probe_read_u32(addr: usize) -> Result<u32, u64> {
     PROBE_FAULTED.store(false, Ordering::SeqCst);
     PROBE_ACTIVE.store(true, Ordering::SeqCst); // fault is expected
     compiler_fence(Ordering::SeqCst);
-    let val = unsafe {
-        read_volatile(addr as *const u32)
-    };
+    let val = unsafe { read_volatile(addr as *const u32) };
     compiler_fence(Ordering::SeqCst);
     PROBE_ACTIVE.store(false, Ordering::SeqCst);
     if PROBE_FAULTED.load(Ordering::SeqCst) {
@@ -27,9 +24,7 @@ pub fn probe_write_u32(addr: usize, val: u32) -> bool {
     PROBE_FAULTED.store(false, Ordering::SeqCst);
     PROBE_ACTIVE.store(true, Ordering::SeqCst); // fault is expected
     compiler_fence(Ordering::SeqCst);
-    unsafe {
-        write_volatile(addr as *mut u32, val as u32)
-    };
+    unsafe { write_volatile(addr as *mut u32, val as u32) };
     compiler_fence(Ordering::SeqCst);
     PROBE_ACTIVE.store(false, Ordering::SeqCst);
     if PROBE_FAULTED.load(Ordering::SeqCst) {

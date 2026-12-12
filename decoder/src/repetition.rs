@@ -4,10 +4,13 @@ impl DecodingGraph {
     /// Repetition code of distance d: d qubits in a line, d-1 checks between
     /// neighbors, boundary vertices d-1 (left) and d (right).
     pub fn repetition(d: usize) -> Self {
-        assert!(d >= 2 && d <= MAX_QUBITS, "repetition distance out of range");
+        assert!(
+            d >= 2 && d <= MAX_QUBITS,
+            "repetition distance out of range"
+        );
         let mut edges = [[0u32; 2]; MAX_QUBITS];
-        edges[0] = [d as u32 - 1, 0];              // left boundary
-        edges[d - 1] = [d as u32 - 2, d as u32];   // right boundary
+        edges[0] = [d as u32 - 1, 0]; // left boundary
+        edges[d - 1] = [d as u32 - 2, d as u32]; // right boundary
         for k in 1..=d - 2 {
             edges[k] = [(k as u32) - 1, k as u32];
         }
@@ -22,7 +25,9 @@ impl DecodingGraph {
 
 /// Bitmask from a list of 0/1 flags: m(&[1,0,1]) == 0b101 (index i -> bit i).
 fn m(bits: &[u8]) -> u64 {
-    bits.iter().enumerate().fold(0, |acc, (i, &b)| acc | ((b as u64) << i))
+    bits.iter()
+        .enumerate()
+        .fold(0, |acc, (i, &b)| acc | ((b as u64) << i))
 }
 
 pub(super) fn self_test() {

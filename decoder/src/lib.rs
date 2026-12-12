@@ -17,14 +17,18 @@ pub const MAX_QUBITS: usize = 64;
 /// ends of edge q (boundary endpoints are not real measurements).
 pub struct DecodingGraph {
     n_qubits: usize,
-    n_checks: usize,               // check vertices are 0..n_checks; boundaries are above
+    n_checks: usize, // check vertices are 0..n_checks; boundaries are above
     edges: [[u32; 2]; MAX_QUBITS], // edges[q] = the two vertices qubit q touches
-    logical: u64,                  // qubits in the support of the logical operator
+    logical: u64,    // qubits in the support of the logical operator
 }
 
 impl DecodingGraph {
-    pub fn n_qubits(&self) -> usize { self.n_qubits }
-    pub fn n_checks(&self) -> usize { self.n_checks }
+    pub fn n_qubits(&self) -> usize {
+        self.n_qubits
+    }
+    pub fn n_checks(&self) -> usize {
+        self.n_checks
+    }
 
     /// Vertices at or above n_checks are boundary nodes.
     pub fn is_boundary(&self, v: usize) -> bool {
@@ -59,13 +63,34 @@ impl DecodingGraph {
             .flatten()
             .filter(|&&v| self.is_boundary(v as usize))
             .count();
-        println!("{} checks, {} boundary vertices, {} qubits", self.n_checks, n_boundary, self.n_qubits);
+        println!(
+            "{} checks, {} boundary vertices, {} qubits",
+            self.n_checks, n_boundary, self.n_qubits
+        );
         // c = check, b = boundary
-        let kind = |v: u32| if self.is_boundary(v as usize) { 'b' } else { 'c' };
+        let kind = |v: u32| {
+            if self.is_boundary(v as usize) {
+                'b'
+            } else {
+                'c'
+            }
+        };
         for q in 0..self.n_qubits {
             let [u, v] = self.edges[q];
-            let tag = if (self.logical >> q) & 1 == 1 { "  <- logical" } else { "" };
-            println!("q{:<3} {}{:<3} -- {}{:<3}{}", q, kind(u), u, kind(v), v, tag);
+            let tag = if (self.logical >> q) & 1 == 1 {
+                "  <- logical"
+            } else {
+                ""
+            };
+            println!(
+                "q{:<3} {}{:<3} -- {}{:<3}{}",
+                q,
+                kind(u),
+                u,
+                kind(v),
+                v,
+                tag
+            );
         }
     }
 }

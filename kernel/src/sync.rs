@@ -50,7 +50,10 @@ impl<T> SpinLock<T> {
             );
         }
         self.acquire();
-        SpinLockIrqGuard { lock: self, saved_daif: daif }
+        SpinLockIrqGuard {
+            lock: self,
+            saved_daif: daif,
+        }
     }
 
     // Test-and-test-and-set: only attempt the (exclusive) compare_exchange

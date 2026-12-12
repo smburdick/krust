@@ -1,53 +1,51 @@
-
 #![no_std]
 #![no_main]
 
-use core::panic::PanicInfo;
-use core::arch::asm;
-use core::sync::atomic::Ordering;
-use uart::*;
-use gic::*;
-use timer::*;
-use exception::*;
-use shell::*;
 use banner::print_banner;
+use core::arch::asm;
+use core::panic::PanicInfo;
+use core::sync::atomic::Ordering;
+use exception::*;
+use gic::*;
+use shell::*;
+use timer::*;
+use uart::*;
 
-mod uart;
+mod banner;
+mod board;
 mod exception;
 mod gic;
-mod timer;
+mod jobs;
+mod layout;
+mod mmu;
+mod pmm;
+mod probe;
 mod ringbuf;
 mod shell;
-mod utils;
-mod probe;
-mod mmu;
-mod board;
-mod layout;
-mod banner;
-mod pmm;
 mod smp;
-mod sync;
-mod jobs;
 mod stats;
-mod decoder;
-mod rng;
-
+mod sync;
+mod timer;
+mod uart;
+mod utils;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> () {
-
     // println!("Kernel booted.");
     mmu::init();
     println!("MMU initialized.");
     let st = mmu::read_state();
-    assert!(st.flags.mmu && st.flags.dcache && st.flags.icache, "MMU/caches not enabled after mmu::init");
+    assert!(
+        st.flags.mmu && st.flags.dcache && st.flags.icache,
+        "MMU/caches not enabled after mmu::init"
+    );
 
     pmm::PMM.init(&layout::layout());
     println!("PMM initialized.");
 
     match smp::start_secondary() {
-        Ok(())  => println!("SMP: core 1 online"),
-        Err(e)  => println!("SMP: {}", e),
+        Ok(()) => println!("SMP: core 1 online"),
+        Err(e) => println!("SMP: {}", e),
     }
 
     unsafe {
@@ -85,15 +83,12 @@ pub extern "C" fn kernel_main() -> () {
     loop {
         unsafe {
             asm!("wfi");
-
         }
         while let Some(b) = RX.pop() {
             shell.handle_byte(b);
         }
     }
-
 }
-
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {

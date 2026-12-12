@@ -1,9 +1,9 @@
-use core::ptr::{read_volatile, write_volatile};
-use core::hint::spin_loop;
-use core::fmt::{self, Write};
-use crate::ringbuf::RingBuffer;
 use crate::board::UART_BASE;
+use crate::ringbuf::RingBuffer;
 use crate::sync::SpinLock;
+use core::fmt::{self, Write};
+use core::hint::spin_loop;
+use core::ptr::{read_volatile, write_volatile};
 
 const UART_DR: *mut u32 = UART_BASE as *mut u32; // data reg
 const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32; // flag reg

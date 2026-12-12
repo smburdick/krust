@@ -1,5 +1,5 @@
-use core::ptr::{read_volatile, write_volatile};
 use crate::board::{GICC_BASE, GICD_BASE, UART0_IRQ};
+use core::ptr::{read_volatile, write_volatile};
 
 pub const GICC_PMR: usize = 0x004;
 pub const GICC_IAR: usize = 0x00C;
@@ -10,7 +10,6 @@ pub const GICD_CTLR: usize = 0x000;
 pub const GICD_ISENABLER: usize = 0x100;
 pub const GICD_IPRIORITYR: usize = 0x400;
 pub const GICD_ITARGETSR: usize = 0x800;
-
 
 pub unsafe fn gicd_write(offset: usize, value: u32) {
     let reg = (GICD_BASE + offset) as *mut u32;
@@ -50,7 +49,7 @@ pub unsafe fn init_distributor() {
     set_priority(UART0_IRQ, 0x80);
     set_target(UART0_IRQ, 0x01);
     enable_interrupt(UART0_IRQ);
-     // enable interrupt forwarding -- set bit 0 of GICD_CTLR
+    // enable interrupt forwarding -- set bit 0 of GICD_CTLR
     gicd_write(GICD_CTLR, 1);
 }
 

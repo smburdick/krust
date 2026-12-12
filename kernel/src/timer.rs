@@ -48,6 +48,8 @@ pub fn read_physical_timer_control() -> u64 {
 /// instruction before this point has finished before the counter is read;
 /// without it the CPU may read the counter early and under-measure.
 pub fn now() -> u64 {
-    unsafe { core::arch::asm!("isb", options(nostack)); }
+    unsafe {
+        core::arch::asm!("isb", options(nostack));
+    }
     read_sysreg!("CNTVCT_EL0")
 }

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "decoder"]
+# Plain `cargo build` / `cargo test` skip the kernel (it only builds for the
+# bare-metal target, via the Makefile).
+default-members = ["decoder"]
+
+# Profiles live here, so the decoder is compiled IDENTICALLY for krust and Linux.
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+debug = true          # keep symbols for objdump/gdb; doesn't change the generated code
+codegen-units = 1     # more predictable code generation across builds

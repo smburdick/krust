@@ -4,7 +4,7 @@ all:
 
 	clang \
 		--target=aarch64-none-elf \
-		-c src/boot.S \
+		-c kernel/src/boot.S \
 		-o bin/boot.o
 
 	rustc \
@@ -13,12 +13,12 @@ all:
 		--crate-type staticlib \
 		-C panic=abort \
 		-C opt-level=2 \
-		src/kernel.rs \
+		kernel/src/kernel.rs \
 		-o bin/libkernel.a
 
 	aarch64-elf-gcc \
 		-nostdlib \
-		-T src/linker.ld \
+		-T kernel/src/linker.ld \
 		-Wl,-Map=bin/kernel.map \
 		-Wl,--orphan-handling=warn \
 		bin/boot.o bin/libkernel.a \

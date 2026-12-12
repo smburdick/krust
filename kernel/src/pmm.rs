@@ -7,37 +7,39 @@ const BITMAP_WORDS: usize = (RAM_SIZE / PAGE_SIZE) as usize / 64;
 #[repr(C)]
 struct PmmState {
     bitmap: [u64; BITMAP_WORDS], // Bit index i -> word i / 64, bit i % 64.
-    base: u64, // physical address of page 0 in bitmap
-    pages: usize, // how many pages are tracked
-    free: usize // number of free pages
+    base: u64,                   // physical address of page 0 in bitmap
+    pages: usize,                // how many pages are tracked
+    free: usize,                 // number of free pages
 }
 
 impl PmmState {
-
     fn is_set(&self, i: usize) -> bool {
         (self.bitmap[i / 64] & (1u64 << (i % 64))) != 0
     }
 
     fn set(&mut self, i: usize, used: bool) {
-        let word = i / 64;                 // which u64 holds bit i
-        let mask = 1u64 << (i % 64);       // a u64 with only bit (i % 64) set
+        let word = i / 64; // which u64 holds bit i
+        let mask = 1u64 << (i % 64); // a u64 with only bit (i % 64) set
         if used {
-            self.bitmap[word] |= mask;     // OR:  force that bit to 1
+            self.bitmap[word] |= mask; // OR:  force that bit to 1
         } else {
-            self.bitmap[word] &= !mask;    // AND with the inverted mask: force that bit to 0
+            self.bitmap[word] &= !mask; // AND with the inverted mask: force that bit to 0
         }
     }
 }
-
 
 pub struct Pmm(SpinLock<PmmState>);
 
 pub static PMM: Pmm = Pmm::new();
 
 impl Pmm {
-
     const fn new() -> Self {
-        Pmm(SpinLock::new(PmmState { bitmap: [0; BITMAP_WORDS], base: 0, pages: 0, free: 0 }))
+        Pmm(SpinLock::new(PmmState {
+            bitmap: [0; BITMAP_WORDS],
+            base: 0,
+            pages: 0,
+            free: 0,
+        }))
     }
 
     // compute range, mark everything free
@@ -53,8 +55,9 @@ impl Pmm {
 
     // physical addr of first page, or None
     pub fn alloc_pages(&self, count: usize) -> Option<u64> {
-        let mut s = self.0.lock();                  // exactly one state() call
-        if count == 0 || count > s.free {      // quick rejects
+        let mut s = self.0.lock(); // exactly one state() call
+        if count == 0 || count > s.free {
+            // quick rejects
             return None;
         }
 
@@ -73,14 +76,15 @@ impl Pmm {
                     }
                     s.free -= count;
                     let addr = s.base + run_start as u64 * PAGE_SIZE;
-                    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, count * PAGE_SIZE as usize); }
+                    unsafe {
+                        core::ptr::write_bytes(addr as *mut u8, 0, count * PAGE_SIZE as usize);
+                    }
                     return Some(addr);
                 }
             }
         }
-        
-        None
 
+        None
     }
 
     pub fn free_pages(&self, addr: u64, count: usize) {
@@ -93,13 +97,14 @@ impl Pmm {
         for i in start..start + count {
             assert!(s.is_set(i), "double free or freeing unallocated page");
         }
-        for i in start..start + count { s.set(i, false); }
+        for i in start..start + count {
+            s.set(i, false);
+        }
         s.free += count;
     }
 
     pub fn stats(&self) -> (usize, usize) {
         let mut s = self.0.lock();
         (s.pages, s.free)
-    }    
-
+    }
 }

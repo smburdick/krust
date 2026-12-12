@@ -3,3 +3,8 @@ bin
 *.elf
 *.map
 krust_os/*
+
+
+# Added by cargo
+
+/target

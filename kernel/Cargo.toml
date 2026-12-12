@@ -1,0 +1,13 @@
+[package]
+name = "krust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/kernel.rs"
+crate-type = ["staticlib"]   # libkrust.a, linked with boot.o by the Makefile
+test = false                 # no test harness on bare metal
+bench = false
+
+[dependencies]
+decoder = { path = "../decoder" }

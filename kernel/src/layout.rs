@@ -1,5 +1,5 @@
-use core::ptr::addr_of;
 use crate::println;
+use core::ptr::addr_of;
 
 // Section boundaries defined in linker.ld (and the stack in boot.S).
 // These are addresses with nothing stored at them: never read them,
@@ -44,7 +44,7 @@ pub struct Layout {
     pub bss: Region,
     pub stack: Region,
     pub guard: Region,
-    pub stack_el1: Region,   // exception stack (SP_EL1)
+    pub stack_el1: Region, // exception stack (SP_EL1)
 }
 
 // Taking the address of an extern static needed `unsafe` on older
@@ -97,7 +97,13 @@ impl Layout {
             ("exc stk", self.stack_el1),
         ];
         for (name, r) in rows {
-            println!("{:<8} {:#010x} - {:#010x}  ({:#x} bytes)", name, r.start, r.end, r.size());
+            println!(
+                "{:<8} {:#010x} - {:#010x}  ({:#x} bytes)",
+                name,
+                r.start,
+                r.end,
+                r.size()
+            );
         }
     }
 }

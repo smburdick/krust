@@ -1,13 +1,13 @@
+use crate::board::PAGE_SIZE;
+use crate::jobs;
+use crate::jobs::run;
+use crate::jobs::JobResult;
+use crate::pmm::PMM;
+use crate::timer::now;
+use crate::{println, read_sysreg};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::board::{PAGE_SIZE};
-use crate::pmm::PMM;
-use crate::{read_sysreg, println};
-use crate::jobs;
-use crate::timer::now;
-use crate::jobs::JobResult;
-use crate::jobs::run;
 
 // PSCI function IDs (Arm DEN 0022). The 0xC4... IDs are the 64-bit
 // (SMC64/HVC64) calling convention; 0x84... are 32-bit and take no
@@ -15,22 +15,24 @@ use crate::jobs::run;
 pub const PSCI_VERSION: u32 = 0x8400_0000;
 pub const PSCI_CPU_ON: u32 = 0xC400_0003;
 
-
 #[repr(C)]
 pub struct SecondaryBoot {
-    pub main_stack_top: u64,   // offset 0  → becomes SP_EL0
-    pub exc_stack_top: u64,    // offset 8  → becomes SP_EL1
+    pub main_stack_top: u64, // offset 0  → becomes SP_EL0
+    pub exc_stack_top: u64,  // offset 8  → becomes SP_EL1
 }
 
 // Filled by core 0 before CPU_ON; read by _secondary_start (assembly).
 struct BootCell(UnsafeCell<SecondaryBoot>);
-unsafe impl Sync for BootCell {}   // safety: written once by core 0 *before* CPU_ON, then only read by core 1
-static SECONDARY_BOOT: BootCell = BootCell(UnsafeCell::new(SecondaryBoot { main_stack_top: 0, exc_stack_top: 0 }));
+unsafe impl Sync for BootCell {} // safety: written once by core 0 *before* CPU_ON, then only read by core 1
+static SECONDARY_BOOT: BootCell = BootCell(UnsafeCell::new(SecondaryBoot {
+    main_stack_top: 0,
+    exc_stack_top: 0,
+}));
 
 // Written by core 1, read by core 0.
 static CORE1_ALIVE: AtomicBool = AtomicBool::new(false);
-static CORE1_MPIDR: AtomicU64  = AtomicU64::new(0);
-static CORE1_SCTLR: AtomicU64  = AtomicU64::new(0);
+static CORE1_MPIDR: AtomicU64 = AtomicU64::new(0);
+static CORE1_SCTLR: AtomicU64 = AtomicU64::new(0);
 
 /// Make a PSCI call through the HVC conduit (QEMU `virt`: method = "hvc").
 ///
@@ -76,8 +78,14 @@ pub extern "C" fn secondary_main() -> ! {
             let start = now();
             run(job.kind);
             let end = now();
-            let r = JobResult { id: job.id, start, end };
-            while !jobs::RESULTS.push(r) { core::hint::spin_loop(); }   // results full: wait for core 0
+            let r = JobResult {
+                id: job.id,
+                start,
+                end,
+            };
+            while !jobs::RESULTS.push(r) {
+                core::hint::spin_loop();
+            } // results full: wait for core 0
         } else {
             core::hint::spin_loop();
         }
@@ -89,14 +97,18 @@ extern "C" {
 }
 
 pub fn start_secondary() -> Result<(), &'static str> {
-
     let main = PMM.alloc_pages(4);
     let exc = PMM.alloc_pages(2);
     if main.is_none() || exc.is_none() {
         return Err("out of memory");
     }
 
-    unsafe { *SECONDARY_BOOT.0.get() = SecondaryBoot { main_stack_top: main.unwrap() + 4 * PAGE_SIZE, exc_stack_top: exc.unwrap() + 2 * PAGE_SIZE }; }
+    unsafe {
+        *SECONDARY_BOOT.0.get() = SecondaryBoot {
+            main_stack_top: main.unwrap() + 4 * PAGE_SIZE,
+            exc_stack_top: exc.unwrap() + 2 * PAGE_SIZE,
+        };
+    }
 
     let entry = _secondary_start as usize as u64;
     let ret = psci_call(PSCI_CPU_ON, 1, entry, SECONDARY_BOOT.0.get() as u64);
@@ -106,15 +118,17 @@ pub fn start_secondary() -> Result<(), &'static str> {
             -2 => return Err("Invalid params."),
             -4 => return Err("Already on."),
             -9 => return Err("Invalid address."),
-            _ => return Err("psci_call: ret != 0")
+            _ => return Err("psci_call: ret != 0"),
         }
     }
 
     let freq = read_sysreg!("CNTFRQ_EL0");
     let deadline = read_sysreg!("CNTVCT_EL0") + freq;
     while !CORE1_ALIVE.load(Ordering::Acquire) {
-        if read_sysreg!("CNTVCT_EL0") > deadline { return Err("core 1 did not come up"); }
-            core::hint::spin_loop();
+        if read_sysreg!("CNTVCT_EL0") > deadline {
+            return Err("core 1 did not come up");
+        }
+        core::hint::spin_loop();
     }
     Ok(())
 }
@@ -123,7 +137,10 @@ pub fn core1_info() -> Option<(u64, u64)> {
     // Acquire on the flag pairs with core 1's Release store, so the values
     // it wrote before setting the flag are visible; they can load Relaxed.
     if CORE1_ALIVE.load(Ordering::Acquire) {
-        return Some((CORE1_MPIDR.load(Ordering::Relaxed), CORE1_SCTLR.load(Ordering::Relaxed)));
+        return Some((
+            CORE1_MPIDR.load(Ordering::Relaxed),
+            CORE1_SCTLR.load(Ordering::Relaxed),
+        ));
     }
     return None;
 }
