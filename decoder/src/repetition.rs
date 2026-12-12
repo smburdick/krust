@@ -1,84 +1,139 @@
-use super::{DecodingGraph, MAX_QUBITS};
+use super::DecodingGraph;
 
-impl DecodingGraph {
+impl<'a> DecodingGraph<'a> {
+
     /// Repetition code of distance d: d qubits in a line, d-1 checks between
     /// neighbors, boundary vertices d-1 (left) and d (right).
-    pub fn repetition(d: usize) -> Self {
-        assert!(
-            d >= 2 && d <= MAX_QUBITS,
-            "repetition distance out of range"
-        );
-        let mut edges = [[0u32; 2]; MAX_QUBITS];
+    pub fn repetition(d: usize, edges: &'a mut [[u32; 2]], logical: &'a mut [u32]) -> Self {
+        assert!(d >= 2 && edges.len() == d && logical.len() == 1);
         edges[0] = [d as u32 - 1, 0]; // left boundary
         edges[d - 1] = [d as u32 - 2, d as u32]; // right boundary
         for k in 1..=d - 2 {
             edges[k] = [(k as u32) - 1, k as u32];
         }
+        logical[0] = 0;
         Self {
-            n_qubits: d,
+            n_vertices: d + 1,
             n_checks: d - 1,
             edges,
-            logical: 1, // qubit 0
+            logical
         }
     }
+
 }
 
-/// Bitmask from a list of 0/1 flags: m(&[1,0,1]) == 0b101 (index i -> bit i).
-fn m(bits: &[u8]) -> u64 {
-    bits.iter()
-        .enumerate()
-        .fold(0, |acc, (i, &b)| acc | ((b as u64) << i))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flip;
 
-pub(super) fn self_test() {
-    // d5_X1X2
-    let g = DecodingGraph::repetition(5);
-    let errors = m(&[0, 1, 1, 0, 0]);
-    assert_eq!(g.syndrome(errors), m(&[1, 0, 1, 0]));
-    assert!(!g.logical_flipped(errors, errors));
+    /// Bitmask from a list of 0/1 flags: m(&[1,0,1]) == 0b101 (index i -> bit i).
+    fn m(bits: &[u8]) -> u64 {
+        bits.iter()
+            .enumerate()
+            .fold(0, |acc, (i, &b)| acc | ((b as u64) << i))
+    }
 
-    // d5_X0X4
-    let errors = m(&[1, 0, 0, 0, 1]);
-    assert_eq!(g.syndrome(errors), m(&[1, 0, 0, 1]));
-    assert!(!g.logical_flipped(errors, errors));
+    #[test]
+    fn d5_x1x2() {
+        let mut edges = [[0; 2]; 5];
+        let mut logical = [0; 1];
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
 
-    // d5_X0X1X2: correcting the other side gives a logical error
-    let errors = m(&[1, 1, 1, 0, 0]);
-    assert_eq!(g.syndrome(errors), m(&[0, 0, 1, 0]));
-    assert!(g.logical_flipped(errors, m(&[0, 0, 0, 1, 1])));
+        let errors = [m(&[0, 1, 1, 0, 0])];
+        let mut s = [0u64; 1];
+        g.syndrome(&errors, &mut s);
+        assert_eq!(s, [m(&[1, 0, 1, 0])]);
+        assert!(!g.logical_flipped(&errors, &errors));
+    }
 
-    // d5_X0X1X2X3X4: undetectable, logical error
-    let errors = m(&[1, 1, 1, 1, 1]);
-    assert_eq!(g.syndrome(errors), 0);
-    assert!(g.logical_flipped(errors, 0));
+    #[test]
+    fn d5_x0x4() {
+        let mut edges = [[0; 2]; 5];
+        let mut logical = [0; 1];
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
 
-    // d4_X0X1X2X3
-    let g4 = DecodingGraph::repetition(4);
-    let errors = m(&[1, 1, 1, 1]);
-    assert_eq!(g4.syndrome(errors), 0);
-    assert!(g4.logical_flipped(errors, 0));
+        let errors = [m(&[1, 0, 0, 0, 1])];
+        let mut s = [0u64; 1];
+        g.syndrome(&errors, &mut s);
+        assert_eq!(s, [m(&[1, 0, 0, 1])]);
+        assert!(!g.logical_flipped(&errors, &errors));
+    }
 
-    // is_boundary_v + structural
-    for d in 2..=9 {
-        let g = DecodingGraph::repetition(d);
-        for k in 0..d - 1 {
-            assert!(!g.is_boundary(k));
+    /// Correcting the other side of a defect gives a logical error.
+    #[test]
+    fn d5_x0x1x2_wrong_side() {
+        let mut edges = [[0; 2]; 5];
+        let mut logical = [0; 1];
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
+
+        let errors = [m(&[1, 1, 1, 0, 0])];
+        let mut s = [0u64; 1];
+        g.syndrome(&errors, &mut s);
+        assert_eq!(s, [m(&[0, 0, 1, 0])]);
+        assert!(g.logical_flipped(&errors, &[m(&[0, 0, 0, 1, 1])]));
+    }
+
+    /// An error on every qubit is undetectable and flips the logical.
+    #[test]
+    fn all_qubits_undetectable() {
+        for d in [4, 5] {
+            let mut edges = [[0; 2]; 5];
+            let mut logical = [0; 1];
+            let g = DecodingGraph::repetition(d, &mut edges[..d], &mut logical);
+
+            let errors = [(1u64 << d) - 1];
+            let mut s = [0u64; 1];
+            g.syndrome(&errors, &mut s);
+            assert_eq!(s, [0]);
+            assert!(g.logical_flipped(&errors, &[0]));
         }
-        assert!(g.is_boundary(d - 1));
-        assert!(g.is_boundary(d));
+    }
 
-        let mut counts = [0usize; MAX_QUBITS + 2]; // vertices 0..=d
-        for q in 0..g.n_qubits {
-            let [u, v] = g.edges[q];
-            counts[u as usize] += 1;
-            counts[v as usize] += 1;
+    /// Checks are 0..d-1, boundaries d-1 and d; every check touches two
+    /// qubits and every boundary one.
+    #[test]
+    fn structure() {
+        for d in 2..=9 {
+            let mut edges = [[0; 2]; 9];
+            let mut logical = [0; 1];
+            let g = DecodingGraph::repetition(d, &mut edges[..d], &mut logical);
+
+            for k in 0..d - 1 {
+                assert!(!g.is_boundary(k));
+            }
+            assert!(g.is_boundary(d - 1));
+            assert!(g.is_boundary(d));
+
+            let mut counts = [0usize; 10]; // vertices 0..=d
+            for &[u, v] in g.edges {
+                counts[u as usize] += 1;
+                counts[v as usize] += 1;
+            }
+            for v in 0..=d {
+                let expected = if g.is_boundary(v) { 1 } else { 2 };
+                assert_eq!(counts[v], expected);
+            }
+            assert_eq!(g.n_qubits(), d);
+            assert_eq!(g.n_vertices(), d + 1);
+            assert_eq!(g.logical, &[0u32][..]);
         }
-        for v in 0..=d {
-            let expected = if g.is_boundary(v) { 1 } else { 2 };
-            assert_eq!(counts[v], expected);
-        }
-        assert_eq!(g.n_qubits, d);
-        assert_eq!(g.logical.count_ones(), 1);
-        assert_eq!(g.logical, 1);
+    }
+
+    /// Bitsets span multiple words once d > 64.
+    #[test]
+    fn d100_crosses_words() {
+        let d = 100;
+        let mut edges = [[0; 2]; 100];
+        let mut logical = [0; 1];
+        let g = DecodingGraph::repetition(d, &mut edges, &mut logical);
+
+        let mut errors = [0u64; 2]; // 100 bits -> 2 words
+        flip(&mut errors, 70);
+        let mut s = [0u64; 2];
+        g.syndrome(&errors, &mut s);
+        // q70 sits between checks 69 and 70: word 1, bits 5 and 6
+        assert_eq!(s, [0, (1 << 5) | (1 << 6)]);
+        assert!(!g.logical_flipped(&errors, &[0, 0]));
     }
 }

@@ -1,31 +1,31 @@
+#![cfg_attr(not(test), no_std)]
+use core::fmt;
+
+pub mod rng;
 // mod planar;   // TODO: port to no_std (same pattern as repetition.rs)
 mod repetition;
-// use crate::repetition::*;
-
-use crate::println;
-
-/// Maximum number of data qubits (= edges) a graph can hold.
-///
-/// Errors, syndromes and corrections are all u64 bitmasks: qubit q <-> bit q,
-/// check c <-> bit c. That keeps them Copy and lets them travel inside a Job
-/// with no buffers. 64 covers repetition codes up to d = 64 and the planar
-/// code up to d = 6 (61 qubits, 30 checks).
-pub const MAX_QUBITS: usize = 64;
+// mod uf;
 
 /// A decoding graph: vertices are checks (stabilizers) plus boundary nodes,
 /// edges are data qubits. An error on qubit q flips the two checks at the
 /// ends of edge q (boundary endpoints are not real measurements).
-pub struct DecodingGraph {
-    n_qubits: usize,
-    n_checks: usize, // check vertices are 0..n_checks; boundaries are above
-    edges: [[u32; 2]; MAX_QUBITS], // edges[q] = the two vertices qubit q touches
-    logical: u64,    // qubits in the support of the logical operator
+pub struct DecodingGraph<'a> {
+    n_vertices: usize,
+    n_checks: usize,            // vertices >= n_checks are boundaries
+    edges: &'a [[u32; 2]],      // edges.len() == number of qubits
+    logical: &'a [u32],         // edge IDs in the logical's support
 }
 
-impl DecodingGraph {
+impl<'a> DecodingGraph<'a> {
+
     pub fn n_qubits(&self) -> usize {
-        self.n_qubits
+        self.edges.len()
     }
+
+    pub fn n_vertices(&self) -> usize {
+        self.n_vertices
+    }
+
     pub fn n_checks(&self) -> usize {
         self.n_checks
     }
@@ -35,54 +35,58 @@ impl DecodingGraph {
         v >= self.n_checks
     }
 
-    /// What the stabilizer measurements would report for the given errors.
-    pub fn syndrome(&self, errors: u64) -> u64 {
-        let mut s: u64 = 0;
-        for q in 0..self.n_qubits {
-            if (errors >> q) & 1 == 1 {
+    /// What the stabilizer measurements would report for the given error slice.
+    /// Stores the result in out.
+    pub fn syndrome(&self, errors: &[u64], out: &mut [u64]) {
+        out.fill(0);
+        for q in 0..self.n_qubits() {
+            if get(errors, q) {
                 for &v in &self.edges[q] {
                     if !self.is_boundary(v as usize) {
-                        s ^= 1u64 << v; // flip non-boundary checks
+                        flip(out, v as usize); // flip non-boundary checks
                     }
                 }
             }
         }
-        s
     }
 
     /// Whether error + correction flipped the encoded qubit: the residual
     /// (errors ^ correction) anticommutes with the logical operator iff it
     /// overlaps the logical's support an odd number of times.
-    pub fn logical_flipped(&self, errors: u64, correction: u64) -> bool {
-        ((errors ^ correction) & self.logical).count_ones() % 2 == 1
+    pub fn logical_flipped(&self, errors: &[u64], correction: &[u64]) -> bool {
+        let mut cnt = 0;
+        for &q in self.logical {
+            if get(errors, q as usize) != get(correction, q as usize) {
+                cnt += 1;
+            }
+        }
+        cnt % 2 == 1
     }
 
-    pub fn dump(&self) {
-        let n_boundary = self.edges[..self.n_qubits]
-            .iter()
-            .flatten()
-            .filter(|&&v| self.is_boundary(v as usize))
-            .count();
-        println!(
+
+
+}
+
+impl fmt::Display for DecodingGraph<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n_boundary = self.n_vertices - self.n_checks;
+        writeln!(
+            f,
             "{} checks, {} boundary vertices, {} qubits",
-            self.n_checks, n_boundary, self.n_qubits
-        );
+            self.n_checks,
+            n_boundary,
+            self.n_qubits()
+        )?;
         // c = check, b = boundary
-        let kind = |v: u32| {
-            if self.is_boundary(v as usize) {
-                'b'
-            } else {
-                'c'
-            }
-        };
-        for q in 0..self.n_qubits {
-            let [u, v] = self.edges[q];
-            let tag = if (self.logical >> q) & 1 == 1 {
+        let kind = |v: u32| if self.is_boundary(v as usize) { 'b' } else { 'c' };
+        for (q, &[u, v]) in self.edges.iter().enumerate() {
+            let tag = if self.logical.contains(&(q as u32)) {
                 "  <- logical"
             } else {
                 ""
             };
-            println!(
+            writeln!(
+                f,
                 "q{:<3} {}{:<3} -- {}{:<3}{}",
                 q,
                 kind(u),
@@ -90,14 +94,23 @@ impl DecodingGraph {
                 kind(v),
                 v,
                 tag
-            );
+            )?;
         }
+        Ok(())
     }
 }
 
-/// Run the decoder's built-in checks (the old #[cfg(test)] tests; there is no
-/// test harness on bare metal). Panics on the first failure.
-pub fn self_test() {
-    repetition::self_test();
-    println!("decoder self-test: ok");
+/// Number of u64 words needed to hold n bits.
+pub fn words(n: usize) -> usize {
+    n.div_ceil(64)
+}
+
+/// Bit i of b.
+pub fn get(b: &[u64], i: usize) -> bool {
+    (b[i / 64] >> (i % 64)) & 1 == 1
+}
+
+/// Toggle bit i of b.
+pub fn flip(b: &mut [u64], i: usize) {
+    b[i / 64] ^= 1 << (i % 64);
 }
