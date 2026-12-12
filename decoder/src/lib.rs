@@ -4,7 +4,7 @@ use core::fmt;
 pub mod rng;
 // mod planar;   // TODO: port to no_std (same pattern as repetition.rs)
 mod repetition;
-// mod uf;
+mod uf;
 
 /// A decoding graph: vertices are checks (stabilizers) plus boundary nodes,
 /// edges are data qubits. An error on qubit q flips the two checks at the
