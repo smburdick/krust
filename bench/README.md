@@ -1,0 +1,80 @@
+# bench: the decoder experiment under an operating system
+
+krust's `decode` command and this bench run **the same code**:
+`decoder::sim::run` samples errors, decodes them with union-find, checks for a
+logical failure and times every decode, then `decoder::hist::Histogram`
+summarizes the timings. Both read the same clock, the ARM generic timer
+(`CNTVCT_EL0`). The only thing that differs is what runs underneath: nothing
+(krust) or an operating system.
+
+So for the same arguments, **the failure count must match krust exactly**
+(`surf 5 80000 100000 1` → 9874). If it doesn't, something other than the
+platform changed. Only the latency histogram is allowed to differ, and that
+difference is the measurement.
+
+## Running
+
+One-time setup on the Mac:
+
+```sh
+rustup target add aarch64-unknown-linux-musl   # static Linux binary; rust-lld links it
+brew install qemu
+```
+
+Then, from the repository root:
+
+```sh
+bench/run.sh tuned                         # default experiment: surf 5 80000 100000 1
+bench/run.sh stock surf 7 10000 100000 1   # any experiment krust's `decode` accepts
+bench/run.sh native                        # this Mac, under macOS
+```
+
+The first QEMU run downloads Debian 13's arm64 installer kernel (36 MB) into
+`target/linux-bench/`. `KERNEL=path` boots a different one.
+
+## Modes
+
+| mode     | where                        | scheduling                                                     |
+|----------|------------------------------|----------------------------------------------------------------|
+| `native` | this machine, its own OS     | whatever the OS does                                           |
+| `stock`  | Linux in QEMU (`make qemu`'s machine) | default; the bench may move between CPUs              |
+| `pinned` | Linux in QEMU                | pinned to CPU 1                                                |
+| `tuned`  | Linux in QEMU                | CPU 1 isolated: `isolcpus=nohz,domain,managed_irq,1 nohz_full=1 rcu_nocbs=1 irqaffinity=0`; pinned there, `SCHED_FIFO`, `mlockall`, RT throttling off |
+
+The QEMU modes use the same virtual machine as `make qemu`: `virt`, GICv2,
+Cortex-A57, 2 CPUs. That's as close as emulation gets to "same chip,
+different OS": the bench is `/init` in a tiny initramfs, so nothing else runs
+in user space, and it powers the VM off when it finishes.
+
+## Reading the output
+
+The first lines match krust's `decode` output line for line. Times below
+1024 ticks are exact; above that the histogram uses log-scaled buckets, and
+values marked `~` are upper bounds within 1.6%. After them, the bench
+reports what the OS did during the run:
+
+- **CPU at start/end:** whether it stayed put.
+- **context switches:** involuntary ones mean the scheduler took the CPU away.
+- **interrupts during run, per CPU:** the most direct evidence. On `stock`,
+  expect timer ticks (`arch_timer`) and IPIs on whichever CPU ran the bench.
+  On `tuned`, CPU 1 should be close to silent.
+
+## Caveats (say these out loud when showing numbers)
+
+- **QEMU is an emulator.** Absolute times are emulation speed, not Cortex-A57
+  speed, and the macOS host's scheduler adds its own noise to every mode,
+  krust included. Compare *modes*, not absolute nanoseconds. Real numbers
+  come from the Pi.
+- Ticks are comparable between krust and the QEMU modes (same 62.5 MHz virtual
+  counter). `native` on Apple silicon counts at 24 MHz, so compare it in ns.
+- `stock`/`pinned`/`tuned` use a stock distro kernel. A `PREEMPT_RT` kernel is
+  the obvious next configuration.
+
+## Troubleshooting
+
+- **Linking fails** for `aarch64-unknown-linux-musl`: `run.sh` links with
+  `rust-lld`, which ships with Rust, and Rust's own copy of musl (override with
+  `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=...`). That combination is untested on this Mac so far:
+  if it fails, the error message says which piece is missing.
+- **QEMU prints nothing:** drop `quiet` from the `-append` line in `run.sh` to
+  see the kernel boot log.

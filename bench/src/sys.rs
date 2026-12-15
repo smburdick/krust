@@ -1,0 +1,205 @@
+//! Linux system calls the bench needs, declared by hand (no libc crate).
+//! On other systems (e.g. macOS) the tuning calls report "unsupported" and
+//! the bench runs untuned.
+
+use std::io;
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::io;
+
+    #[repr(C)]
+    struct SchedParam {
+        sched_priority: c_int,
+    }
+
+    extern "C" {
+        fn getpid() -> c_int;
+        fn mount(
+            source: *const c_char,
+            target: *const c_char,
+            fstype: *const c_char,
+            flags: c_ulong,
+            data: *const c_void,
+        ) -> c_int;
+        fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int;
+        // pthread_t is a pointer (musl) or unsigned long (glibc): 64 bits either way
+        fn pthread_self() -> usize;
+        fn pthread_setschedparam(thread: usize, policy: c_int, param: *const SchedParam) -> c_int;
+        fn pthread_getschedparam(
+            thread: usize,
+            policy: *mut c_int,
+            param: *mut SchedParam,
+        ) -> c_int;
+        fn sched_getcpu() -> c_int;
+        fn mlockall(flags: c_int) -> c_int;
+        fn sync();
+        fn reboot(cmd: c_int) -> c_int;
+    }
+
+    const SCHED_FIFO: c_int = 1;
+    const MCL_CURRENT: c_int = 1;
+    const MCL_FUTURE: c_int = 2;
+    const RB_POWER_OFF: c_int = 0x4321_fedc_u32 as c_int;
+
+    fn check(ret: c_int) -> io::Result<()> {
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn is_pid1() -> bool {
+        unsafe { getpid() == 1 }
+    }
+
+    pub fn mount_proc() -> io::Result<()> {
+        let s = c"proc".as_ptr();
+        check(unsafe { mount(s, c"/proc".as_ptr(), s, 0, std::ptr::null()) })
+    }
+
+    pub fn pin_to_cpu(cpu: usize) -> io::Result<()> {
+        let mut mask = [0u8; 128]; // cpu_set_t: 1024 bits
+        if cpu >= mask.len() * 8 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        mask[cpu / 8] |= 1 << (cpu % 8);
+        check(unsafe { sched_setaffinity(0, mask.len(), mask.as_ptr()) })
+    }
+
+    /// Make the calling thread SCHED_FIFO. Not sched_setscheduler(): musl
+    /// implements that as a stub that always fails with ENOSYS (POSIX gives
+    /// it a per-process meaning Linux doesn't have). The pthread call sets
+    /// the calling thread's policy on both musl and glibc, and we read it
+    /// back to be sure.
+    pub fn set_fifo(priority: i32) -> io::Result<()> {
+        let p = SchedParam {
+            sched_priority: priority,
+        };
+        let err = unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &p) };
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err)); // returned, not errno
+        }
+        let (mut policy, mut got) = (-1, SchedParam { sched_priority: -1 });
+        let err = unsafe { pthread_getschedparam(pthread_self(), &mut policy, &mut got) };
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        if policy != SCHED_FIFO || got.sched_priority != priority {
+            return Err(io::Error::other(format!(
+                "policy reads back as {policy}, priority {}",
+                got.sched_priority
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn lock_memory() -> io::Result<()> {
+        check(unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) })
+    }
+
+    pub fn current_cpu() -> Option<usize> {
+        let c = unsafe { sched_getcpu() };
+        (c >= 0).then_some(c as usize)
+    }
+
+    pub fn power_off() -> ! {
+        unsafe {
+            sync();
+            reboot(RB_POWER_OFF);
+        }
+        loop {
+            std::thread::park(); // reboot only fails without CAP_SYS_BOOT
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use std::io;
+
+    fn unsupported() -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    pub fn is_pid1() -> bool {
+        false
+    }
+    pub fn mount_proc() -> io::Result<()> {
+        unsupported()
+    }
+    pub fn pin_to_cpu(_cpu: usize) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn set_fifo(_priority: i32) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn lock_memory() -> io::Result<()> {
+        unsupported()
+    }
+    pub fn current_cpu() -> Option<usize> {
+        None
+    }
+    pub fn power_off() -> ! {
+        std::process::exit(0)
+    }
+}
+
+pub use imp::*;
+
+/// Real-time throttling stops SCHED_FIFO tasks for 50 ms out of every
+/// second by default, which would show up as a huge latency tail. Turn it
+/// off (needs root; this is what `sched_rt_runtime_us = -1` means).
+pub fn disable_rt_throttling() -> io::Result<()> {
+    std::fs::write("/proc/sys/kernel/sched_rt_runtime_us", "-1")
+}
+
+/// Per-IRQ, per-CPU interrupt counts from /proc/interrupts.
+pub struct Interrupts {
+    pub ncpu: usize,
+    pub rows: Vec<(String, Vec<u64>, String)>, // (irq, counts per cpu, description)
+}
+
+pub fn interrupts() -> Option<Interrupts> {
+    let text = std::fs::read_to_string("/proc/interrupts").ok()?;
+    let mut lines = text.lines();
+    let ncpu = lines.next()?.split_whitespace().count();
+    let mut rows = Vec::new();
+    for line in lines {
+        let mut tok = line.split_whitespace();
+        let Some(irq) = tok.next() else { continue };
+        let mut counts = Vec::with_capacity(ncpu);
+        let mut rest = Vec::new();
+        for t in tok {
+            match t.parse::<u64>() {
+                Ok(v) if counts.len() < ncpu && rest.is_empty() => counts.push(v),
+                _ => rest.push(t),
+            }
+        }
+        counts.resize(ncpu, 0);
+        rows.push((
+            irq.trim_end_matches(':').to_string(),
+            counts,
+            rest.join(" "),
+        ));
+    }
+    Some(Interrupts { ncpu, rows })
+}
+
+/// (voluntary, involuntary) context switches of this process so far.
+pub fn context_switches() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        text.lines()
+            .find(|l| l.starts_with(name))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    Some((
+        field("voluntary_ctxt_switches")?,
+        field("nonvoluntary_ctxt_switches")?,
+    ))
+}

@@ -1,0 +1,12 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2021"
+
+# The Linux (and macOS) side of the experiment: runs decoder::sim exactly
+# as krust's `decode` command does. See bench/README.md.
+
+[dependencies]
+decoder = { path = "../decoder" }
+# Nothing else, on purpose: system calls are declared by hand (src/sys.rs),
+# so the bench builds offline and the static binary stays small.

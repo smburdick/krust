@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "decoder"]
+members = ["kernel", "decoder", "bench"]
 # Plain `cargo build` / `cargo test` skip the kernel (it only builds for the
 # bare-metal target, via the Makefile).
-default-members = ["decoder"]
+default-members = ["decoder", "bench"]
 
 # Profiles live here, so the decoder is compiled IDENTICALLY for krust and Linux.
 [profile.dev]

@@ -1,0 +1,257 @@
+//! The decoder experiment under an operating system, for comparison with
+//! krust. Runs `decoder::sim::run` -- the same code as krust's `decode`
+//! command -- timed with the same ARM generic-timer counter, read from user
+//! space. Same arguments give the same logical-failure count as krust, so
+//! any difference in the latency histogram comes from the platform.
+//!
+//! As PID 1 (inside the initramfs `run.sh` builds) it also mounts /proc
+//! and powers the machine off when it is done.
+
+mod sys;
+
+use decoder::hist::Histogram;
+use decoder::sim::{self, Code, Scratch};
+
+const USAGE: &str = "\
+usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [--cpu N] [--fifo] [--mlock]
+  rep: d in 2..=1024   surf: odd d in 3..=31
+  p_ppm in 0..=1000000, n >= 1, seed != 0
+  --cpu N   pin to CPU N            (Linux)
+  --fifo    SCHED_FIFO priority 50, RT throttling off  (Linux, root)
+  --mlock   lock all memory          (Linux, root)";
+
+struct Opts {
+    code: Code,
+    d: usize,
+    p_ppm: u64,
+    n: u64,
+    seed: u64,
+    cpu: Option<usize>,
+    fifo: bool,
+    mlock: bool,
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--cpu" => {
+                let v = it.next().ok_or("--cpu needs a CPU number")?;
+                cpu = Some(v.parse().map_err(|_| format!("bad CPU number: {v}"))?);
+            }
+            "--fifo" => fifo = true,
+            "--mlock" => mlock = true,
+            s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
+            s => pos.push(s),
+        }
+    }
+    let [code, d, p, n, seed] = pos[..] else {
+        return Err("expected 5 arguments".into());
+    };
+    let code = Code::parse(code).ok_or(format!("unknown code: {code} (rep or surf)"))?;
+    let num = |s: &str| s.parse::<u64>().map_err(|_| format!("not a number: {s}"));
+    let (d, p_ppm, n, seed) = (num(d)? as usize, num(p)?, num(n)?, num(seed)?);
+    if !(code.valid(d) && p_ppm <= 1_000_000 && n > 0 && seed != 0) {
+        return Err("argument out of range".into());
+    }
+    Ok(Opts {
+        code,
+        d,
+        p_ppm,
+        n,
+        seed,
+        cpu,
+        fifo,
+        mlock,
+    })
+}
+
+/// The ARM generic timer, the same counter krust uses: ticks at CNTFRQ_EL0
+/// (62.5 MHz under QEMU, 24 MHz on Apple silicon, 54 MHz on a Pi 4).
+#[cfg(target_arch = "aarch64")]
+mod clock {
+    pub fn now() -> u64 {
+        let v: u64;
+        // isb: don't let the read happen early (same as krust's timer::now)
+        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) v, options(nostack)) };
+        v
+    }
+    pub fn freq() -> u64 {
+        let v: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack, preserves_flags))
+        };
+        v
+    }
+}
+
+/// Fallback for non-ARM hosts (only useful for testing the bench itself).
+#[cfg(not(target_arch = "aarch64"))]
+mod clock {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static T0: OnceLock<Instant> = OnceLock::new();
+    pub fn now() -> u64 {
+        T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+    pub fn freq() -> u64 {
+        1_000_000_000
+    }
+}
+
+fn main() {
+    let pid1 = sys::is_pid1();
+    if pid1 {
+        if let Err(e) = sys::mount_proc() {
+            println!("bench: mounting /proc failed: {e}");
+        }
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let status = match parse(&args) {
+        Ok(opts) => {
+            run(&opts);
+            0
+        }
+        Err(e) => {
+            println!("bench: {e}\n{USAGE}");
+            2
+        }
+    };
+
+    if pid1 {
+        sys::power_off(); // PID 1 must never exit: the kernel would panic
+    }
+    std::process::exit(status);
+}
+
+fn run(o: &Opts) {
+    // -- environment ------------------------------------------------------
+    if let Ok(v) = std::fs::read_to_string("/proc/version") {
+        println!("bench: {}", v.trim());
+    } else {
+        println!(
+            "bench: {} ({})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+    if let Ok(c) = std::fs::read_to_string("/proc/cmdline") {
+        println!("bench: cmdline: {}", c.trim());
+    }
+    let freq = clock::freq();
+    println!("bench: counter {} Hz", freq);
+
+    // -- tuning (order matters: pin first, so the rest happens on that CPU)
+    let mut config = Vec::new();
+    if let Some(cpu) = o.cpu {
+        report("pin to CPU", sys::pin_to_cpu(cpu));
+        config.push(format!("cpu={cpu}"));
+    }
+    if o.mlock {
+        report("mlockall", sys::lock_memory());
+        config.push("mlock".into());
+    }
+    if o.fifo {
+        report("RT throttling off", sys::disable_rt_throttling());
+        report("SCHED_FIFO 50", sys::set_fifo(50));
+        config.push("fifo".into());
+    }
+    if config.is_empty() {
+        config.push("untuned".into());
+    }
+    println!("bench: config: {}", config.join(" "));
+
+    // -- the experiment ---------------------------------------------------
+    let irq_before = sys::interrupts();
+    let cs_before = sys::context_switches();
+    let cpu_before = sys::current_cpu();
+
+    let mut scratch = Box::new(Scratch::new());
+    let mut hist = Box::new(Histogram::new());
+    let fails = sim::run(
+        o.code,
+        o.d,
+        o.p_ppm,
+        o.n,
+        o.seed,
+        &mut scratch,
+        &mut hist,
+        clock::now,
+    );
+
+    let cpu_after = sys::current_cpu();
+    let cs_after = sys::context_switches();
+    let irq_after = sys::interrupts();
+
+    // -- results: the first lines match krust's `decode` output exactly ---
+    println!(
+        "{} d={} p={} ppm n={} seed={}",
+        o.code.name(),
+        o.d,
+        o.p_ppm,
+        o.n,
+        o.seed
+    );
+    println!(
+        "logical failures: {} ({} ppm)",
+        fails,
+        fails * 1_000_000 / o.n
+    );
+    let mut text = String::new();
+    hist.report(&mut text, "decode", freq)
+        .expect("formatting to a String");
+    print!("{text}");
+
+    // -- what the OS did meanwhile ----------------------------------------
+    if let (Some(a), Some(b)) = (cpu_before, cpu_after) {
+        println!("bench: ran on CPU {a} (start) / {b} (end)");
+    }
+    if let (Some((v0, i0)), Some((v1, i1))) = (cs_before, cs_after) {
+        println!(
+            "bench: context switches during run: {} voluntary, {} involuntary",
+            v1 - v0,
+            i1 - i0
+        );
+    }
+    if let (Some(before), Some(after)) = (irq_before, irq_after) {
+        print_interrupt_deltas(&before, &after);
+    }
+}
+
+fn report(what: &str, r: std::io::Result<()>) {
+    match r {
+        Ok(()) => println!("bench: {what}: ok"),
+        Err(e) => println!("bench: {what}: FAILED ({e})"),
+    }
+}
+
+/// Interrupts that arrived during the run, per CPU: on an isolated core
+/// this should be (close to) nothing.
+fn print_interrupt_deltas(before: &sys::Interrupts, after: &sys::Interrupts) {
+    let n = after.ncpu;
+    let mut header = format!("bench: interrupts during run:\n  {:>8}", "irq");
+    for c in 0..n {
+        header += &format!(" {:>8}", format!("CPU{c}"));
+    }
+    println!("{header}");
+    let mut any = false;
+    for (irq, counts, desc) in &after.rows {
+        let old = before.rows.iter().find(|(i, _, _)| i == irq).map(|r| &r.1);
+        let delta: Vec<u64> = (0..n)
+            .map(|c| counts[c].saturating_sub(old.map_or(0, |o| o.get(c).copied().unwrap_or(0))))
+            .collect();
+        if delta.iter().any(|&d| d > 0) {
+            any = true;
+            let mut line = format!("  {:>8}", irq);
+            for d in &delta {
+                line += &format!(" {:>8}", d);
+            }
+            println!("{line}  {desc}");
+        }
+    }
+    if !any {
+        println!("  (none)");
+    }
+}
