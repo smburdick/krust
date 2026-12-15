@@ -1,0 +1,243 @@
+//! Latency histogram, shared by krust and the Linux bench so both compute
+//! percentiles the same way and print identical reports.
+//!
+//! Durations are in counter ticks. Below `EXACT` ticks every value has its
+//! own bucket. Above, buckets are logarithmic: each power of two is split
+//! into `SUB` buckets, so a value is known to within 1/SUB (1.6%) all the way
+//! up to 2^64. min and max are always exact. (The same idea as
+//! HdrHistogram: fixed memory, bounded relative error, any range.)
+
+use core::fmt;
+
+/// Values below this are recorded exactly (~16 us at QEMU's 62.5 MHz).
+pub const EXACT: u64 = 1024;
+const EXACT_BITS: u32 = 10; // EXACT = 2^10
+const SUB_BITS: u32 = 6;
+const SUB: usize = 1 << SUB_BITS; // buckets per power of two above EXACT
+const BUCKETS: usize = EXACT as usize + (64 - EXACT_BITS as usize) * SUB;
+
+pub struct Histogram {
+    buckets: [u32; BUCKETS],
+    count: u32,
+    above_exact: u32, // samples >= EXACT ticks
+    min: u64,
+    max: u64,
+}
+
+/// Bucket index for a value.
+fn bucket(t: u64) -> usize {
+    if t < EXACT {
+        return t as usize;
+    }
+    let e = 63 - t.leading_zeros(); // t is in [2^e, 2^(e+1)), e >= 10
+    let sub = (t >> (e - SUB_BITS)) as usize & (SUB - 1); // next 6 bits
+    EXACT as usize + (e - EXACT_BITS) as usize * SUB + sub
+}
+
+/// Largest value that lands in bucket `i` (what percentiles report, so a
+/// percentile above EXACT is an upper bound, at most 1.6% high).
+fn bucket_max(i: usize) -> u64 {
+    if i < EXACT as usize {
+        return i as u64;
+    }
+    let k = i - EXACT as usize;
+    let e = EXACT_BITS + (k / SUB) as u32;
+    let sub = (k % SUB) as u64;
+    let lo = (SUB as u64 + sub) << (e - SUB_BITS);
+    lo + (1u64 << (e - SUB_BITS)) - 1
+}
+
+impl Histogram {
+    pub const fn new() -> Self {
+        Self {
+            buckets: [0; BUCKETS],
+            count: 0,
+            above_exact: 0,
+            min: u64::MAX,
+            max: 0,
+        }
+    }
+
+    /// Clear in place. (Not `*self = Self::new()`: that builds an 18 KB
+    /// temporary on the stack and copies it over, which overflowed krust's
+    /// 16 KB stack.)
+    pub fn reset(&mut self) {
+        self.buckets.fill(0);
+        self.count = 0;
+        self.above_exact = 0;
+        self.min = u64::MAX;
+        self.max = 0;
+    }
+
+    pub fn record(&mut self, ticks: u64) {
+        self.count += 1;
+        self.min = self.min.min(ticks);
+        self.max = self.max.max(ticks);
+        if ticks >= EXACT {
+            self.above_exact += 1;
+        }
+        self.buckets[bucket(ticks)] += 1;
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Samples that took >= EXACT ticks.
+    pub fn above_exact(&self) -> u32 {
+        self.above_exact
+    }
+
+    pub fn min(&self) -> Option<u64> {
+        (self.count > 0).then_some(self.min)
+    }
+
+    pub fn max(&self) -> Option<u64> {
+        (self.count > 0).then_some(self.max)
+    }
+
+    /// Smallest t such that at least `per_100k`/100000 of the samples took
+    /// <= t ticks (exact below EXACT; above, an upper bound within 1.6%,
+    /// and never more than max). None if there are no samples.
+    pub fn percentile(&self, per_100k: u32) -> Option<u64> {
+        if self.count == 0 {
+            return None;
+        }
+        let target = (self.count as u64 * per_100k as u64)
+            .div_ceil(100_000)
+            .max(1);
+        let mut sum: u64 = 0;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            sum += c as u64;
+            if sum >= target {
+                return Some(bucket_max(i).min(self.max));
+            }
+        }
+        Some(self.max)
+    }
+
+    /// Write the standard report: count, min, p50, p99, p99.9, p99.99, max,
+    /// in ticks and in nanoseconds (`freq` = counter frequency in Hz).
+    /// Values marked `~` are from log buckets (upper bounds, within 1.6%).
+    pub fn report(&self, w: &mut dyn fmt::Write, label: &str, freq: u64) -> fmt::Result {
+        if self.count == 0 {
+            return writeln!(w, "{}: no samples", label);
+        }
+        let freq = freq.max(1) as u128;
+        let ns = |ticks: u64| (ticks as u128 * 1_000_000_000 / freq) as u64;
+        let line = |w: &mut dyn fmt::Write, name: &str, t: u64, exact: bool| {
+            let mark = if exact { ' ' } else { '~' };
+            writeln!(
+                w,
+                "  {:<6} {}{:>8} ticks  {}{:>10} ns",
+                name,
+                mark,
+                t,
+                mark,
+                ns(t)
+            )
+        };
+
+        writeln!(
+            w,
+            "{}: {} samples, {} >= {} ticks",
+            label, self.count, self.above_exact, EXACT
+        )?;
+        line(w, "min", self.min, true)?;
+        for (name, per_100k) in [
+            ("p50", 50_000),
+            ("p99", 99_000),
+            ("p99.9", 99_900),
+            ("p99.99", 99_990),
+        ] {
+            let t = self.percentile(per_100k).unwrap_or(0);
+            line(w, name, t, t < EXACT || t == self.max)?;
+        }
+        line(w, "max", self.max, true)
+    }
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_are_consistent() {
+        // every value lands in a bucket whose range contains it, with the
+        // promised relative error, and bucket indices never go backwards
+        let mut last = 0;
+        let mut t = 0u64;
+        while t < u64::MAX / 3 {
+            let i = bucket(t);
+            assert!(i < BUCKETS);
+            assert!(i >= last);
+            last = i;
+            let hi = bucket_max(i);
+            assert!(hi >= t, "t={t} bucket_max={hi}");
+            if t >= EXACT {
+                assert!(
+                    (hi - t) as f64 / t as f64 <= 1.0 / SUB as f64,
+                    "t={t} hi={hi}"
+                );
+            } else {
+                assert_eq!(hi, t);
+            }
+            t = if t < 5000 { t + 1 } else { t + t / 97 + 1 };
+        }
+        assert_eq!(bucket(u64::MAX), BUCKETS - 1);
+    }
+
+    #[test]
+    fn percentiles() {
+        let mut h = Histogram::new();
+        for t in 1..=1000 {
+            h.record(t); // one sample each at 1..=1000 ticks
+        }
+        assert_eq!(h.percentile(50_000), Some(500));
+        assert_eq!(h.percentile(99_000), Some(990));
+        assert_eq!(h.percentile(99_900), Some(999));
+        assert_eq!((h.min(), h.max()), (Some(1), Some(1000)));
+        h.record(50_000);
+        assert_eq!(h.above_exact(), 1);
+        assert_eq!(h.percentile(100_000), Some(50_000)); // capped at max
+        let mut h = Histogram::new();
+        for _ in 0..10 {
+            h.record(30_000);
+        }
+        let p = h.percentile(50_000).unwrap();
+        assert!((30_000..=30_000 * 65 / 64).contains(&p) || p == 30_000);
+    }
+
+    #[test]
+    fn report_format() {
+        let mut h = Histogram::new();
+        h.record(125);
+        h.record(312);
+        let mut s = String::new();
+        h.report(&mut s, "decode", 62_500_000).unwrap();
+        assert_eq!(
+            s,
+            "decode: 2 samples, 0 >= 1024 ticks\n\
+             \x20 min          125 ticks         2000 ns\n\
+             \x20 p50          125 ticks         2000 ns\n\
+             \x20 p99          312 ticks         4992 ns\n\
+             \x20 p99.9        312 ticks         4992 ns\n\
+             \x20 p99.99       312 ticks         4992 ns\n\
+             \x20 max          312 ticks         4992 ns\n"
+        );
+        h.record(40_000);
+        let mut s = String::new();
+        h.report(&mut s, "decode", 62_500_000).unwrap();
+        assert!(s.contains("1 >= 1024 ticks"), "{s}");
+        assert!(
+            s.contains("  max        40000 ticks       640000 ns"),
+            "{s}"
+        );
+    }
+}

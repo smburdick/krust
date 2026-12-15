@@ -1,4 +1,4 @@
-use crate::{DecodingGraph, flip};
+use crate::{flip, DecodingGraph};
 
 /// All scratch memory for one decode. V = max vertices, E = max edges.
 pub struct Workspace<const V: usize, const E: usize> {
@@ -7,16 +7,21 @@ pub struct Workspace<const V: usize, const E: usize> {
     fused: [u32; E],
     peel: [PeelNode; V],
     order: [u32; V],
+    head: [u32; V], // adjacency lists of grown edges, see `Adjacency`
+    next: [[u32; 2]; E],
 }
 
 impl<const V: usize, const E: usize> Workspace<V, E> {
-    pub fn new() -> Self {
+    /// `const`, so krust can keep a workspace in a static.
+    pub const fn new() -> Self {
         Self {
-            nodes: [Node::default(); V],
+            nodes: [Node::ZERO; V],
             support: [0; E],
             fused: [0; E],
-            peel: [PeelNode::default(); V],
+            peel: [PeelNode::ZERO; V],
             order: [0; V],
+            head: [0; V],
+            next: [[0; 2]; E],
         }
     }
 }
@@ -35,12 +40,20 @@ pub(crate) struct Node {
     boundary: bool,
 }
 
+impl Node {
+    const ZERO: Node = Node {
+        parent: 0,
+        size: 0,
+        parity: false,
+        boundary: false,
+    };
+}
+
 pub(crate) struct Clusters<'a> {
-    nodes: &'a mut [Node],   // len = number of vertices
+    nodes: &'a mut [Node], // len = number of vertices
 }
 
 impl<'a> Clusters<'a> {
-
     /// Vertices >= n_checks are boundaries; `defects` lists the fired checks.
     pub fn new(nodes: &'a mut [Node], n_checks: usize, defects: &[u32]) -> Self {
         for (v, node) in nodes.iter_mut().enumerate() {
@@ -84,9 +97,8 @@ impl<'a> Clusters<'a> {
 
     pub fn is_active(&mut self, v: usize) -> bool {
         let r = self.find(v);
-        return self.nodes[r].parity && !self.nodes[r].boundary
+        return self.nodes[r].parity && !self.nodes[r].boundary;
     }
-
 }
 
 /// Grow active clusters by half-edges until none are active.
@@ -135,11 +147,77 @@ pub(crate) struct PeelNode {
     defect: bool,
 }
 
-fn peel(g: &DecodingGraph, support: &[u8], defects: &[u32],
-        nodes: &mut [PeelNode], order: &mut [u32], correction: &mut [u64]) {
+impl PeelNode {
+    const ZERO: PeelNode = PeelNode {
+        parent_edge: 0,
+        visited: false,
+        defect: false,
+    };
+}
+
+/// For each vertex, a linked list of the fully grown edges touching it,
+/// threaded through two arrays: `head[v]` is v's first entry, and entry
+/// `2q + s` (edge q, endpoint s) continues at `next[q][s]`.
+///
+/// Building it is O(V + E), and walking a vertex's list costs its degree,
+/// which keeps peeling linear instead of scanning every edge per vertex.
+/// The lists come out in increasing edge order, the same order a full scan
+/// would visit, so peeling picks exactly the same spanning forest.
+struct Adjacency<'a> {
+    head: &'a mut [u32],
+    next: &'a mut [[u32; 2]],
+}
+
+impl<'a> Adjacency<'a> {
+    fn build(
+        g: &DecodingGraph,
+        support: &[u8],
+        head: &'a mut [u32],
+        next: &'a mut [[u32; 2]],
+    ) -> Self {
+        head.fill(NONE);
+        // insert at the front in decreasing edge order -> lists end up increasing
+        for (q, &[u, v]) in g.edges.iter().enumerate().rev() {
+            if support[q] != 2 {
+                continue;
+            }
+            for (s, w) in [u, v].into_iter().enumerate() {
+                next[q][s] = head[w as usize];
+                head[w as usize] = (2 * q + s) as u32;
+            }
+        }
+        Self { head, next }
+    }
+
+    /// Calls `f(q)` for each grown edge q touching x, in increasing q.
+    fn for_each(&self, x: usize, mut f: impl FnMut(usize)) {
+        let mut entry = self.head[x];
+        while entry != NONE {
+            let (q, s) = (entry as usize / 2, entry as usize % 2);
+            f(q);
+            entry = self.next[q][s];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn peel(
+    g: &DecodingGraph,
+    support: &[u8],
+    defects: &[u32],
+    nodes: &mut [PeelNode],
+    order: &mut [u32],
+    head: &mut [u32],
+    next: &mut [[u32; 2]],
+    correction: &mut [u64],
+) {
     // Reset every vertex: no parent yet, not visited, no defect
     for n in nodes.iter_mut() {
-        *n = PeelNode { parent_edge: NONE, visited: false, defect: false };
+        *n = PeelNode {
+            parent_edge: NONE,
+            visited: false,
+            defect: false,
+        };
     }
     // Mark the fired checks
     for &d in defects {
@@ -149,6 +227,7 @@ fn peel(g: &DecodingGraph, support: &[u8], defects: &[u32],
     // BFS spanning forest over the fully grown edges. order[head..tail] is
     // the queue; afterwards order[..tail] is the visit order. Boundaries are
     // tried as roots first, so a cluster touching a boundary is rooted there.
+    let adj = Adjacency::build(g, support, head, next);
     let (mut head, mut tail) = (0, 0);
     let seeds = (g.n_checks()..g.n_vertices()).chain(0..g.n_checks());
     for s in seeds {
@@ -161,14 +240,9 @@ fn peel(g: &DecodingGraph, support: &[u8], defects: &[u32],
         while head < tail {
             let x = order[head] as usize;
             head += 1;
-            for (q, &[u, v]) in g.edges.iter().enumerate() {
-                if support[q] != 2 {
-                    continue;
-                }
+            adj.for_each(x, |q| {
+                let [u, v] = g.edges[q];
                 let (u, v) = (u as usize, v as usize);
-                if u != x && v != x {
-                    continue; // edge doesn't touch x
-                }
                 let y = if u == x { v } else { u }; // the other end
                 if !nodes[y].visited {
                     nodes[y].parent_edge = q as u32;
@@ -176,7 +250,7 @@ fn peel(g: &DecodingGraph, support: &[u8], defects: &[u32],
                     order[tail] = y as u32;
                     tail += 1;
                 }
-            }
+            });
         }
     }
     for i in (0..tail).rev() {
@@ -189,11 +263,11 @@ fn peel(g: &DecodingGraph, support: &[u8], defects: &[u32],
             continue;
         }
 
-        flip(correction, q as usize);          // take the edge to the parent
-        nodes[v].defect = false;               // v is now satisfied
+        flip(correction, q as usize); // take the edge to the parent
+        nodes[v].defect = false; // v is now satisfied
         let [a, b] = g.edges[q as usize];
         let p = (if a as usize == v { b } else { a }) as usize; // the parent
-        nodes[p].defect ^= true;               // the defect moves up to the parent
+        nodes[p].defect ^= true; // the defect moves up to the parent
     }
 
     debug_assert!(
@@ -217,10 +291,17 @@ pub fn decode<const V: usize, const E: usize>(
     assert!(nv <= V && ne <= E, "decode: graph larger than workspace");
     let mut c = Clusters::new(&mut ws.nodes[..nv], g.n_checks(), defects);
     grow(g, &mut c, &mut ws.support[..ne], &mut ws.fused[..ne]);
-    peel(g, &ws.support[..ne], defects,
-         &mut ws.peel[..nv], &mut ws.order[..nv], correction);
+    peel(
+        g,
+        &ws.support[..ne],
+        defects,
+        &mut ws.peel[..nv],
+        &mut ws.order[..nv],
+        &mut ws.head[..nv],
+        &mut ws.next[..ne],
+        correction,
+    );
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -297,7 +378,7 @@ mod tests {
         let mut fused = [0u32; 5];
         grow(&g, &mut c, &mut support, &mut fused);
 
-        assert_eq!(support, [2, 2, 2, 2, 0]);   // q4 never touched
+        assert_eq!(support, [2, 2, 2, 2, 0]); // q4 never touched
         for v in 0..6 {
             assert!(!c.is_active(v));
         }
@@ -318,5 +399,4 @@ mod tests {
         decode(&g, &mut ws, &[0, 2], &mut correction);
         assert_eq!(correction, [0b00110]);
     }
-
 }

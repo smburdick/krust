@@ -1,7 +1,9 @@
 #![cfg_attr(not(test), no_std)]
 use core::fmt;
 
+pub mod hist;
 pub mod rng;
+pub mod sim;
 // mod planar;   // TODO: port to no_std (same pattern as repetition.rs)
 mod repetition;
 mod surface;
@@ -14,13 +16,12 @@ pub use uf::{decode, Workspace};
 /// ends of edge q (boundary endpoints are not real measurements).
 pub struct DecodingGraph<'a> {
     n_vertices: usize,
-    n_checks: usize,            // vertices >= n_checks are boundaries
-    edges: &'a [[u32; 2]],      // edges.len() == number of qubits
-    logical: &'a [u32],         // edge IDs in the logical's support
+    n_checks: usize,       // vertices >= n_checks are boundaries
+    edges: &'a [[u32; 2]], // edges.len() == number of qubits
+    logical: &'a [u32],    // edge IDs in the logical's support
 }
 
 impl<'a> DecodingGraph<'a> {
-
     pub fn n_qubits(&self) -> usize {
         self.edges.len()
     }
@@ -65,9 +66,6 @@ impl<'a> DecodingGraph<'a> {
         }
         cnt % 2 == 1
     }
-
-
-
 }
 
 impl fmt::Display for DecodingGraph<'_> {
@@ -81,7 +79,13 @@ impl fmt::Display for DecodingGraph<'_> {
             self.n_qubits()
         )?;
         // c = check, b = boundary
-        let kind = |v: u32| if self.is_boundary(v as usize) { 'b' } else { 'c' };
+        let kind = |v: u32| {
+            if self.is_boundary(v as usize) {
+                'b'
+            } else {
+                'c'
+            }
+        };
         for (q, &[u, v]) in self.edges.iter().enumerate() {
             let tag = if self.logical.contains(&(q as u32)) {
                 "  <- logical"

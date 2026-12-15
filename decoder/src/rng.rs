@@ -1,4 +1,3 @@
-
 pub struct XorShift64 {
     state: u64,
 }

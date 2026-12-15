@@ -22,7 +22,10 @@ impl<'a> DecodingGraph<'a> {
     /// Rotated surface code of odd distance d >= 3. `edges` must hold
     /// d*d entries (one per data qubit) and `logical` d entries.
     pub fn rotated_surface(d: usize, edges: &'a mut [[u32; 2]], logical: &'a mut [u32]) -> Self {
-        assert!(d >= 3 && d % 2 == 1, "rotated surface code needs odd d >= 3");
+        assert!(
+            d >= 3 && d % 2 == 1,
+            "rotated surface code needs odd d >= 3"
+        );
         assert!(edges.len() == d * d && logical.len() == d);
 
         let h = (d - 1) / 2; // Z checks per row of plaquettes
@@ -144,10 +147,16 @@ mod tests {
                             qs.push(r * d + c);
                         }
                     }
-                    assert!(syndrome_of(&g, &qs).iter().all(|&w| w == 0), "X plaquette ({i},{j})");
+                    assert!(
+                        syndrome_of(&g, &qs).iter().all(|&w| w == 0),
+                        "X plaquette ({i},{j})"
+                    );
                     let mut e = zero.clone();
                     qs.iter().for_each(|&q| flip(&mut e, q));
-                    assert!(!g.logical_flipped(&e, &zero), "X plaquette ({i},{j}) flips logical");
+                    assert!(
+                        !g.logical_flipped(&e, &zero),
+                        "X plaquette ({i},{j}) flips logical"
+                    );
                 }
             }
         }

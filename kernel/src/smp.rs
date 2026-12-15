@@ -70,18 +70,26 @@ pub fn psci_version() -> (u32, u32) {
 #[no_mangle]
 pub extern "C" fn secondary_main() -> ! {
     crate::mmu::enable();
+    // Core 1's job is to run with no interrupts at all (the decode1
+    // experiment depends on it). PSCI CPU_ON starts it with DAIF masked and
+    // nothing here unmasks it; make that a checked fact, not an assumption.
+    assert!(
+        read_sysreg!("DAIF") & (1 << 7) != 0,
+        "core 1 started with IRQs unmasked"
+    );
     CORE1_MPIDR.store(read_sysreg!("MPIDR_EL1"), Ordering::Relaxed);
     CORE1_SCTLR.store(read_sysreg!("SCTLR_EL1"), Ordering::Relaxed);
     CORE1_ALIVE.store(true, Ordering::Release);
     loop {
         if let Some(job) = jobs::JOBS.pop() {
             let start = now();
-            run(job.kind);
+            let value = run(job.kind);
             let end = now();
             let r = JobResult {
                 id: job.id,
                 start,
                 end,
+                value,
             };
             while !jobs::RESULTS.push(r) {
                 core::hint::spin_loop();

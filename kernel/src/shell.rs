@@ -7,6 +7,7 @@ use crate::qec;
 use crate::read_sysreg;
 use crate::smp;
 use crate::stats;
+use crate::stats::Print;
 use crate::timer::now;
 use crate::uart::*;
 use crate::utils::*;
@@ -28,6 +29,11 @@ impl Shell {
             len: 0,
         }
     }
+    // Never inlined: kernel_main's stack frame is reserved at boot, before
+    // mmu::init() maps the guard page, so anything big inlined into it can
+    // overflow the stack silently. Commands get their own frame, allocated
+    // when they run, with the guard page in place.
+    #[inline(never)]
     pub fn execute(&mut self) {
         let line = core::str::from_utf8(&self.buf[..self.len]).unwrap_or("?");
         let mut tokens = line.split_whitespace();
@@ -44,6 +50,7 @@ impl Shell {
                 println!("\tpeek <addr> (inspect addr)");
                 println!("\tpoke <addr> <val> (set address)");
                 println!("\tdecode <rep|surf> <d> <p_ppm> <n> <seed> (union-find decoding run)");
+                println!("\tdecode1 ... (the same, on core 1: no interrupts)");
                 println!();
             }
             "ticks" => {
@@ -234,34 +241,45 @@ impl Shell {
                 rtt.print("round trip");
                 c1.print("on core 1");
             }
-            "decode" => {
-                // decode <rep|surf> <d> <p_ppm> <n> <seed>: n shots at error
-                // rate p_ppm / 1e6, union-find on core 0
-                match (
-                    tokens.next().and_then(qec::Code::parse),
-                    tokens.next().and_then(parse_usize),
-                    tokens.next().and_then(parse_usize),
-                    tokens.next().and_then(parse_usize),
-                    tokens.next().and_then(parse_usize),
-                ) {
-                    (Some(code), Some(d), Some(p), Some(n), Some(seed))
-                        if code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0 =>
-                    {
-                        let mut h = stats::DECODE.lock();
-                        h.reset();
-                        let fails = qec::run(code, d, p as u64, n as u64, seed as u64, &mut h);
-                        println!("{} d={} p={} ppm n={} seed={}", code.name(), d, p, n, seed);
-                        println!(
-                            "logical failures: {} ({} ppm)",
-                            fails,
-                            fails * 1_000_000 / n as u64
-                        );
-                        h.print("decode");
+            "decode" | "decode1" => {
+                // decode  <rep|surf> <d> <p_ppm> <n> <seed>: n shots at error
+                //         rate p_ppm / 1e6, union-find, on core 0 (this core,
+                //         timer interrupts on)
+                // decode1 ...: the same run on core 1, which takes no
+                //         interrupts: the fair match for Linux's isolated CPU 1
+                match decode_args(&mut tokens) {
+                    Some((code, d, p, n, seed)) => {
+                        let fails = if cmd == "decode" {
+                            let mut h = stats::DECODE.lock();
+                            h.reset();
+                            Some(qec::run(code, d, p, n, seed, &mut h))
+                        } else {
+                            run_on_core1(code, d, p, n, seed)
+                        };
+                        if let Some(fails) = fails {
+                            println!("{} d={} p={} ppm n={} seed={}", code.name(), d, p, n, seed);
+                            println!(
+                                "logical failures: {} ({} ppm)",
+                                fails,
+                                fails * 1_000_000 / n
+                            );
+                            stats::DECODE.lock().print("decode");
+                            if cmd == "decode" {
+                                println!("ran on core 0 (timer interrupts on)");
+                            } else {
+                                println!("ran on core 1 (interrupts masked)");
+                            }
+                        }
                     }
-                    _ => {
-                        println!("usage: decode <rep|surf> <d> <p_ppm> <n> <seed>");
-                        println!("  rep: d in 2..=64   surf: odd d in 3..=7");
+                    None => {
+                        println!("usage: decode|decode1 <rep|surf> <d> <p_ppm> <n> <seed>");
+                        println!(
+                            "  rep: d in 2..={}   surf: odd d in 3..={}",
+                            qec::Code::Repetition.max_d(),
+                            qec::Code::Surface.max_d()
+                        );
                         println!("  p_ppm in 0..=1000000, n >= 1, seed != 0");
+                        println!("  decode runs on core 0, decode1 on core 1");
                     }
                 }
             }
@@ -315,7 +333,12 @@ impl Shell {
 /// Every submitted job's result must be collected, or a later command
 /// (e.g. ping) will pick up the stale result and see the wrong id.
 fn wait_result() -> Option<JobResult> {
-    let deadline = now() + read_sysreg!("CNTFRQ_EL0");
+    wait_result_for(read_sysreg!("CNTFRQ_EL0"))
+}
+
+/// Like wait_result, but gives up after `ticks` counter ticks.
+fn wait_result_for(ticks: u64) -> Option<JobResult> {
+    let deadline = now() + ticks;
     loop {
         if let Some(r) = collect() {
             return Some(r);
@@ -324,5 +347,71 @@ fn wait_result() -> Option<JobResult> {
             return None;
         }
         core::hint::spin_loop();
+    }
+}
+
+/// Like wait_result_for, but core 0 sleeps (WFI) between checks instead of
+/// spinning. For long waits such as decode1, where core 0 should sit idle
+/// the way Linux's idle CPU 0 does: a spinning core 0 reads the counter
+/// millions of times a second, and under QEMU that measurably slowed every
+/// decode on core 1. Wakes on each timer tick (1 Hz) or UART interrupt.
+fn wait_result_idle(ticks: u64) -> Option<JobResult> {
+    let deadline = now() + ticks;
+    loop {
+        if let Some(r) = collect() {
+            return Some(r);
+        }
+        if now() > deadline {
+            return None;
+        }
+        unsafe { asm!("wfi", options(nostack)) };
+    }
+}
+
+/// Parse `<rep|surf> <d> <p_ppm> <n> <seed>` for decode/decode1. None if
+/// anything is missing or out of range.
+fn decode_args<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+) -> Option<(qec::Code, usize, u64, u64, u64)> {
+    let code = qec::Code::parse(tokens.next()?)?;
+    let mut num = || tokens.next()?.parse::<u64>().ok();
+    let d = num()? as usize;
+    let (p, n, seed) = (num()?, num()?, num()?);
+    (code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0).then_some((code, d, p, n, seed))
+}
+
+const DECODE_JOB_ID: u32 = 0xDEC0;
+
+/// Run a decode batch on core 1 and wait for it (up to 10 minutes: a big
+/// run takes a while). Returns the failure count; times are in stats::DECODE.
+fn run_on_core1(code: qec::Code, d: usize, p: u64, n: u64, seed: u64) -> Option<u64> {
+    if n > u32::MAX as u64 {
+        println!("decode1: n must be below 2^32");
+        return None;
+    }
+    let job = Job {
+        id: DECODE_JOB_ID,
+        kind: JobKind::Decode {
+            code,
+            d: d as u32,
+            p_ppm: p as u32,
+            n: n as u32,
+            seed,
+        },
+    };
+    if !submit(job) {
+        println!("job queue full");
+        return None;
+    }
+    match wait_result_idle(600 * read_sysreg!("CNTFRQ_EL0")) {
+        Some(r) if r.id == DECODE_JOB_ID => Some(r.value),
+        Some(r) => {
+            println!("decode1: unexpected result from core 1 (job id {})", r.id);
+            None
+        }
+        None => {
+            println!("decode1: no result from core 1 within 10 minutes");
+            None
+        }
     }
 }

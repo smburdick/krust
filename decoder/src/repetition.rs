@@ -1,7 +1,6 @@
 use super::DecodingGraph;
 
 impl<'a> DecodingGraph<'a> {
-
     /// Repetition code of distance d: d qubits in a line, d-1 checks between
     /// neighbors, boundary vertices d-1 (left) and d (right).
     pub fn repetition(d: usize, edges: &'a mut [[u32; 2]], logical: &'a mut [u32]) -> Self {
@@ -16,10 +15,9 @@ impl<'a> DecodingGraph<'a> {
             n_vertices: d + 1,
             n_checks: d - 1,
             edges,
-            logical
+            logical,
         }
     }
-
 }
 
 #[cfg(test)]

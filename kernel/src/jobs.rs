@@ -1,11 +1,24 @@
 use crate::println;
+use crate::qec::{self, Code};
 use crate::ringbuf::RingBuffer;
+use crate::stats;
 
 #[derive(Clone, Copy)]
 pub enum JobKind {
     Nop,       // do nothing: measures pure queue overhead
     Spin(u32), // busy-loop n iterations: a known amount of work
     PrintTest(u32),
+    /// A whole `decode` run on core 1 (the shell's `decode1`): the same
+    /// experiment as `decode`, on the core that never takes interrupts.
+    /// Per-decode times go to stats::DECODE; the failure count comes back
+    /// in JobResult::value.
+    Decode {
+        code: Code,
+        d: u32,
+        p_ppm: u32,
+        n: u32,
+        seed: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -19,6 +32,7 @@ pub struct JobResult {
     pub id: u32,
     pub start: u64, // counter value when core 1 began the job
     pub end: u64,   // counter value when it finished
+    pub value: u64, // what the job computed (Decode: logical failures; else 0)
 }
 
 // Producer: core 0 (shell). Consumer: core 1 (worker loop).
@@ -33,18 +47,32 @@ pub fn collect() -> Option<JobResult> {
     RESULTS.pop()
 }
 
-pub fn run(kind: JobKind) {
+/// Run a job (on core 1); returns its result value.
+pub fn run(kind: JobKind) -> u64 {
     match kind {
-        JobKind::Nop => {}
+        JobKind::Nop => 0,
         JobKind::Spin(n) => {
             for i in 0..n {
                 core::hint::black_box(i);
             }
+            0
         }
         JobKind::PrintTest(n) => {
             for i in 0..n {
                 println!("core 1: line {}", i);
             }
+            0
+        }
+        JobKind::Decode {
+            code,
+            d,
+            p_ppm,
+            n,
+            seed,
+        } => {
+            let mut h = stats::DECODE.lock();
+            h.reset();
+            qec::run(code, d as usize, p_ppm as u64, n as u64, seed, &mut h)
         }
     }
 }
