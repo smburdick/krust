@@ -6,6 +6,8 @@ pub mod rng;
 mod repetition;
 mod uf;
 
+pub use uf::{decode, Workspace};
+
 /// A decoding graph: vertices are checks (stabilizers) plus boundary nodes,
 /// edges are data qubits. An error on qubit q flips the two checks at the
 /// ends of edge q (boundary endpoints are not real measurements).
@@ -108,6 +110,20 @@ pub fn words(n: usize) -> usize {
 /// Bit i of b.
 pub fn get(b: &[u64], i: usize) -> bool {
     (b[i / 64] >> (i % 64)) & 1 == 1
+}
+
+/// Write the indices of the set bits of `syndrome` below `n` into `out`,
+/// in increasing order; return how many were written. This turns a
+/// syndrome bitset into the defect list that `decode` takes.
+pub fn defects(syndrome: &[u64], n: usize, out: &mut [u32]) -> usize {
+    let mut k = 0;
+    for i in 0..n {
+        if get(syndrome, i) {
+            out[k] = i as u32;
+            k += 1;
+        }
+    }
+    k
 }
 
 /// Toggle bit i of b.

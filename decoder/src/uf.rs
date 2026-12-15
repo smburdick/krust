@@ -1,3 +1,31 @@
+use crate::{DecodingGraph, flip};
+
+/// All scratch memory for one decode. V = max vertices, E = max edges.
+pub struct Workspace<const V: usize, const E: usize> {
+    nodes: [Node; V],
+    support: [u8; E],
+    fused: [u32; E],
+    peel: [PeelNode; V],
+    order: [u32; V],
+}
+
+impl<const V: usize, const E: usize> Workspace<V, E> {
+    pub fn new() -> Self {
+        Self {
+            nodes: [Node::default(); V],
+            support: [0; E],
+            fused: [0; E],
+            peel: [PeelNode::default(); V],
+            order: [0; V],
+        }
+    }
+}
+
+impl<const V: usize, const E: usize> Default for Workspace<V, E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Node {
@@ -61,23 +89,138 @@ impl<'a> Clusters<'a> {
 
 }
 
-// // 2. Growth: grow active clusters by half-edges until none are active
-// fn grow(g: &DecodingGraph, c: &mut Clusters) -> [u8; MAX_QUBITS]   // support per edge
-// {
+/// Grow active clusters by half-edges until none are active.
+/// support[q]: 0 = untouched, 1 = half grown, 2 = fully grown (in a cluster).
+fn grow(g: &DecodingGraph, c: &mut Clusters, support: &mut [u8], fused: &mut [u32]) {
+    // grow stage
+    support.fill(0);
+    let mut n_fused = 0;
+    let mut any_active = false;
+    for round in 0.. {
+        assert!(round <= 2 * g.n_qubits(), "grow did not terminate");
+        for (q, &[u, v]) in g.edges.iter().enumerate() {
+            if support[q] == 2 {
+                continue;
+            }
+            let inc = (c.is_active(u as usize) as u8) + (c.is_active(v as usize) as u8);
+            if inc > 0 {
+                any_active = true;
+                support[q] = (support[q] + inc).min(2);
+                if support[q] == 2 {
+                    fused[n_fused] = q as u32;
+                    n_fused += 1;
+                }
+            }
+        }
+        if !any_active {
+            break;
+        }
+        // merge stage
+        for &q in &fused[..n_fused] {
+            let [u, v] = g.edges[q as usize];
+            c.union(u as usize, v as usize);
+        }
+        any_active = false;
+        n_fused = 0;
+    }
+}
 
-// }
 // // 3. Peeling: turn the grown region into a correction
-// fn peel(g: &DecodingGraph, support: &[u8; MAX_QUBITS], syndrome: u64) -> u64
-// {
+const NONE: u32 = u32::MAX;
 
-// }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PeelNode {
+    parent_edge: u32,
+    visited: bool,
+    defect: bool,
+}
 
-// // 4. The public entry point
-// pub fn decode(g: &DecodingGraph, syndrome: u64) -> u64 {
-//     let mut c = Clusters::new(g.n_vertices(), g.n_checks(), syndrome);
-//     let support = grow(g, &mut c);
-//     peel(g, &support, syndrome)
-// }
+fn peel(g: &DecodingGraph, support: &[u8], defects: &[u32],
+        nodes: &mut [PeelNode], order: &mut [u32], correction: &mut [u64]) {
+    // Reset every vertex: no parent yet, not visited, no defect
+    for n in nodes.iter_mut() {
+        *n = PeelNode { parent_edge: NONE, visited: false, defect: false };
+    }
+    // Mark the fired checks
+    for &d in defects {
+        nodes[d as usize].defect = true;
+    }
+    correction.fill(0);
+    // BFS spanning forest over the fully grown edges. order[head..tail] is
+    // the queue; afterwards order[..tail] is the visit order. Boundaries are
+    // tried as roots first, so a cluster touching a boundary is rooted there.
+    let (mut head, mut tail) = (0, 0);
+    let seeds = (g.n_checks()..g.n_vertices()).chain(0..g.n_checks());
+    for s in seeds {
+        if nodes[s].visited {
+            continue;
+        }
+        nodes[s].visited = true;
+        order[tail] = s as u32;
+        tail += 1;
+        while head < tail {
+            let x = order[head] as usize;
+            head += 1;
+            for (q, &[u, v]) in g.edges.iter().enumerate() {
+                if support[q] != 2 {
+                    continue;
+                }
+                let (u, v) = (u as usize, v as usize);
+                if u != x && v != x {
+                    continue; // edge doesn't touch x
+                }
+                let y = if u == x { v } else { u }; // the other end
+                if !nodes[y].visited {
+                    nodes[y].parent_edge = q as u32;
+                    nodes[y].visited = true;
+                    order[tail] = y as u32;
+                    tail += 1;
+                }
+            }
+        }
+    }
+    for i in (0..tail).rev() {
+        let v = order[i] as usize;
+        let q = nodes[v].parent_edge;
+
+        // roots have no edge to pass along; boundaries absorb;
+        // no defect means nothing to pass
+        if q == NONE || g.is_boundary(v) || !nodes[v].defect {
+            continue;
+        }
+
+        flip(correction, q as usize);          // take the edge to the parent
+        nodes[v].defect = false;               // v is now satisfied
+        let [a, b] = g.edges[q as usize];
+        let p = (if a as usize == v { b } else { a }) as usize; // the parent
+        nodes[p].defect ^= true;               // the defect moves up to the parent
+    }
+
+    debug_assert!(
+        (0..g.n_checks()).all(|v| !nodes[v].defect),
+        "peel: unmatched defect at a check"
+    );
+}
+
+/// Union-find decoder (Delfosse & Nickerson 2021).
+///
+/// `defects` lists the fired checks (see `crate::defects`). The correction
+/// is written to `correction`, a bitset over edges of at least
+/// `words(g.n_qubits())` words. `ws` is scratch memory, reused across calls.
+pub fn decode<const V: usize, const E: usize>(
+    g: &DecodingGraph,
+    ws: &mut Workspace<V, E>,
+    defects: &[u32],
+    correction: &mut [u64],
+) {
+    let (nv, ne) = (g.n_vertices(), g.n_qubits());
+    assert!(nv <= V && ne <= E, "decode: graph larger than workspace");
+    let mut c = Clusters::new(&mut ws.nodes[..nv], g.n_checks(), defects);
+    grow(g, &mut c, &mut ws.support[..ne], &mut ws.fused[..ne]);
+    peel(g, &ws.support[..ne], defects,
+         &mut ws.peel[..nv], &mut ws.order[..nv], correction);
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -141,4 +284,39 @@ mod tests {
             assert_eq!(c.find(v), r);
         }
     }
+
+    #[test]
+    fn grow_d5_two_defects() {
+        let mut edges = [[0; 2]; 5];
+        let mut logical = [0; 1];
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
+
+        let mut nodes = [Node::default(); 6];
+        let mut c = Clusters::new(&mut nodes, g.n_checks(), &[0, 2]);
+        let mut support = [0u8; 5];
+        let mut fused = [0u32; 5];
+        grow(&g, &mut c, &mut support, &mut fused);
+
+        assert_eq!(support, [2, 2, 2, 2, 0]);   // q4 never touched
+        for v in 0..6 {
+            assert!(!c.is_active(v));
+        }
+    }
+
+    // TODO: by hand, test single defect on check 3
+
+    /// The worked example: errors on q1, q2 of d=5 fire checks 0 and 2;
+    /// UF must return exactly {q1, q2}.
+    #[test]
+    fn decode_d5_worked_example() {
+        let mut edges = [[0; 2]; 5];
+        let mut logical = [0; 1];
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
+
+        let mut ws = Workspace::<6, 5>::new();
+        let mut correction = [0u64; 1];
+        decode(&g, &mut ws, &[0, 2], &mut correction);
+        assert_eq!(correction, [0b00110]);
+    }
+
 }
