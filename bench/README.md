@@ -29,6 +29,10 @@ bench/run.sh stock surf 7 10000 100000 1   # any experiment krust's `decode` acc
 bench/run.sh native                        # this Mac, under macOS
 ```
 
+Options go after the experiment: `--warmup N` (untimed shots before the
+timed ones; default 1000, the same as krust) and `--dump` (the full
+histogram, below).
+
 The first QEMU run downloads Debian 13's arm64 installer kernel (36 MB) into
 `target/linux-bench/`. `KERNEL=path` boots a different one.
 
@@ -45,6 +49,37 @@ The QEMU modes use the same virtual machine as `make qemu`: `virt`, GICv2,
 Cortex-A57, 2 CPUs. That's as close as emulation gets to "same chip,
 different OS": the bench is `/init` in a tiny initramfs, so nothing else runs
 in user space, and it powers the VM off when it finishes.
+
+## Warm-up
+
+Both krust and the bench run 1000 untimed shots before the timed ones
+(`warmup=` in the first output line). Without them, the first timed
+decodes pay one-time costs: QEMU translating the decoder's code, caches
+and branch predictors filling on hardware, page faults under Linux. That
+lands in the tail of the histogram and measures start-up, not the
+platform. It also made comparisons unfair: every Linux run is a fresh
+boot, while a krust session that has already run a decode is warm.
+
+Warm-up shots use their own random stream, so failure counts are the same
+for any warm-up (`--warmup 0` reproduces the old behaviour).
+
+## Histograms for plotting
+
+The summary is percentiles; for the whole distribution, add `--dump`
+here, or type `hist` in krust after a `decode`/`decode1`. Both print the
+same block, one CSV line per non-empty bucket:
+
+```
+histogram decode: <samples> samples, counter <Hz> Hz
+lo_ticks,hi_ticks,count
+<lo>,<hi>,<count>
+...
+end histogram
+```
+
+Every sample in a line took between `lo_ticks` and `hi_ticks` inclusive
+(the same value below 1024 ticks; above, buckets are up to 1.6% wide).
+To save a Linux run: `bench/run.sh tuned surf 13 50000 100000 1 --dump | tee tuned-1.txt`.
 
 ## Reading the output
 

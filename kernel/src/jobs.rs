@@ -18,6 +18,7 @@ pub enum JobKind {
         p_ppm: u32,
         n: u32,
         seed: u64,
+        warmup: u32,
     },
 }
 
@@ -69,10 +70,19 @@ pub fn run(kind: JobKind) -> u64 {
             p_ppm,
             n,
             seed,
+            warmup,
         } => {
             let mut h = stats::DECODE.lock();
             h.reset();
-            qec::run(code, d as usize, p_ppm as u64, n as u64, seed, &mut h)
+            qec::run(
+                code,
+                d as usize,
+                p_ppm as u64,
+                n as u64,
+                seed,
+                warmup as u64,
+                &mut h,
+            )
         }
     }
 }

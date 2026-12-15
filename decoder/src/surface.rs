@@ -61,6 +61,8 @@ impl<'a> DecodingGraph<'a> {
             n_checks,
             edges,
             logical,
+            inc_start: &[],
+            inc: &[],
         }
     }
 }
@@ -168,7 +170,10 @@ mod tests {
         for d in [3, 5] {
             let (mut edges, mut logical) = (vec![], vec![]);
             build(d, &mut edges, &mut logical);
-            let g = DecodingGraph::rotated_surface(d, &mut edges, &mut logical);
+            let n_vertices = (d * d - 1) / 2 + 2;
+            let (mut start, mut inc) = (vec![0; n_vertices + 1], vec![0; 2 * d * d]);
+            let g = DecodingGraph::rotated_surface(d, &mut edges, &mut logical)
+                .with_incidence(&mut start, &mut inc);
             let mut ws = Workspace::<32, 32>::new();
             let n = g.n_qubits();
             let mut check = |qs: &[usize]| {

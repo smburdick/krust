@@ -49,8 +49,11 @@ impl Shell {
                 println!("\tel (print current exception level)");
                 println!("\tpeek <addr> (inspect addr)");
                 println!("\tpoke <addr> <val> (set address)");
-                println!("\tdecode <rep|surf> <d> <p_ppm> <n> <seed> (union-find decoding run)");
+                println!(
+                    "\tdecode <rep|surf> <d> <p_ppm> <n> <seed> [warmup] (union-find decoding run)"
+                );
                 println!("\tdecode1 ... (the same, on core 1: no interrupts)");
+                println!("\thist (last decode run's histogram, as CSV)");
                 println!();
             }
             "ticks" => {
@@ -242,22 +245,31 @@ impl Shell {
                 c1.print("on core 1");
             }
             "decode" | "decode1" => {
-                // decode  <rep|surf> <d> <p_ppm> <n> <seed>: n shots at error
-                //         rate p_ppm / 1e6, union-find, on core 0 (this core,
-                //         timer interrupts on)
+                // decode  <rep|surf> <d> <p_ppm> <n> <seed> [warmup]: n shots
+                //         at error rate p_ppm / 1e6, union-find, on core 0
+                //         (this core, timer interrupts on), after `warmup`
+                //         untimed shots (default 1000)
                 // decode1 ...: the same run on core 1, which takes no
                 //         interrupts: the fair match for Linux's isolated CPU 1
                 match decode_args(&mut tokens) {
-                    Some((code, d, p, n, seed)) => {
+                    Some((code, d, p, n, seed, warmup)) => {
                         let fails = if cmd == "decode" {
                             let mut h = stats::DECODE.lock();
                             h.reset();
-                            Some(qec::run(code, d, p, n, seed, &mut h))
+                            Some(qec::run(code, d, p, n, seed, warmup, &mut h))
                         } else {
-                            run_on_core1(code, d, p, n, seed)
+                            run_on_core1(code, d, p, n, seed, warmup)
                         };
                         if let Some(fails) = fails {
-                            println!("{} d={} p={} ppm n={} seed={}", code.name(), d, p, n, seed);
+                            println!(
+                                "{} d={} p={} ppm n={} seed={} warmup={}",
+                                code.name(),
+                                d,
+                                p,
+                                n,
+                                seed,
+                                warmup
+                            );
                             println!(
                                 "logical failures: {} ({} ppm)",
                                 fails,
@@ -272,15 +284,31 @@ impl Shell {
                         }
                     }
                     None => {
-                        println!("usage: decode|decode1 <rep|surf> <d> <p_ppm> <n> <seed>");
+                        println!(
+                            "usage: decode|decode1 <rep|surf> <d> <p_ppm> <n> <seed> [warmup]"
+                        );
                         println!(
                             "  rep: d in 2..={}   surf: odd d in 3..={}",
                             qec::Code::Repetition.max_d(),
                             qec::Code::Surface.max_d()
                         );
                         println!("  p_ppm in 0..=1000000, n >= 1, seed != 0");
+                        println!(
+                            "  warmup: untimed shots first (default {})",
+                            decoder::sim::DEFAULT_WARMUP
+                        );
                         println!("  decode runs on core 0, decode1 on core 1");
                     }
+                }
+            }
+            "hist" => {
+                // The last decode/decode1 run's full histogram, one CSV line
+                // per non-empty bucket, for plotting.
+                let h = stats::DECODE.lock();
+                if h.count() == 0 {
+                    println!("no decode run yet");
+                } else {
+                    h.print_buckets("decode");
                 }
             }
             _ => {
@@ -368,25 +396,32 @@ fn wait_result_idle(ticks: u64) -> Option<JobResult> {
     }
 }
 
-/// Parse `<rep|surf> <d> <p_ppm> <n> <seed>` for decode/decode1. None if
-/// anything is missing or out of range.
+/// Parse `<rep|surf> <d> <p_ppm> <n> <seed> [warmup]` for decode/decode1.
+/// None if anything is missing, extra or out of range.
 fn decode_args<'a>(
     tokens: &mut impl Iterator<Item = &'a str>,
-) -> Option<(qec::Code, usize, u64, u64, u64)> {
+) -> Option<(qec::Code, usize, u64, u64, u64, u64)> {
     let code = qec::Code::parse(tokens.next()?)?;
     let mut num = || tokens.next()?.parse::<u64>().ok();
     let d = num()? as usize;
     let (p, n, seed) = (num()?, num()?, num()?);
-    (code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0).then_some((code, d, p, n, seed))
+    let warmup = match tokens.next() {
+        None => decoder::sim::DEFAULT_WARMUP,
+        Some(s) => s.parse::<u64>().ok()?,
+    };
+    if tokens.next().is_some() {
+        return None;
+    }
+    (code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0).then_some((code, d, p, n, seed, warmup))
 }
 
 const DECODE_JOB_ID: u32 = 0xDEC0;
 
 /// Run a decode batch on core 1 and wait for it (up to 10 minutes: a big
 /// run takes a while). Returns the failure count; times are in stats::DECODE.
-fn run_on_core1(code: qec::Code, d: usize, p: u64, n: u64, seed: u64) -> Option<u64> {
-    if n > u32::MAX as u64 {
-        println!("decode1: n must be below 2^32");
+fn run_on_core1(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, warmup: u64) -> Option<u64> {
+    if n > u32::MAX as u64 || warmup > u32::MAX as u64 {
+        println!("decode1: n and warmup must be below 2^32");
         return None;
     }
     let job = Job {
@@ -397,6 +432,7 @@ fn run_on_core1(code: qec::Code, d: usize, p: u64, n: u64, seed: u64) -> Option<
             p_ppm: p as u32,
             n: n as u32,
             seed,
+            warmup: warmup as u32,
         },
     };
     if !submit(job) {

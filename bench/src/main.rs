@@ -13,12 +13,14 @@ use decoder::hist::Histogram;
 use decoder::sim::{self, Code, Scratch};
 
 const USAGE: &str = "\
-usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [--cpu N] [--fifo] [--mlock]
+usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   rep: d in 2..=1024   surf: odd d in 3..=31
   p_ppm in 0..=1000000, n >= 1, seed != 0
-  --cpu N   pin to CPU N            (Linux)
-  --fifo    SCHED_FIFO priority 50, RT throttling off  (Linux, root)
-  --mlock   lock all memory          (Linux, root)";
+  --warmup N  N untimed shots first (default 1000)
+  --dump      print every histogram bucket as CSV, for plotting
+  --cpu N     pin to CPU N            (Linux)
+  --fifo      SCHED_FIFO priority 50, RT throttling off  (Linux, root)
+  --mlock     lock all memory          (Linux, root)";
 
 struct Opts {
     code: Code,
@@ -26,6 +28,8 @@ struct Opts {
     p_ppm: u64,
     n: u64,
     seed: u64,
+    warmup: u64,
+    dump: bool,
     cpu: Option<usize>,
     fifo: bool,
     mlock: bool,
@@ -33,9 +37,15 @@ struct Opts {
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
+    let (mut warmup, mut dump) = (sim::DEFAULT_WARMUP, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--warmup" => {
+                let v = it.next().ok_or("--warmup needs a number of shots")?;
+                warmup = v.parse().map_err(|_| format!("bad warm-up count: {v}"))?;
+            }
+            "--dump" => dump = true,
             "--cpu" => {
                 let v = it.next().ok_or("--cpu needs a CPU number")?;
                 cpu = Some(v.parse().map_err(|_| format!("bad CPU number: {v}"))?);
@@ -61,6 +71,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         p_ppm,
         n,
         seed,
+        warmup,
+        dump,
         cpu,
         fifo,
         mlock,
@@ -176,6 +188,7 @@ fn run(o: &Opts) {
         o.p_ppm,
         o.n,
         o.seed,
+        o.warmup,
         &mut scratch,
         &mut hist,
         clock::now,
@@ -187,12 +200,13 @@ fn run(o: &Opts) {
 
     // -- results: the first lines match krust's `decode` output exactly ---
     println!(
-        "{} d={} p={} ppm n={} seed={}",
+        "{} d={} p={} ppm n={} seed={} warmup={}",
         o.code.name(),
         o.d,
         o.p_ppm,
         o.n,
-        o.seed
+        o.seed,
+        o.warmup
     );
     println!(
         "logical failures: {} ({} ppm)",
@@ -217,6 +231,14 @@ fn run(o: &Opts) {
     }
     if let (Some(before), Some(after)) = (irq_before, irq_after) {
         print_interrupt_deltas(&before, &after);
+    }
+
+    // -- the full distribution, last so the summary above stays together --
+    if o.dump {
+        let mut text = String::new();
+        hist.dump(&mut text, "decode", freq)
+            .expect("formatting to a String");
+        print!("{text}");
     }
 }
 

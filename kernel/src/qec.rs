@@ -14,9 +14,18 @@ pub use decoder::sim::Code;
 static SCRATCH: SpinLock<Scratch> = SpinLock::new(Scratch::new());
 
 /// Run `n` shots of `code` at distance `d` and error rate `p_ppm` parts per
-/// million, timing each decode with the generic timer. Returns the number
-/// of logical failures; per-decode times go into `hist`.
-pub fn run(code: Code, d: usize, p_ppm: u64, n: u64, seed: u64, hist: &mut Histogram) -> u64 {
+/// million, after `warmup` untimed ones, timing each decode with the
+/// generic timer. Returns the number of logical failures; per-decode times
+/// go into `hist`.
+pub fn run(
+    code: Code,
+    d: usize,
+    p_ppm: u64,
+    n: u64,
+    seed: u64,
+    warmup: u64,
+    hist: &mut Histogram,
+) -> u64 {
     let mut scratch = SCRATCH.lock();
     decoder::sim::run(
         code,
@@ -24,6 +33,7 @@ pub fn run(code: Code, d: usize, p_ppm: u64, n: u64, seed: u64, hist: &mut Histo
         p_ppm,
         n,
         seed,
+        warmup,
         &mut scratch,
         hist,
         crate::timer::now,

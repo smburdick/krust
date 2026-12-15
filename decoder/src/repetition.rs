@@ -16,6 +16,8 @@ impl<'a> DecodingGraph<'a> {
             n_checks: d - 1,
             edges,
             logical,
+            inc_start: &[],
+            inc: &[],
         }
     }
 }

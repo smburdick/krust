@@ -5,6 +5,7 @@ pub struct Workspace<const V: usize, const E: usize> {
     nodes: [Node; V],
     support: [u8; E],
     fused: [u32; E],
+    active: [u32; V], // roots of the clusters growing this round
     peel: [PeelNode; V],
     order: [u32; V],
     head: [u32; V], // adjacency lists of grown edges, see `Adjacency`
@@ -18,6 +19,7 @@ impl<const V: usize, const E: usize> Workspace<V, E> {
             nodes: [Node::ZERO; V],
             support: [0; E],
             fused: [0; E],
+            active: [0; V],
             peel: [PeelNode::ZERO; V],
             order: [0; V],
             head: [0; V],
@@ -38,6 +40,14 @@ pub(crate) struct Node {
     size: u32,
     parity: bool,
     boundary: bool,
+    // The cluster's frontier: a linked list, threaded through the
+    // vertices, of the cluster's vertices that may still have edges that
+    // aren't fully grown (see `grow`). fhead/ftail are meaningful at
+    // roots only; fnext links a vertex to the next one in its list.
+    fhead: u32,
+    ftail: u32,
+    fnext: u32,
+    queued: bool, // already in the next round's active list (`grow`)
 }
 
 impl Node {
@@ -46,6 +56,10 @@ impl Node {
         size: 0,
         parity: false,
         boundary: false,
+        fhead: 0,
+        ftail: 0,
+        fnext: 0,
+        queued: false,
     };
 }
 
@@ -61,6 +75,11 @@ impl<'a> Clusters<'a> {
             node.size = 1;
             node.parity = false;
             node.boundary = v >= n_checks;
+            // a singleton's frontier is itself
+            node.fhead = v as u32;
+            node.ftail = v as u32;
+            node.fnext = NONE;
+            node.queued = false;
         }
         for &d in defects {
             nodes[d as usize].parity = true;
@@ -92,48 +111,149 @@ impl<'a> Clusters<'a> {
         self.nodes[ra].size += rb_copy.size;
         self.nodes[ra].parity ^= rb_copy.parity;
         self.nodes[ra].boundary |= rb_copy.boundary;
+        // the merged cluster's frontier: rb's list joins the end of ra's
+        if rb_copy.fhead != NONE {
+            if self.nodes[ra].fhead == NONE {
+                self.nodes[ra].fhead = rb_copy.fhead;
+            } else {
+                let tail = self.nodes[ra].ftail as usize;
+                self.nodes[tail].fnext = rb_copy.fhead;
+            }
+            self.nodes[ra].ftail = rb_copy.ftail;
+        }
         ra
     }
 
     pub fn is_active(&mut self, v: usize) -> bool {
         let r = self.find(v);
-        return self.nodes[r].parity && !self.nodes[r].boundary;
+        self.is_active_root(r)
+    }
+
+    /// Like `is_active`, for a vertex already known to be a root.
+    fn is_active_root(&self, r: usize) -> bool {
+        self.nodes[r].parity && !self.nodes[r].boundary
+    }
+
+    /// Remove v from root r's frontier. `prev` is the vertex before v in
+    /// the list (NONE if v is first), `next` the one after (NONE if last).
+    fn unlink(&mut self, r: usize, prev: u32, v: u32, next: u32) {
+        debug_assert_eq!(self.nodes[v as usize].fnext, next);
+        if prev == NONE {
+            self.nodes[r].fhead = next;
+        } else {
+            self.nodes[prev as usize].fnext = next;
+        }
+        if next == NONE {
+            self.nodes[r].ftail = prev;
+        }
     }
 }
 
-/// Grow active clusters by half-edges until none are active.
+/// Grow active clusters by half-edges until none can grow.
 /// support[q]: 0 = untouched, 1 = half grown, 2 = fully grown (in a cluster).
-fn grow(g: &DecodingGraph, c: &mut Clusters, support: &mut [u8], fused: &mut [u32]) {
-    // grow stage
+///
+/// Each round has two stages. Grow: every vertex in an active cluster adds
+/// half an edge to each of its edges that isn't fully grown, so an edge
+/// gains one half per endpoint in an active cluster. Merge: every edge that
+/// reached two halves fuses the clusters at its ends.
+///
+/// The obvious way to do the grow stage is to scan every edge and check
+/// its endpoints (that's `grow_dense`, kept in the tests as the reference),
+/// but after the first round or two most clusters are neutral or touch a
+/// boundary, so most of that scan finds nothing to do. Here, only active
+/// clusters are visited, and in each only the vertices on its frontier:
+/// the ones that may still have unfinished edges. The increments are
+/// exactly the full scan's, so the grown edges, and therefore the
+/// correction, are identical; a round just costs the size of the active
+/// clusters' frontiers instead of the size of the graph.
+///
+/// Invariants: every vertex is in exactly one frontier list, its
+/// cluster's, and that list holds every vertex of the cluster that has an
+/// edge not fully grown (it may also hold some that don't any more: those
+/// are dropped the next time the list is walked).
+fn grow(
+    g: &DecodingGraph,
+    c: &mut Clusters,
+    defects: &[u32],
+    support: &mut [u8],
+    fused: &mut [u32],
+    active: &mut [u32],
+) {
     support.fill(0);
-    let mut n_fused = 0;
-    let mut any_active = false;
+    // every defect starts out as an active cluster of its own
+    let mut n_active = 0;
+    for &d in defects {
+        if c.is_active(d as usize) {
+            active[n_active] = d;
+            n_active += 1;
+        }
+    }
     for round in 0.. {
         assert!(round <= 2 * g.n_qubits(), "grow did not terminate");
-        for (q, &[u, v]) in g.edges.iter().enumerate() {
-            if support[q] == 2 {
-                continue;
-            }
-            let inc = (c.is_active(u as usize) as u8) + (c.is_active(v as usize) as u8);
-            if inc > 0 {
-                any_active = true;
-                support[q] = (support[q] + inc).min(2);
-                if support[q] == 2 {
-                    fused[n_fused] = q as u32;
-                    n_fused += 1;
-                }
-            }
-        }
-        if !any_active {
+        if n_active == 0 {
             break;
         }
+
+        // grow stage (no unions yet, so every r is still a root)
+        let mut n_fused = 0;
+        let mut grew = false;
+        for &r in &active[..n_active] {
+            let r = r as usize;
+            let (mut prev, mut v) = (NONE, c.nodes[r].fhead);
+            while v != NONE {
+                let next = c.nodes[v as usize].fnext;
+                let mut open = false; // does v still have an unfinished edge?
+                for &q in g.incident(v as usize) {
+                    let q = q as usize;
+                    if support[q] == 2 {
+                        continue;
+                    }
+                    grew = true;
+                    support[q] += 1;
+                    if support[q] == 2 {
+                        fused[n_fused] = q as u32;
+                        n_fused += 1;
+                    } else {
+                        open = true;
+                    }
+                }
+                if open {
+                    prev = v;
+                } else {
+                    // all of v's edges are fully grown, and support never
+                    // goes down, so v can leave the frontier for good
+                    c.unlink(r, prev, v, next);
+                }
+                v = next;
+            }
+        }
+        if !grew {
+            break; // active clusters left, but none can grow
+        }
+
         // merge stage
         for &q in &fused[..n_fused] {
             let [u, v] = g.edges[q as usize];
             c.union(u as usize, v as usize);
         }
-        any_active = false;
-        n_fused = 0;
+
+        // Next round's active clusters. An edge is only completed by a
+        // vertex in an active cluster, so every merge involves an active
+        // cluster, and every cluster that's active now contains one that
+        // was active before: its root is find(r) for some old r.
+        let mut n = 0;
+        for i in 0..n_active {
+            let r = c.find(active[i] as usize);
+            if c.is_active_root(r) && !c.nodes[r].queued {
+                c.nodes[r].queued = true;
+                active[n] = r as u32; // n <= i: safe to compact in place
+                n += 1;
+            }
+        }
+        for &r in &active[..n] {
+            c.nodes[r as usize].queued = false;
+        }
+        n_active = n;
     }
 }
 
@@ -289,8 +409,19 @@ pub fn decode<const V: usize, const E: usize>(
 ) {
     let (nv, ne) = (g.n_vertices(), g.n_qubits());
     assert!(nv <= V && ne <= E, "decode: graph larger than workspace");
+    assert!(
+        g.has_incidence(),
+        "decode: call with_incidence on the graph first"
+    );
     let mut c = Clusters::new(&mut ws.nodes[..nv], g.n_checks(), defects);
-    grow(g, &mut c, &mut ws.support[..ne], &mut ws.fused[..ne]);
+    grow(
+        g,
+        &mut c,
+        defects,
+        &mut ws.support[..ne],
+        &mut ws.fused[..ne],
+        &mut ws.active[..nv],
+    );
     peel(
         g,
         &ws.support[..ne],
@@ -306,6 +437,42 @@ pub fn decode<const V: usize, const E: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The original grow: a full scan of the edges every round. Kept as
+    /// the reference that `grow` must match exactly.
+    fn grow_dense(g: &DecodingGraph, c: &mut Clusters, support: &mut [u8], fused: &mut [u32]) {
+        // grow stage
+        support.fill(0);
+        let mut n_fused = 0;
+        let mut any_active = false;
+        for round in 0.. {
+            assert!(round <= 2 * g.n_qubits(), "grow did not terminate");
+            for (q, &[u, v]) in g.edges.iter().enumerate() {
+                if support[q] == 2 {
+                    continue;
+                }
+                let inc = (c.is_active(u as usize) as u8) + (c.is_active(v as usize) as u8);
+                if inc > 0 {
+                    any_active = true;
+                    support[q] = (support[q] + inc).min(2);
+                    if support[q] == 2 {
+                        fused[n_fused] = q as u32;
+                        n_fused += 1;
+                    }
+                }
+            }
+            if !any_active {
+                break;
+            }
+            // merge stage
+            for &q in &fused[..n_fused] {
+                let [u, v] = g.edges[q as usize];
+                c.union(u as usize, v as usize);
+            }
+            any_active = false;
+            n_fused = 0;
+        }
+    }
 
     // 4 checks (0..4), boundaries 4 and 5; defects on 0 and 2
     fn setup(buf: &mut [Node; 6]) -> Clusters<'_> {
@@ -370,13 +537,16 @@ mod tests {
     fn grow_d5_two_defects() {
         let mut edges = [[0; 2]; 5];
         let mut logical = [0; 1];
-        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
+        let (mut start, mut inc) = ([0; 7], [0; 10]);
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical)
+            .with_incidence(&mut start, &mut inc);
 
         let mut nodes = [Node::default(); 6];
         let mut c = Clusters::new(&mut nodes, g.n_checks(), &[0, 2]);
         let mut support = [0u8; 5];
         let mut fused = [0u32; 5];
-        grow(&g, &mut c, &mut support, &mut fused);
+        let mut active = [0u32; 6];
+        grow(&g, &mut c, &[0, 2], &mut support, &mut fused, &mut active);
 
         assert_eq!(support, [2, 2, 2, 2, 0]); // q4 never touched
         for v in 0..6 {
@@ -386,13 +556,183 @@ mod tests {
 
     // TODO: by hand, test single defect on check 3
 
+    /// Owns a graph's buffers so tests can build one in a line.
+    struct TestGraph {
+        code: crate::sim::Code,
+        d: usize,
+        edges: Vec<[u32; 2]>,
+        logical: Vec<u32>,
+        start: Vec<u32>,
+        inc: Vec<u32>,
+    }
+
+    impl TestGraph {
+        fn new(code: crate::sim::Code, d: usize) -> Self {
+            let (nq, nl) = match code {
+                crate::sim::Code::Repetition => (d, 1),
+                crate::sim::Code::Surface => (d * d, d),
+            };
+            Self {
+                code,
+                d,
+                edges: vec![[0; 2]; nq],
+                logical: vec![0; nl],
+                start: vec![],
+                inc: vec![0; 2 * nq],
+            }
+        }
+
+        fn graph(&mut self) -> DecodingGraph<'_> {
+            let g = match self.code {
+                crate::sim::Code::Repetition => {
+                    DecodingGraph::repetition(self.d, &mut self.edges, &mut self.logical)
+                }
+                crate::sim::Code::Surface => {
+                    DecodingGraph::rotated_surface(self.d, &mut self.edges, &mut self.logical)
+                }
+            };
+            self.start = vec![0; g.n_vertices() + 1];
+            g.with_incidence(&mut self.start, &mut self.inc)
+        }
+    }
+
+    /// Every vertex's incidence list is exactly the edges with it as an
+    /// endpoint, in increasing order.
+    #[test]
+    fn incidence_lists() {
+        use crate::sim::Code::*;
+        for (code, d) in [
+            (Repetition, 2),
+            (Repetition, 5),
+            (Surface, 3),
+            (Surface, 13),
+        ] {
+            let mut tg = TestGraph::new(code, d);
+            let g = tg.graph();
+            assert!(g.has_incidence());
+            let mut total = 0;
+            for v in 0..g.n_vertices() {
+                let expect: Vec<u32> = (0..g.n_qubits() as u32)
+                    .filter(|&q| g.edges[q as usize].contains(&(v as u32)))
+                    .collect();
+                assert_eq!(g.incident(v), &expect[..], "{code:?} d={d} vertex {v}");
+                total += expect.len();
+            }
+            assert_eq!(total, 2 * g.n_qubits());
+        }
+    }
+
+    /// Walk root r's frontier list.
+    fn frontier(c: &Clusters, r: usize) -> Vec<u32> {
+        let mut out = vec![];
+        let mut v = c.nodes[r].fhead;
+        while v != NONE {
+            out.push(v);
+            v = c.nodes[v as usize].fnext;
+        }
+        if let Some(&last) = out.last() {
+            assert_eq!(c.nodes[r].ftail, last, "tail out of date");
+        }
+        out
+    }
+
+    /// union joins frontier lists, so a cluster's list holds all its
+    /// vertices, each once, including after an empty list is joined.
+    #[test]
+    fn union_joins_frontiers() {
+        let mut buf = [Node::default(); 6];
+        let mut c = setup(&mut buf);
+        assert_eq!(frontier(&c, 3), [3]); // singletons start as themselves
+        let r = c.union(0, 1);
+        let r = c.union(r, 2);
+        let mut f = frontier(&c, r);
+        f.sort();
+        assert_eq!(f, [0, 1, 2]);
+        // a cluster whose frontier was emptied joins without breaking the list
+        c.unlink(3, NONE, 3, NONE);
+        assert_eq!(frontier(&c, 3), []);
+        let r = c.union(3, r);
+        let mut f = frontier(&c, r);
+        f.sort();
+        assert_eq!(f, [0, 1, 2]);
+        // and joining onto an empty list takes the other list whole
+        c.unlink(4, NONE, 4, NONE);
+        let r2 = c.union(4, 5);
+        assert_eq!(frontier(&c, r2), [5]);
+        assert_eq!(c.union(r, r), c.find(r)); // self-union changes nothing
+        let r0 = c.find(0);
+        let mut f = frontier(&c, r0);
+        f.sort();
+        assert_eq!(f, [0, 1, 2]);
+    }
+
+    /// The sparse grow fully grows exactly the same edges as the full
+    /// scan, shot for shot, across codes, distances and error rates
+    /// (including rates far above threshold, where clusters get large).
+    #[test]
+    fn sparse_grow_matches_dense() {
+        use crate::sim::Code::*;
+        let cases = [
+            (Repetition, 3, 2000),
+            (Repetition, 8, 2000),
+            (Repetition, 101, 300),
+            (Surface, 3, 2000),
+            (Surface, 5, 2000),
+            (Surface, 7, 1000),
+            (Surface, 13, 500),
+            (Surface, 31, 100),
+        ];
+        let mut rng = crate::rng::XorShift64::new(7);
+        for (code, d, shots) in cases {
+            let mut tg = TestGraph::new(code, d);
+            let g = tg.graph();
+            let (nv, ne) = (g.n_vertices(), g.n_qubits());
+            for p_ppm in [10_000u64, 50_000, 100_000, 200_000, 400_000] {
+                for _ in 0..shots {
+                    let mut errors = vec![0u64; crate::words(ne)];
+                    for q in 0..ne {
+                        if rng.next_u64() % 1_000_000 < p_ppm {
+                            flip(&mut errors, q);
+                        }
+                    }
+                    let mut syndrome = vec![0u64; crate::words(nv)];
+                    g.syndrome(&errors, &mut syndrome);
+                    let mut dl = vec![0u32; nv];
+                    let k = crate::defects(&syndrome, g.n_checks(), &mut dl);
+                    let dl = &dl[..k];
+
+                    let mut nodes_a = vec![Node::default(); nv];
+                    let mut ca = Clusters::new(&mut nodes_a, g.n_checks(), dl);
+                    let (mut sa, mut fa) = (vec![0u8; ne], vec![0u32; ne]);
+                    grow_dense(&g, &mut ca, &mut sa, &mut fa);
+
+                    let mut nodes_b = vec![Node::default(); nv];
+                    let mut cb = Clusters::new(&mut nodes_b, g.n_checks(), dl);
+                    let (mut sb, mut fb) = (vec![0u8; ne], vec![0u32; ne]);
+                    let mut active = vec![0u32; nv];
+                    grow(&g, &mut cb, dl, &mut sb, &mut fb, &mut active);
+
+                    assert_eq!(sa, sb, "{code:?} d={d} p={p_ppm} ppm defects {dl:?}");
+                    // and the clusters agree: same partition, parity, boundary
+                    for v in 0..nv {
+                        let (ra, rb) = (ca.find(v), cb.find(v));
+                        assert_eq!(ca.is_active(v), cb.is_active(v));
+                        assert_eq!(ca.nodes[ra].size, cb.nodes[rb].size);
+                    }
+                }
+            }
+        }
+    }
+
     /// The worked example: errors on q1, q2 of d=5 fire checks 0 and 2;
     /// UF must return exactly {q1, q2}.
     #[test]
     fn decode_d5_worked_example() {
         let mut edges = [[0; 2]; 5];
         let mut logical = [0; 1];
-        let g = DecodingGraph::repetition(5, &mut edges, &mut logical);
+        let (mut start, mut inc) = ([0; 7], [0; 10]);
+        let g = DecodingGraph::repetition(5, &mut edges, &mut logical)
+            .with_incidence(&mut start, &mut inc);
 
         let mut ws = Workspace::<6, 5>::new();
         let mut correction = [0u64; 1];

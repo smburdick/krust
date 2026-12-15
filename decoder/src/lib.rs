@@ -19,9 +19,63 @@ pub struct DecodingGraph<'a> {
     n_checks: usize,       // vertices >= n_checks are boundaries
     edges: &'a [[u32; 2]], // edges.len() == number of qubits
     logical: &'a [u32],    // edge IDs in the logical's support
+    // Incidence lists, attached by `with_incidence`: the edges touching
+    // vertex v are inc[inc_start[v]..inc_start[v + 1]]. Empty until then.
+    inc_start: &'a [u32],
+    inc: &'a [u32],
 }
 
 impl<'a> DecodingGraph<'a> {
+    /// Build the incidence lists (for each vertex, the edges touching it,
+    /// in increasing order) into `start` and `inc`, and attach them.
+    /// `decode` needs them. The graph doesn't change from shot to shot, so
+    /// this runs once per graph, not once per decode.
+    ///
+    /// `start` must hold n_vertices + 1 entries and `inc` 2 * n_qubits
+    /// (each edge is listed at both of its ends).
+    pub fn with_incidence(mut self, start: &'a mut [u32], inc: &'a mut [u32]) -> Self {
+        let n = self.n_vertices;
+        assert!(start.len() == n + 1 && inc.len() == 2 * self.n_qubits());
+        // 1. degrees, counted into start[v + 1]; then prefix sums, so that
+        //    start[v] is where v's list begins
+        start.fill(0);
+        for &[u, v] in self.edges {
+            start[u as usize + 1] += 1;
+            start[v as usize + 1] += 1;
+        }
+        for v in 0..n {
+            start[v + 1] += start[v];
+        }
+        // 2. fill, using start[w] as w's write cursor; edges are visited in
+        //    increasing order, so every list comes out sorted
+        for (q, &[u, v]) in self.edges.iter().enumerate() {
+            for w in [u as usize, v as usize] {
+                inc[start[w] as usize] = q as u32;
+                start[w] += 1;
+            }
+        }
+        // 3. each cursor start[w] has moved up to where w + 1's list begins;
+        //    shift everything back one place
+        for v in (1..=n).rev() {
+            start[v] = start[v - 1];
+        }
+        start[0] = 0;
+        self.inc_start = start;
+        self.inc = inc;
+        self
+    }
+
+    /// Whether `with_incidence` has been called.
+    pub fn has_incidence(&self) -> bool {
+        !self.inc_start.is_empty()
+    }
+
+    /// The edges touching vertex v, in increasing order (needs
+    /// `with_incidence`).
+    pub fn incident(&self, v: usize) -> &[u32] {
+        &self.inc[self.inc_start[v] as usize..self.inc_start[v + 1] as usize]
+    }
+
     pub fn n_qubits(&self) -> usize {
         self.edges.len()
     }

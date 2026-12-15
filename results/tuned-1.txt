@@ -1,0 +1,114 @@
+bench: Linux version 6.12.117+deb13-arm64 (debian-kernel@lists.debian.org) (aarch64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+bench: cmdline: console=ttyAMA0 quiet panic=-1 isolcpus=nohz,domain,managed_irq,1 nohz_full=1 rcu_nocbs=1 irqaffinity=0 nowatchdog nosoftlockup -- surf 13 50000 100000 1 --dump --cpu 1 --fifo --mlock
+bench: counter 62500000 Hz
+bench: pin to CPU: ok
+bench: mlockall: ok
+bench: RT throttling off: ok
+bench: SCHED_FIFO 50: ok
+bench: config: cpu=1 mlock fifo
+rotated surface d=13 p=50000 ppm n=100000 seed=1 warmup=1000
+logical failures: 893 (8930 ppm)
+decode: 100000 samples, 68167 >= 1024 ticks
+  min          437 ticks         6992 ns
+  p50    ~    1071 ticks  ~     17136 ns
+  p99    ~    2271 ticks  ~     36336 ns
+  p99.9  ~    3007 ticks  ~     48112 ns
+  p99.99 ~    5119 ticks  ~     81904 ns
+  max        23438 ticks       375008 ns
+bench: ran on CPU 1 (start) / 1 (end)
+bench: context switches during run: 0 voluntary, 0 involuntary
+bench: interrupts during run:
+       irq     CPU0     CPU1
+        11      531        1  GIC-0 27 Level arch_timer
+      IPI0        0        1  Rescheduling interrupts
+      IPI1        0        1  Function call interrupts
+      IPI5        0        1  IRQ work interrupts
+histogram decode: 100000 samples, counter 62500000 Hz
+lo_ticks,hi_ticks,count
+437,437,5
+438,438,3
+500,500,4
+563,563,1
+625,625,21
+687,687,1170
+688,688,1201
+750,750,6372
+812,812,1871
+813,813,1860
+875,875,999
+937,937,2084
+938,938,2142
+1000,1000,14100
+1056,1071,18345
+1120,1135,14953
+1184,1199,9185
+1248,1263,5048
+1312,1327,2821
+1360,1375,1667
+1424,1439,1373
+1488,1503,1499
+1552,1567,1880
+1616,1631,2098
+1680,1695,2127
+1744,1759,1916
+1808,1823,1429
+1872,1887,1041
+1936,1951,668
+2000,2015,399
+2048,2079,272
+2112,2143,194
+2176,2207,190
+2240,2271,188
+2304,2335,172
+2368,2399,130
+2432,2463,146
+2496,2527,103
+2560,2591,66
+2624,2655,53
+2656,2687,15
+2688,2719,11
+2720,2751,19
+2784,2815,20
+2848,2879,18
+2912,2943,15
+2976,3007,11
+3040,3071,7
+3104,3135,8
+3168,3199,8
+3232,3263,6
+3296,3327,7
+3360,3391,2
+3424,3455,3
+3488,3519,4
+3552,3583,1
+3616,3647,2
+3680,3711,2
+3744,3775,2
+3808,3839,3
+3936,3967,2
+4000,4031,2
+4032,4063,3
+4096,4159,2
+4160,4223,2
+4224,4287,1
+4288,4351,3
+4416,4479,2
+4544,4607,1
+4608,4671,2
+4672,4735,1
+4736,4799,2
+4800,4863,1
+4928,4991,1
+4992,5055,3
+5056,5119,3
+5120,5183,1
+5312,5375,1
+5568,5631,1
+5760,5823,1
+6208,6271,1
+6528,6591,1
+7168,7231,1
+9600,9727,1
+23296,23551,1
+end histogram
+[    3.233360] reboot: Power down

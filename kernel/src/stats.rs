@@ -7,10 +7,13 @@ use core::fmt::{self, Write};
 /// compute and print latency statistics identically.
 pub use decoder::hist::Histogram;
 
-/// Print a histogram report on the UART (the text comes from
-/// `Histogram::report`; this just routes it to the console).
+/// Print a histogram on the UART (the text comes from `Histogram::report`
+/// and `Histogram::dump`; this just routes it to the console).
 pub trait Print {
+    /// Summary: min, percentiles, max.
     fn print(&self, label: &str);
+    /// Every non-empty bucket, as CSV, for plotting.
+    fn print_buckets(&self, label: &str);
 }
 
 impl Print for Histogram {
@@ -18,6 +21,12 @@ impl Print for Histogram {
         let freq = read_sysreg!("CNTFRQ_EL0");
         let _guard = UART_LOCK.lock_irqsave(); // whole report in one piece
         let _ = self.report(&mut Crlf, label, freq);
+    }
+
+    fn print_buckets(&self, label: &str) {
+        let freq = read_sysreg!("CNTFRQ_EL0");
+        let _guard = UART_LOCK.lock_irqsave();
+        let _ = self.dump(&mut Crlf, label, freq);
     }
 }
 

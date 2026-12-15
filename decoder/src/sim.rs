@@ -19,12 +19,14 @@ const MAX_VERTICES: usize = MAX_QUBITS + 2;
 const QUBIT_WORDS: usize = MAX_QUBITS.div_ceil(64);
 const VERTEX_WORDS: usize = MAX_VERTICES.div_ceil(64);
 
-/// All memory one run needs (~60 KB): the graph, the decoder's workspace
+/// All memory one run needs (~82 KB): the graph, the decoder's workspace
 /// and the per-shot buffers. Too big for krust's 16 KB stacks, so the
 /// caller provides it: krust keeps one in a static, the bench on the heap.
 pub struct Scratch {
     edges: [[u32; 2]; MAX_QUBITS],
     logical: [u32; 32],
+    inc_start: [u32; MAX_VERTICES + 1], // incidence lists, see
+    inc: [u32; 2 * MAX_QUBITS],         // DecodingGraph::with_incidence
     ws: Workspace<MAX_VERTICES, MAX_QUBITS>,
     errors: [u64; QUBIT_WORDS],
     syndrome: [u64; VERTEX_WORDS],
@@ -37,6 +39,8 @@ impl Scratch {
         Self {
             edges: [[0; 2]; MAX_QUBITS],
             logical: [0; 32],
+            inc_start: [0; MAX_VERTICES + 1],
+            inc: [0; 2 * MAX_QUBITS],
             ws: Workspace::new(),
             errors: [0; QUBIT_WORDS],
             syndrome: [0; VERTEX_WORDS],
@@ -93,10 +97,24 @@ impl Code {
     }
 }
 
+/// Untimed shots run before the timed ones, unless the caller asks for a
+/// different number.
+pub const DEFAULT_WARMUP: u64 = 1000;
+
 /// Run `n` shots of `code` at distance `d`. Each qubit flips independently
 /// with probability `p_ppm` parts per million; every shot is decoded with
 /// union-find, and the duration of each `decode` call, measured with
 /// `now`, is recorded in `hist`. Returns the number of logical failures.
+///
+/// First, `warmup` shots run exactly the same way but are neither timed
+/// into `hist` nor counted. They bring the code and data the decoder uses
+/// into the state they'd be in on a decoder that has been running for a
+/// while: caches and branch predictors on hardware, translated code under
+/// QEMU, mapped pages under Linux. Otherwise the first timed shots pay
+/// those one-time costs, and the tail of the histogram measures start-up
+/// rather than steady state. Warm-up errors come from a separate random
+/// stream, so the timed shots, and the failure count, don't depend on
+/// `warmup`.
 ///
 /// `now` should read a free-running counter (krust and the Linux bench
 /// both use the ARM generic timer, CNTVCT_EL0).
@@ -107,6 +125,7 @@ pub fn run<F: FnMut() -> u64>(
     p_ppm: u64,
     n: u64,
     seed: u64,
+    warmup: u64,
     scratch: &mut Scratch,
     hist: &mut Histogram,
     mut now: F,
@@ -115,6 +134,8 @@ pub fn run<F: FnMut() -> u64>(
     let Scratch {
         edges,
         logical,
+        inc_start,
+        inc,
         ws,
         errors,
         syndrome,
@@ -125,13 +146,14 @@ pub fn run<F: FnMut() -> u64>(
         Code::Repetition => DecodingGraph::repetition(d, &mut edges[..d], &mut logical[..1]),
         Code::Surface => DecodingGraph::rotated_surface(d, &mut edges[..d * d], &mut logical[..d]),
     };
+    let (nv, ne) = (g.n_vertices(), g.n_qubits());
+    let g = g.with_incidence(&mut inc_start[..nv + 1], &mut inc[..2 * ne]);
     let errors = &mut errors[..words(g.n_qubits())];
     let correction = &mut correction[..words(g.n_qubits())];
     let syndrome = &mut syndrome[..words(g.n_vertices())];
 
-    let mut rng = XorShift64::new(seed);
-    let mut fails = 0;
-    for _ in 0..n {
+    // One shot: returns (logical failure?, decode time in ticks).
+    let mut shot = |rng: &mut XorShift64| -> (bool, u64) {
         // 1. sample: integer math only (krust is a softfloat target)
         errors.fill(0);
         for q in 0..g.n_qubits() {
@@ -147,14 +169,31 @@ pub fn run<F: FnMut() -> u64>(
         // 3. decode, timed
         let t0 = now();
         decode(&g, ws, &dl[..k], correction);
-        hist.record(now() - t0);
+        let t1 = now();
 
         // 4. did error + correction flip the logical?
-        if g.logical_flipped(errors, correction) {
-            fails += 1;
-        }
+        (g.logical_flipped(errors, correction), t1 - t0)
+    };
+
+    let mut warm_rng = XorShift64::new(warmup_seed(seed));
+    for _ in 0..warmup {
+        shot(&mut warm_rng);
+    }
+
+    let mut rng = XorShift64::new(seed);
+    let mut fails = 0;
+    for _ in 0..n {
+        let (failed, ticks) = shot(&mut rng);
+        hist.record(ticks);
+        fails += failed as u64;
     }
     fails
+}
+
+/// Seed for the warm-up stream: derived from `seed` but far from it in
+/// the generator's sequence, and never 0 (XorShift64 rejects 0).
+fn warmup_seed(seed: u64) -> u64 {
+    (seed ^ 0x9E37_79B9_7F4A_7C15).rotate_left(29) | 1
 }
 
 #[cfg(test)]
@@ -165,7 +204,7 @@ mod tests {
         let mut s = Box::new(Scratch::new());
         let mut h = Histogram::new();
         let mut t = 0u64;
-        let fails = run(code, d, p, n, seed, &mut s, &mut h, || {
+        let fails = run(code, d, p, n, seed, DEFAULT_WARMUP, &mut s, &mut h, || {
             t += 1;
             t
         });
@@ -181,6 +220,38 @@ mod tests {
         let (fails, h) = run_simple(Code::Surface, 5, 80_000, 100_000, 1);
         assert_eq!(fails, 9874);
         assert_eq!(h.count(), 100_000);
+    }
+
+    /// Warm-up shots are invisible in the results: any amount of warm-up
+    /// gives the same failure count and the same number of samples. (This
+    /// also checks that decode leaves no state behind between shots.)
+    #[test]
+    fn warmup_does_not_change_results() {
+        for warmup in [0, 1, 1000] {
+            let mut s = Box::new(Scratch::new());
+            let mut h = Histogram::new();
+            let mut t = 0u64;
+            let fails = run(
+                Code::Surface,
+                5,
+                80_000,
+                20_000,
+                1,
+                warmup,
+                &mut s,
+                &mut h,
+                || {
+                    t += 1;
+                    t
+                },
+            );
+            assert_eq!(
+                (fails, h.count()),
+                (run_simple(Code::Surface, 5, 80_000, 20_000, 1).0, 20_000)
+            );
+        }
+        assert_ne!(warmup_seed(1), 1);
+        assert_ne!(warmup_seed(0x9E37_79B9_7F4A_7C15), 0);
     }
 
     /// The largest graphs work, and behave like codes should: below

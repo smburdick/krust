@@ -34,17 +34,25 @@ fn bucket(t: u64) -> usize {
     EXACT as usize + (e - EXACT_BITS) as usize * SUB + sub
 }
 
-/// Largest value that lands in bucket `i` (what percentiles report, so a
-/// percentile above EXACT is an upper bound, at most 1.6% high).
-fn bucket_max(i: usize) -> u64 {
+/// Smallest value that lands in bucket `i`.
+fn bucket_min(i: usize) -> u64 {
     if i < EXACT as usize {
         return i as u64;
     }
     let k = i - EXACT as usize;
     let e = EXACT_BITS + (k / SUB) as u32;
     let sub = (k % SUB) as u64;
-    let lo = (SUB as u64 + sub) << (e - SUB_BITS);
-    lo + (1u64 << (e - SUB_BITS)) - 1
+    (SUB as u64 + sub) << (e - SUB_BITS)
+}
+
+/// Largest value that lands in bucket `i` (what percentiles report, so a
+/// percentile above EXACT is an upper bound, at most 1.6% high).
+fn bucket_max(i: usize) -> u64 {
+    if i < EXACT as usize {
+        return i as u64;
+    }
+    let e = EXACT_BITS + ((i - EXACT as usize) / SUB) as u32;
+    bucket_min(i) + ((1u64 << (e - SUB_BITS)) - 1)
 }
 
 impl Histogram {
@@ -155,6 +163,26 @@ impl Histogram {
         }
         line(w, "max", self.max, true)
     }
+
+    /// Write the whole distribution, for plotting: one CSV line per
+    /// non-empty bucket, `lo,hi,count`, where every sample in the bucket
+    /// took between lo and hi ticks inclusive (lo == hi below EXACT).
+    /// Framed by a header and an `end histogram` line so the block can be
+    /// cut out of a longer console log.
+    pub fn dump(&self, w: &mut dyn fmt::Write, label: &str, freq: u64) -> fmt::Result {
+        writeln!(
+            w,
+            "histogram {}: {} samples, counter {} Hz",
+            label, self.count, freq
+        )?;
+        writeln!(w, "lo_ticks,hi_ticks,count")?;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            if c > 0 {
+                writeln!(w, "{},{},{}", bucket_min(i), bucket_max(i), c)?;
+            }
+        }
+        writeln!(w, "end histogram")
+    }
 }
 
 impl Default for Histogram {
@@ -180,6 +208,7 @@ mod tests {
             last = i;
             let hi = bucket_max(i);
             assert!(hi >= t, "t={t} bucket_max={hi}");
+            assert!(bucket_min(i) <= t, "t={t} bucket_min={}", bucket_min(i));
             if t >= EXACT {
                 assert!(
                     (hi - t) as f64 / t as f64 <= 1.0 / SUB as f64,
@@ -191,6 +220,58 @@ mod tests {
             t = if t < 5000 { t + 1 } else { t + t / 97 + 1 };
         }
         assert_eq!(bucket(u64::MAX), BUCKETS - 1);
+    }
+
+    #[test]
+    fn buckets_tile_the_range() {
+        // consecutive buckets are adjacent, with no gaps or overlaps, from 0
+        // to u64::MAX, and each bucket's bounds map back to it
+        assert_eq!(bucket_min(0), 0);
+        for i in 0..BUCKETS {
+            assert!(bucket_min(i) <= bucket_max(i));
+            assert_eq!(bucket(bucket_min(i)), i);
+            assert_eq!(bucket(bucket_max(i)), i);
+            if i + 1 < BUCKETS {
+                assert_eq!(bucket_max(i) + 1, bucket_min(i + 1), "bucket {i}");
+            }
+        }
+        assert_eq!(bucket_max(BUCKETS - 1), u64::MAX);
+    }
+
+    #[test]
+    fn dump_format() {
+        let mut h = Histogram::new();
+        for t in [125, 125, 312, 40_000, 40_100] {
+            h.record(t);
+        }
+        let mut s = String::new();
+        h.dump(&mut s, "decode", 62_500_000).unwrap();
+        // 40000 and 40100 share a 512-tick bucket: [39936, 40447]
+        assert_eq!(
+            s,
+            "histogram decode: 5 samples, counter 62500000 Hz\n\
+             lo_ticks,hi_ticks,count\n\
+             125,125,2\n\
+             312,312,1\n\
+             39936,40447,2\n\
+             end histogram\n"
+        );
+        // counts in the dump always add up to the sample count
+        let mut h = Histogram::new();
+        let mut t = 1u64;
+        for _ in 0..10_000 {
+            t = t
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            h.record(t >> 48);
+        }
+        let mut s = String::new();
+        h.dump(&mut s, "x", 1).unwrap();
+        let total: u64 = s
+            .lines()
+            .filter_map(|l| l.rsplit(',').next()?.parse::<u64>().ok())
+            .sum();
+        assert_eq!(total, 10_000);
     }
 
     #[test]
