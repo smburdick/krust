@@ -3,6 +3,7 @@ use crate::jobs::{collect, submit, Job, JobKind, JobResult};
 use crate::mmu::*;
 use crate::pmm::PMM;
 use crate::probe::{probe_read_u32, probe_write_u32};
+use crate::qec;
 use crate::read_sysreg;
 use crate::smp;
 use crate::stats;
@@ -42,6 +43,7 @@ impl Shell {
                 println!("\tel (print current exception level)");
                 println!("\tpeek <addr> (inspect addr)");
                 println!("\tpoke <addr> <val> (set address)");
+                println!("\tdecode <rep|surf> <d> <p_ppm> <n> <seed> (union-find decoding run)");
                 println!();
             }
             "ticks" => {
@@ -231,6 +233,37 @@ impl Shell {
                 }
                 rtt.print("round trip");
                 c1.print("on core 1");
+            }
+            "decode" => {
+                // decode <rep|surf> <d> <p_ppm> <n> <seed>: n shots at error
+                // rate p_ppm / 1e6, union-find on core 0
+                match (
+                    tokens.next().and_then(qec::Code::parse),
+                    tokens.next().and_then(parse_usize),
+                    tokens.next().and_then(parse_usize),
+                    tokens.next().and_then(parse_usize),
+                    tokens.next().and_then(parse_usize),
+                ) {
+                    (Some(code), Some(d), Some(p), Some(n), Some(seed))
+                        if code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0 =>
+                    {
+                        let mut h = stats::DECODE.lock();
+                        h.reset();
+                        let fails = qec::run(code, d, p as u64, n as u64, seed as u64, &mut h);
+                        println!("{} d={} p={} ppm n={} seed={}", code.name(), d, p, n, seed);
+                        println!(
+                            "logical failures: {} ({} ppm)",
+                            fails,
+                            fails * 1_000_000 / n as u64
+                        );
+                        h.print("decode");
+                    }
+                    _ => {
+                        println!("usage: decode <rep|surf> <d> <p_ppm> <n> <seed>");
+                        println!("  rep: d in 2..=64   surf: odd d in 3..=7");
+                        println!("  p_ppm in 0..=1000000, n >= 1, seed != 0");
+                    }
+                }
             }
             _ => {
                 println!("Unknown command: {}", cmd);

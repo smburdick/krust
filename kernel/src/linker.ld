@@ -68,6 +68,7 @@ SECTIONS
     .debug_ranges   0 : { *(.debug_ranges) }
     .debug_line     0 : { *(.debug_line) }
     .debug_str      0 : { *(.debug_str) }
+    .debug_loc      0 : { *(.debug_loc) }
 
     /DISCARD/ : {
         *(.eh_frame*)

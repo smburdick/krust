@@ -2,7 +2,6 @@ bin
 *.o
 *.elf
 *.map
-krust_os/*
 
 
 # Added by cargo

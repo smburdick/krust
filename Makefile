@@ -1,28 +1,12 @@
+KLIB = target/aarch64-unknown-none-softfloat/release/libkrust.a
+
 all:
-
 	mkdir -p bin
-
-	clang \
-		--target=aarch64-none-elf \
-		-c kernel/src/boot.S \
-		-o bin/boot.o
-
-	rustc \
-		--edition 2021 \
-		--target aarch64-unknown-none-softfloat \
-		--crate-type staticlib \
-		-C panic=abort \
-		-C opt-level=2 \
-		kernel/src/kernel.rs \
-		-o bin/libkernel.a
-
-	aarch64-elf-gcc \
-		-nostdlib \
-		-T kernel/src/linker.ld \
-		-Wl,-Map=bin/kernel.map \
-		-Wl,--orphan-handling=warn \
-		bin/boot.o bin/libkernel.a \
-		-o bin/kernel.elf
+	clang --target=aarch64-none-elf -c kernel/src/boot.S -o bin/boot.o
+	cargo build -p krust --release --target aarch64-unknown-none-softfloat
+	aarch64-elf-gcc -nostdlib -T kernel/src/linker.ld \
+		-Wl,-Map=bin/kernel.map -Wl,--orphan-handling=warn \
+		bin/boot.o $(KLIB) -o bin/kernel.elf
 
 qemu: all
 	qemu-system-aarch64 \

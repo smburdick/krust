@@ -20,6 +20,7 @@ mod layout;
 mod mmu;
 mod pmm;
 mod probe;
+mod qec;
 mod ringbuf;
 mod shell;
 mod smp;

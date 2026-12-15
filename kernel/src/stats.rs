@@ -84,3 +84,5 @@ impl Histogram {
 // the stack, so they live here, behind locks.
 pub static RTT: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 pub static ON_CORE1: SpinLock<Histogram> = SpinLock::new(Histogram::new());
+// Per-decode times for the `decode` shell command.
+pub static DECODE: SpinLock<Histogram> = SpinLock::new(Histogram::new());

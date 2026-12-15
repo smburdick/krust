@@ -4,6 +4,7 @@ use core::fmt;
 pub mod rng;
 // mod planar;   // TODO: port to no_std (same pattern as repetition.rs)
 mod repetition;
+mod surface;
 mod uf;
 
 pub use uf::{decode, Workspace};
