@@ -1,0 +1,23 @@
+#
+# qecbench: krust's decoder experiment as a NuttX app (see bench/nuttx in
+# the krust repository).
+#
+
+config QECBENCH
+	tristate "qecbench: union-find decoding latency (krust's decode)"
+	default n
+	---help---
+		Runs the krust decoder experiment (libqecbench.a) and prints
+		the decode-latency histogram.
+
+if QECBENCH
+
+config QECBENCH_PRIORITY
+	int "qecbench task priority"
+	default 100
+
+config QECBENCH_STACKSIZE
+	int "qecbench stack size"
+	default DEFAULT_TASK_STACKSIZE
+
+endif

@@ -23,13 +23,42 @@ tail latency.
 ## Status
 
 The decoder experiment runs on krust and, with the same code on the same
-(emulated) hardware, as a Linux program. For the same arguments both report
-the same number of logical failures (e.g. `surf 13 50000 100000 1` -> 893 on
-every run), so both do identical work: what differs is the operating system,
-and how the code is compiled for it.
+virtual hardware, under Linux, FreeRTOS and NuttX. For the same arguments all
+report the same number of logical failures (e.g. `surf 13 50000 100000 1`
+$\to$ 893 on every run), so all do identical work: what differs is the
+operating system, and how the code is compiled for it.
 
-Latest comparison, in QEMU (no hardware yet): rotated surface code $d = 13$,
-code-capacity noise $p = 5\%$, three runs of 100,000 decodes on each platform.
+Latest comparison, under hardware virtualization (no board yet): QEMU with
+Apple's hypervisor on the Mac (`ACCEL=hvf`), so the decoder runs natively on
+the M1's cores and only the timer and interrupt controller are emulated.
+Rotated surface code $d = 13$, code-capacity noise $p = 5\%$, 100,000 decodes,
+interrupts masked during the run; one run each.
+
+|                | krust (core 1) | FreeRTOS (CPU 0) |
+|----------------|----------------|------------------|
+| median         | 1.08 µs        | 1.04 µs          |
+| p99            | 3.4 µs         | 3.2 µs           |
+| p99.9          | 4.8 µs         | 4.5 µs           |
+| p99.99         | 10.8 µs        | 11.1 µs          |
+| slowest decode | 26.7 µs        | 27.0 µs          |
+
+* The two match to the counter's resolution (42 ns) at the median and within
+  6% elsewhere, trading places: once interrupts are masked, neither kernel
+  adds measurable time to a decode. The decoder machine code is identical
+  (`libqecbench.a` is built from the same source for the same target).
+* So any difference between operating systems lies around the decode: timer
+  ticks, other interrupts, and handing syndromes from the core that
+  receives them to the core that decodes. That is what streaming runs
+  measure (`stream`, below). Under hardware virtualization those runs are
+  dominated by macOS pausing QEMU's virtual CPUs, for up to 4 ms, on the
+  producing core too and with interrupts masked, so they wait for the
+  Raspberry Pi.
+* Linux has not been run under hardware virtualization yet.
+
+### Earlier comparison, emulated
+
+Before hardware virtualization, QEMU emulated the CPU (TCG), with an older
+version of the decoder: three runs of 100,000 decodes on each platform.
 
 ![Decode-time histogram and tail, krust vs tuned Linux](results/d13_sparse_decode_latency.png)
 
@@ -50,7 +79,7 @@ code-capacity noise $p = 5\%$, three runs of 100,000 decodes on each platform.
 * From p99.99 on, apart from those stalls, both platforms are dominated by
   emulator noise.
 
-Sparse cluster growth made the decoder 2.3x faster (median 16–17 µs → 7 µs in
+Sparse cluster growth made the decoder 2.3x faster (median 16–17 µs $\to$ 7 µs in
 QEMU, with identical corrections), and that is what made the gap visible:
 Linux adds roughly the same 1–2 µs per decode either way, which was lost in
 the noise when a decode took 16 µs.
@@ -62,12 +91,26 @@ rather than from the OS, and QEMU probably inflates the cost of the
 interrupts behind Linux's stalls. The Raspberry Pi 4 port is for measuring
 both on real hardware.
 
+Since these runs, the decoder got faster again: each decode now touches only
+the state near its defects instead of resetting whole-graph arrays. In QEMU,
+alternating old and new runs, krust's mean went from 7.4–8.8 µs to 5.4 µs,
+the median from 7–8 µs to 5 µs and p99 from 15–16 µs to 14 µs, with the same
+893 failures; the fastest decode, with nothing to correct, from 3.3 to
+0.5 µs.
+
+Under emulation, comparisons stopped being able to tell platforms apart: at
+$d = 31$ every platform had a median of 27–28 µs, and millisecond stalls
+showed up even with interrupts masked, which no OS can cause. That is what
+moved the measurements to hardware virtualization.
+
 An earlier comparison, with the previous decoder, found stock Linux's p99.9
 at 3–7x its median, against about 2.5x for tuned Linux and krust, so tuned
 Linux is the baseline to beat.
 
-Setup: QEMU `virt` (GICv2, 2× Cortex-A57) on an M1 Mac, whose emulated
-counter advances in 1 µs steps, so every time is rounded to a microsecond;
+Setup: QEMU `virt` on an M1 Mac. Emulated: GICv2, 2× Cortex-A57, the counter
+advancing in 1 µs steps, so every time is rounded to a microsecond. Hardware
+virtualization: GICv3 (the only one QEMU emulates under Apple's
+hypervisor), the host's cores, a 24 MHz counter (42 ns per tick). Both:
 1,000 untimed warm-up decodes before each run; Linux is Debian 13's 6.12
 kernel with the
 benchmark as `/init`, CPU 1 isolated (`isolcpus`, `nohz_full`, `rcu_nocbs`),
@@ -92,17 +135,20 @@ under [Building and running](#building-and-running)):
 * The threshold is between 9.5% and 10%, close to the 9.9% that Delfosse and
   Nickerson report for the toric code.
 * Sparse growth is checked shot by shot against the original full-scan
-  growth, which is kept in the tests as the reference.
+  growth, and the whole decode against the original full-graph method
+  (fresh workspace, full-scan growth, peeling over the whole graph); both
+  originals are kept in the tests as references.
 
 ### Next
 
 1. Real hardware: the same experiment on a Raspberry Pi 4 (Cortex-A72), timed
    with the cycle counter.
-2. Find the cause of the 1–2 µs gap: compare the code the two builds generate
-   for `decode`, and run both under hardware virtualization instead of
-   emulation.
-3. Streaming decoding: measurement errors, sliding windows and syndromes
-   arriving on a clock, where an OS stall turns into a backlog.
+2. Find the cause of the 1–2 µs gap to Linux: run Linux under hardware
+   virtualization too (krust and FreeRTOS already match there), and compare
+   the code the two builds generate for `decode`.
+3. Streaming decoding with measurement errors and sliding windows. The
+   streaming harness (syndromes arriving on a clock, where an OS stall turns
+   into a backlog) is done; the decoder still sees one round at a time.
 4. PyMatching (sparse blossom) on krust, which needs a heap, floating point
    and a C++ runtime.
 
@@ -112,7 +158,10 @@ under [Building and running](#building-and-running)):
 ### Working:
 
 * Exception handling
-* GICv2 interrupt handling (timer, UART receive)
+* GICv2 and GICv3 interrupt handling (timer, UART receive), the version
+  detected at boot
+* Timer tick on the EL1 virtual timer (as Linux and FreeRTOS), which runs
+  natively under a hypervisor
 * Memory management unit with identity mapping and caches
 * Per-section memory permissions (W^X)
 * Stack guard page
@@ -125,30 +174,47 @@ under [Building and running](#building-and-running)):
     * SMP info
     * Cross-core job round trip (`ping`)
     * Decoding runs (`decode`, `decode1`) and their histograms (`hist`)
+    * Streaming runs (`stream`): core 0 publishes a syndrome every period,
+      core 1 decodes them as they arrive; latency from arrival to
+      correction, decode time, and whether the producer kept to schedule
+      (`hist latency`)
 * Spin locks
 * Job queue
 * Union-find decoder [Delfosse & Nickerson 2021] for repetition and rotated
   surface codes (d ≤ 31), code-capacity noise, with sparse growth: each
-  round touches only the frontiers of odd clusters, not the whole graph
+  round touches only the frontiers of odd clusters, not the whole graph;
+  and each decode touches only the state near its defects, putting back
+  just that afterwards, so its cost follows the number of defects rather
+  than the size of the graph
 * Latency histograms (min, p50, p99, p99.9, p99.99, max), with a full
   CSV dump for plotting (`hist`)
 * Untimed warm-up before every timed run
 * Linux benchmark: the same decoder code under stock and tuned Linux
   ([bench/](bench/))
+* FreeRTOS benchmark: the same decoder machine code under FreeRTOS, in the
+  same virtual machine, with a 1 kHz tick or interrupts masked, and
+  streaming with a bare-metal producer on CPU 1
+  ([bench/freertos/](bench/freertos/))
+* Hardware virtualization on the Mac (`ACCEL=hvf`) for krust, Linux and
+  FreeRTOS
+* NuttX benchmark: the same decoder machine code under NuttX (SMP, decoder
+  pinned to CPU 1, with a 1 kHz tick, tickless, or interrupts masked), in the
+  same virtual machine ([bench/nuttx/](bench/nuttx/)); tested, not yet run on
+  the Mac
 
 ### In progress:
 
 * Raspberry Pi 4 port: entry at EL2, board addresses and timer frequency,
   cache maintenance when starting core 1
-* Decoder: reset only the state each decode touched (today every decode
-  clears whole-graph arrays: the fastest decode, with nothing to correct,
-  still takes 3 µs of a typical 7 µs), and a more compact data layout
+* Decoder: a more compact data layout (16-bit indices), which matters most
+  on hardware, where it halves the cache footprint
 * Measurement: one shared clock routine for both platforms, and cycle-counter
   timing for real hardware
 
 ### Planned:
 
-* Streaming decoding: measurement errors, sliding windows, syndromes on a clock
+* Streaming decoding: measurement errors and sliding windows
+* Streaming under Linux (producer and decoder threads pinned to CPUs 0 and 1)
 * Tracing the interrupts that still reach Linux's isolated CPU
 * `PREEMPT_RT` Linux comparison
 * Syndrome input from an external source (GPIO/SPI)
@@ -164,6 +230,10 @@ under [Building and running](#building-and-running)):
 * `bench/`: the same experiment as a Linux program, a script that boots it in
   QEMU under stock or tuned Linux, the correctness checks (`examples/`,
   `mwpm_check.py`) and the plotting script (`plot.py`)
+* `bench/freertos/`: the same experiment under FreeRTOS in QEMU
+* `bench/nuttx/`: the same experiment under NuttX in QEMU
+* `qecbench/`: the experiment as a C library (`libqecbench.a`), so other
+  operating systems run the decoder krust runs
 * `results/`: raw logs and figures
 
 ## Building and running
@@ -183,6 +253,7 @@ Requirements:
 decode1 surf 13 50000 100000 1  # code, distance, error rate (ppm), shots, seed; on core 1
 hist                            # the last run's full histogram, as CSV
 decode surf 13 50000 100000 1   # the same on core 0, with timer interrupts on
+stream surf 13 50000 100000 1 10000   # streaming: one syndrome every 10 µs, core 0 -> core 1
 ```
 
 These are the figure's arguments: every run must report 893 logical
@@ -194,6 +265,30 @@ The same experiment under Linux, in the same virtual machine:
 
 ```sh
 bench/run.sh tuned surf 13 50000 100000 1 --dump | tee results/tuned-1.txt   # or stock, pinned, native
+```
+
+And under FreeRTOS (the first run fetches FreeRTOS-Kernel):
+
+```sh
+bench/freertos/run.sh irqoff surf 13 50000 100000 1 --dump | tee results/freertos-irqoff-1.txt   # or tick
+bench/freertos/run.sh tick surf 13 50000 100000 1 --stream 10000   # streaming
+```
+
+Under hardware virtualization on a Mac (QEMU with Apple's hypervisor:
+the host's cores, and a GICv3, which krust detects at boot), prefix
+`ACCEL=hvf` to any of the scripts; for krust, `bench/krust.sh` is
+`make qemu` with that option:
+
+```sh
+ACCEL=hvf bench/krust.sh                                         # boot log: "GICv3 initialized."
+ACCEL=hvf bench/freertos/run.sh irqoff surf 13 50000 100000 1    # "counter 24000000 Hz"
+```
+
+And under NuttX (the first run fetches and builds NuttX; setup in
+[bench/nuttx/README.md](bench/nuttx/README.md)):
+
+```sh
+bench/nuttx/run.sh irqoff surf 13 50000 100000 1 --dump | tee results/nuttx-irqoff-1.txt   # or pinned, tickless, default
 ```
 
 Checking and plotting, on the host (Python needs `networkx`, `matplotlib`

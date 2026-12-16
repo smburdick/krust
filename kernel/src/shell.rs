@@ -52,7 +52,9 @@ impl Shell {
                     "\tdecode <rep|surf> <d> <p_ppm> <n> <seed> [warmup] (union-find decoding run)"
                 );
                 println!("\tdecode1 ... (the same, on core 1: no interrupts)");
-                println!("\thist (last decode run's histogram, as CSV)");
+                println!("\tstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]");
+                println!("\t\t(streaming: core 0 sends a syndrome every period_ns, core 1 decodes)");
+                println!("\thist [latency] (last run's decode times, or stream latencies, as CSV)");
                 println!();
             }
             "ticks" => {
@@ -233,7 +235,7 @@ impl Shell {
                     match wait_result() {
                         Some(r) => {
                             let t1 = now();
-                            r.id == i as u32;
+                            debug_assert_eq!(r.id, i as u32);
                             rtt.record(t1 - t0);
                             c1.record(r.end - r.start);
                         }
@@ -301,13 +303,40 @@ impl Shell {
                 }
             }
             "hist" => {
-                // The last decode/decode1 run's full histogram, one CSV line
-                // per non-empty bucket, for plotting.
-                let h = stats::DECODE.lock();
+                // The last run's full histogram, one CSV line per non-empty
+                // bucket, for plotting: decode times (decode, decode1,
+                // stream), or with `latency`, a stream run's
+                // arrival-to-correction times.
+                let (h, label) = match tokens.next() {
+                    None => (&stats::DECODE, "decode"),
+                    Some("latency") => (&stats::LATENCY, "latency"),
+                    Some(_) => {
+                        println!("usage: hist [latency]");
+                        self.escape();
+                        return;
+                    }
+                };
+                let h = h.lock();
                 if h.count() == 0 {
-                    println!("no decode run yet");
+                    println!("no {} data yet", label);
                 } else {
-                    h.print_buckets("decode");
+                    h.print_buckets(label);
+                }
+            }
+            "stream" => {
+                // stream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]:
+                // core 0 plays the quantum computer, publishing one syndrome
+                // every period_ns; core 1 decodes them as they arrive.
+                match stream_args(&mut tokens) {
+                    Some((code, d, p, n, seed, period_ns, warmup)) => {
+                        run_stream(code, d, p, n, seed, period_ns, warmup)
+                    }
+                    None => {
+                        println!(
+                            "usage: stream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]"
+                        );
+                        println!("  as decode, plus period_ns: time between syndromes (0: no pause)");
+                    }
                 }
             }
             _ => {
@@ -415,6 +444,100 @@ fn decode_args<'a>(
 }
 
 const DECODE_JOB_ID: u32 = 0xDEC0;
+const STREAM_JOB_ID: u32 = 0x5743;
+
+/// Parse `<rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]`.
+fn stream_args<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+) -> Option<(qec::Code, usize, u64, u64, u64, u64, u64)> {
+    let code = qec::Code::parse(tokens.next()?)?;
+    let mut num = || tokens.next()?.parse::<u64>().ok();
+    let d = num()? as usize;
+    let (p, n, seed, period_ns) = (num()?, num()?, num()?, num()?);
+    let warmup = match tokens.next() {
+        None => decoder::sim::DEFAULT_WARMUP,
+        Some(s) => s.parse::<u64>().ok()?,
+    };
+    if tokens.next().is_some() {
+        return None;
+    }
+    let ok = code.valid(d) && p <= 1_000_000 && n > 0 && n <= u32::MAX as u64;
+    let ok = ok && seed != 0 && warmup <= u32::MAX as u64 && period_ns <= 1_000_000_000;
+    ok.then_some((code, d, p, n, seed, period_ns, warmup))
+}
+
+/// A `stream` run: core 1 decodes (a Stream job) while this core publishes
+/// the syndromes, with its interrupts masked so nothing disturbs the
+/// schedule. Prints the results.
+fn run_stream(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, period_ns: u64, warmup: u64) {
+    if qec::CHANNEL.in_flight() != 0 {
+        println!("stream: shots left in the channel from an earlier run; reboot");
+        return;
+    }
+    let freq = read_sysreg!("CNTFRQ_EL0");
+    let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
+    let job = Job {
+        id: STREAM_JOB_ID,
+        kind: JobKind::Stream {
+            code,
+            d: d as u32,
+            n: n as u32,
+            warmup: warmup as u32,
+        },
+    };
+    if !submit(job) {
+        println!("job queue full");
+        return;
+    }
+    let daif = read_sysreg!("DAIF");
+    unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+    let rep = qec::produce(code, d, p, n, seed, warmup, period);
+    unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+
+    let fails = match wait_result_idle(600 * freq) {
+        Some(r) if r.id == STREAM_JOB_ID => r.value,
+        Some(r) => {
+            println!("stream: unexpected result from core 1 (job id {})", r.id);
+            return;
+        }
+        None => {
+            println!("stream: no result from core 1 within 10 minutes");
+            return;
+        }
+    };
+    let ns = |ticks: u64| (ticks as u128 * 1_000_000_000 / freq as u128) as u64;
+    println!(
+        "{} d={} p={} ppm n={} seed={} warmup={}",
+        code.name(),
+        d,
+        p,
+        n,
+        seed,
+        warmup
+    );
+    println!(
+        "stream: one syndrome every {} ns ({} ticks), core 0 -> core 1",
+        period_ns, period
+    );
+    println!("logical failures: {} ({} ppm)", fails, fails * 1_000_000 / n);
+    stats::LATENCY.lock().print("latency");
+    stats::DECODE.lock().print("decode");
+    println!(
+        "producer: {} shots more than a period late (latest {} ns), {} waited for a free slot, at most {} in flight",
+        rep.late,
+        ns(rep.max_late),
+        rep.blocked,
+        rep.max_in_flight
+    );
+    let ms = ns(rep.elapsed) / 1_000_000;
+    println!(
+        "throughput: {} shots in {} ms ({} per second)",
+        n,
+        ms,
+        if rep.elapsed > 0 { n as u128 * freq as u128 / rep.elapsed as u128 } else { 0 }
+    );
+    println!("ran with syndromes from core 0 to core 1, interrupts masked on both");
+}
 
 /// Run a decode batch on core 1 and wait for it (up to 10 minutes: a big
 /// run takes a while). Returns the failure count; times are in stats::DECODE.

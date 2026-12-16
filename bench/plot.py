@@ -3,8 +3,11 @@
 
 Each log holds one or more runs: the header line `<code> d=.. p=.. ppm n=..
 seed=.. warmup=..`, the summary, and the histogram block that `hist` (krust)
-or `--dump` (bench) prints. Logs containing "ran on core" are krust's; logs
-containing "bench: config:" are Linux's (labelled tuned if it ran SCHED_FIFO).
+or `--dump` (bench, FreeRTOS, NuttX) prints. Logs containing "ran on core" are
+krust's; logs containing "bench: config:" are Linux's (labelled tuned if it
+ran SCHED_FIFO); logs containing "freertos: config:" are FreeRTOS's
+(bench/freertos/run.sh) and logs containing "qecbench: config:" are NuttX's
+(bench/nuttx/run.sh), both labelled by mode.
 
     python3 bench/plot.py results/krust.txt results/tuned-sparse*.txt \\
         -o results/d13_sparse_decode_latency.png
@@ -22,12 +25,41 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-DEFAULT_NOTE = (
-    "QEMU virt, 2× Cortex-A57, on an M1 Mac: times reflect emulation, not Cortex-A57 speed, "
-    "and the emulated counter moves in 1 µs steps.\n"
-    "krust: decoder on core 1, interrupts masked; runs back to back in one boot.  Tuned Linux: "
-    "Debian 13 (6.12), CPU 1 isolated (isolcpus, nohz_full, rcu_nocbs), SCHED_FIFO, mlockall;\n"
-    "one boot per run.")
+QEMU_NOTE = ("QEMU virt, 2× Cortex-A57, on an M1 Mac: times reflect emulation, not Cortex-A57 "
+             "speed, and the emulated counter moves in 1 µs steps.")
+PLATFORM_NOTES = {
+    "krust": "krust: decoder on core 1, interrupts masked; runs back to back in one boot.",
+    "linux": "Tuned Linux: Debian 13 (6.12), CPU 1 isolated (isolcpus, nohz_full, rcu_nocbs), "
+             "SCHED_FIFO, mlockall; one boot per run.",
+    "freertos": "FreeRTOS 11.3: decoder in a top-priority task on CPU 0 (FreeRTOS runs on one "
+                "core), same decoder machine code as krust; one boot per run.",
+    "nuttx": "NuttX 13.1 (2 CPUs): same decoder machine code as krust, pinned runs on CPU 1; "
+             "one boot per run.",
+}
+
+
+def default_note(platforms):
+    """The setup text: the QEMU line, then a line per platform shown."""
+    order = ("krust", "linux", "freertos", "nuttx")
+    return "\n".join([QEMU_NOTE] + [PLATFORM_NOTES[p] for p in order if p in platforms])
+
+
+def freertos_label(config):
+    """A FreeRTOS run's legend label, from its `freertos: config:` line."""
+    if config == "irqoff":
+        return "FreeRTOS irqoff (interrupts masked)"
+    return "FreeRTOS tick (1 kHz tick interrupt)"
+
+
+def nuttx_label(config, text):
+    """A NuttX run's legend label, from its `qecbench: config:` line."""
+    if "irqoff" in config:
+        return "NuttX irqoff (CPU 1, interrupts masked)"
+    if "fifo" in config:
+        if "qecbench: tickless" in text:
+            return "NuttX tickless (CPU 1, SCHED_FIFO)"
+        return "NuttX pinned (CPU 1, SCHED_FIFO, 1 kHz tick)"
+    return f"NuttX default ({config})"
 
 HEADER = re.compile(r"(\w[\w ]*?) d=(\d+) p=(\d+) ppm n=(\d+) seed=(\d+)(?: warmup=(\d+))?")
 
@@ -37,15 +69,19 @@ def parse(path):
     runs, cur, inhist, freq = [], None, False, None
     text = open(path, errors="replace").read()
     platform = ("krust" if "ran on core" in text
+                else "freertos" if "freertos: config:" in text
+                else "nuttx" if "qecbench: config:" in text
                 else "linux" if "bench: config:" in text else "other")
-    config = (re.search(r"bench: config: (.*)", text) or [None, ""])[1].strip()
+    config = (re.search(r"(?:bench|freertos): config: (.*)", text) or [None, ""])[1].strip()
+    label = (freertos_label(config) if platform == "freertos"
+             else nuttx_label(config, text) if platform == "nuttx" else None)
     for line in text.splitlines():
         line = line.rstrip("\r")
         m = HEADER.match(line)
         if m:
             cur = dict(code=m[1], d=int(m[2]), p=int(m[3]), n=int(m[4]), seed=int(m[5]),
                        warmup=int(m[6]) if m[6] else 0, buckets=[], summary={},
-                       platform=platform, config=config, file=path)
+                       platform=platform, config=config, label=label, file=path)
             runs.append(cur)
             continue
         if cur is None:
@@ -88,7 +124,8 @@ def main():
     ap.add_argument("logs", nargs="+")
     ap.add_argument("-o", "--out", required=True, help="output image (.png, .pdf, .svg)")
     ap.add_argument("--xmax", type=int, default=110, help="histogram x range, us")
-    ap.add_argument("--note", default=DEFAULT_NOTE, help="setup text under the figure")
+    ap.add_argument("--note", help="setup text under the figure (default: describes the "
+                    "platforms plotted)")
     a = ap.parse_args()
 
     runs = [r for p in a.logs for r in parse(p)]
@@ -96,6 +133,8 @@ def main():
     for r in runs:
         if r["platform"] == "krust":
             label = "krust (core 1, interrupts masked)"
+        elif r["platform"] in ("freertos", "nuttx"):
+            label = r["label"]
         elif r["platform"] == "linux":
             label = ("tuned Linux (isolated CPU 1)" if "fifo" in r["config"]
                      else f"Linux ({r['config']})")
@@ -114,15 +153,19 @@ def main():
                          "axes.edgecolor": "#b3b3b3", "axes.labelcolor": "#191919",
                          "xtick.color": "#666666", "ytick.color": "#666666",
                          "text.color": "#191919", "axes.linewidth": 0.8})
-    colors = ["#257de0", "#f47230", "#1baf7a", "#a35bd6"]
+    colors = ["#257de0", "#f47230", "#1baf7a", "#a35bd6", "#ee7fac", "#008a17"]
+    if len(groups) > len(colors):
+        sys.exit(f"too many platforms to plot ({len(groups)}; at most {len(colors)})")
     ink2, grid = "#666666", "#e6e6e6"
     styles = ["-", (0, (5, 2)), (0, (1.5, 1.5)), (0, (6, 2, 1, 2))]
 
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(12.5, 6.0), gridspec_kw={"width_ratios": [1.15, 1]})
     fig.subplots_adjust(left=0.065, right=0.975, top=0.775, bottom=0.255, wspace=0.2)
 
-    # left: histogram, all runs of a platform pooled, 1 us bins
+    # left: histogram per platform, 1 us bins, averaged over its runs, so
+    # platforms with different numbers of runs are on the same scale
     edges = np.arange(a.xmax + 2) - 0.5
+    max_runs = max(len(rs) for rs in groups.values())
     over = []
     for i, (label, rs) in enumerate(groups.items()):
         h = np.zeros(a.xmax + 1)
@@ -133,14 +176,15 @@ def main():
                     h[int(round(x))] += k
                 else:
                     over += [(label, x)] * int(k)
+        h /= len(rs)
         a1.stairs(h, edges, color=colors[i], lw=2, baseline=None, zorder=3 - i,
                   label=f"{label}" if len(rs) == 1 else f"{label}, {len(rs)} runs")
     a1.set_yscale("log")
-    a1.set_ylim(0.6, None)
+    a1.set_ylim(0.6 / max_runs, None)
     a1.set_xlim(0, a.xmax)
     a1.set_xlabel("decode time (µs)")
-    a1.set_ylabel("decodes per 1 µs bin (log scale)")
-    a1.set_title("Histogram: every decode, per platform", loc="left", fontsize=12,
+    a1.set_ylabel("decodes per 1 µs bin, per run (log scale)")
+    a1.set_title("Histogram: average run, per platform", loc="left", fontsize=12,
                  fontweight="bold", pad=10)
     a1.grid(axis="y", color=grid, lw=0.8)
     a1.set_axisbelow(True)
@@ -207,7 +251,8 @@ def main():
              f"{per} × {r0['n']:,} decodes per platform\n"
              f"{fails[0]} logical failures in every run  ·  {r0['warmup']:,} untimed warm-up decodes before each run",
              fontsize=10.5, color=ink2, va="top", linespacing=1.45)
-    fig.text(0.065, 0.025, a.note, fontsize=9.2, color=ink2, linespacing=1.5)
+    note = a.note if a.note is not None else default_note({r["platform"] for r in runs})
+    fig.text(0.065, 0.025, note, fontsize=9.2, color=ink2, linespacing=1.5)
     fig.savefig(a.out, dpi=150, facecolor="white")
     print("wrote", a.out)
 

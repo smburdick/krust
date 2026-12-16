@@ -4,7 +4,6 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 use exception::*;
-use gic::*;
 use shell::*;
 use timer::*;
 use uart::*;
@@ -47,22 +46,13 @@ pub extern "C" fn kernel_main() -> () {
         Err(e) => println!("SMP: {}", e),
     }
 
-    unsafe {
-        init_cpu_interface();
-        init_distributor();
-    }
+    let version = unsafe { gic::init() };
+    println!("GICv{} initialized.", version);
 
-    println!("GIC initialized.");
+    // Ensure that the GIC registers are properly set up
+    unsafe { gic::check() };
 
-    // Ensure that GICD registers are properly set up
-    unsafe {
-        assert_eq!((gicd_read_byte(GICD_IPRIORITYR + 30) as u32), 0x80);
-        assert_eq!((gicd_read_byte(GICD_IPRIORITYR + 33) as u32), 0x80);
-        assert_eq!((gicd_read_byte(GICD_ITARGETSR + 30) as u32), 0x1);
-        assert_eq!((gicd_read_byte(GICD_ITARGETSR + 33) as u32), 0x1);
-    }
-
-    start_physical_timer(timer_frequency());
+    start_timer(timer_frequency());
     println!("Timer armed.");
 
     unsafe {

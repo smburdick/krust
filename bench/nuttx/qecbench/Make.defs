@@ -1,0 +1,9 @@
+# qecbench: krust's decoder experiment. QECBENCH_LIB is the decoder library
+# (libqecbench.a with its internals made private); bench/nuttx/run.sh builds
+# it and passes its path on the make command line. (Without it the link
+# fails with undefined qecbench_* symbols.)
+
+ifneq ($(CONFIG_QECBENCH),)
+CONFIGURED_APPS += $(APPDIR)/qecbench
+EXTRA_LIBS += $(QECBENCH_LIB)
+endif

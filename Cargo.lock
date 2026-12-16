@@ -19,3 +19,10 @@ version = "0.1.0"
 dependencies = [
  "decoder",
 ]
+
+[[package]]
+name = "qecbench"
+version = "0.1.0"
+dependencies = [
+ "decoder",
+]

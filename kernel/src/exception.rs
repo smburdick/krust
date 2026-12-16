@@ -59,14 +59,11 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) -> () {
 pub extern "C" fn irq_handler_rs(_frame: &mut ExceptionFrame) {
     let id = unsafe { acknowledge_interrupt() };
 
-    let _pending = unsafe { gicd_read(0x200) }; // GICD_ISPENDR0
-    let _active = unsafe { gicd_read(0x300) }; // GICD_ISACTIVER0
-
     if id >= 1020 {
         return;
     }
-    if id == 30 {
-        start_physical_timer(62_500_000);
+    if id == TIMER_IRQ {
+        start_timer(timer_frequency()); // once a second, whatever the counter's rate
         GLOBAL_TICK_CTR.fetch_add(1, Ordering::Relaxed);
     } else if id == 33 {
         unsafe {

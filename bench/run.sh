@@ -14,6 +14,10 @@
 # failures for it, and so must every mode here. Environment overrides:
 #   KERNEL=path   AArch64 Linux kernel to boot (default: Debian's, fetched once)
 #   MEM=256M      guest RAM (krust uses 128M; the bench needs ~10 KB of it)
+#   ACCEL=hvf     run on the Mac's own cores (Apple's hypervisor) instead of
+#                 emulating a Cortex-A57; implies GIC=3
+#   GIC=2|3       interrupt controller (default 2, as `make qemu`)
+#   QEMU_EXTRA=   extra QEMU arguments
 set -eu
 
 MODE=${1:-}
@@ -88,10 +92,12 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=${CARGO_TARGET_AARCH64_UNKNOWN_LI
 python3 bench/mkcpio.py "$WORK/initramfs.cpio" "target/$TARGET/release/bench"
 
 # -- 3. boot: the same machine as `make qemu` -------------------------------
-echo "run.sh: mode $MODE, kernel sha256 ${SUM%% *}" >&2
+# Under Apple's hypervisor QEMU can only emulate a GICv3.
+if [ "${ACCEL:-}" = hvf ]; then CPU="-accel hvf -cpu host"; GIC=3; else CPU="-cpu cortex-a57"; GIC=${GIC:-2}; fi
+echo "run.sh: mode $MODE, qemu $CPU, kernel sha256 ${SUM%% *}" >&2
 echo "run.sh: booting Linux; the bench runs as init and powers off when done" >&2
 exec qemu-system-aarch64 \
-  -machine virt,gic-version=2 -cpu cortex-a57 -smp 2 -m "$MEM" \
-  -display none -serial stdio -monitor none -no-reboot \
+  -machine virt,gic-version=$GIC $CPU -smp 2 -m "$MEM" \
+  -display none -serial stdio -monitor none -no-reboot ${QEMU_EXTRA:-} \
   -kernel "$KERNEL" -initrd "$WORK/initramfs.cpio" \
   -append "console=ttyAMA0 quiet panic=-1 $KARGS -- $EXP $BARGS"

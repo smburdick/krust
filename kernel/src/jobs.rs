@@ -20,6 +20,16 @@ pub enum JobKind {
         seed: u64,
         warmup: u32,
     },
+    /// The decoder side of a `stream` run: decode shots from
+    /// qec::CHANNEL as core 0 publishes them. Arrival-to-correction times
+    /// go to stats::LATENCY, decode times to stats::DECODE; the failure
+    /// count comes back in JobResult::value.
+    Stream {
+        code: Code,
+        d: u32,
+        n: u32,
+        warmup: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +93,13 @@ pub fn run(kind: JobKind) -> u64 {
                 warmup as u64,
                 &mut h,
             )
+        }
+        JobKind::Stream { code, d, n, warmup } => {
+            let mut lat = stats::LATENCY.lock();
+            let mut dec = stats::DECODE.lock();
+            lat.reset();
+            dec.reset();
+            qec::consume(code, d as usize, n as u64, warmup as u64, &mut lat, &mut dec)
         }
     }
 }

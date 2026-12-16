@@ -1,0 +1,18 @@
+[package]
+name = "qecbench"
+version = "0.1.0"
+edition = "2021"
+
+# The decoder experiment (decoder::sim) as a C library, libqecbench.a, so
+# that any operating system with a C toolchain can run exactly the code
+# krust and the Linux bench run. Used by the FreeRTOS and NuttX benchmarks
+# (bench/freertos, bench/nuttx).
+# Interface: qecbench.h.
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+bench = false
+
+[dependencies]
+decoder = { path = "../decoder" }

@@ -12,6 +12,9 @@ So for the same arguments, **the failure count must match krust exactly**
 platform changed. Only the latency histogram is allowed to differ, and that
 difference is the measurement.
 
+The same experiment also runs under FreeRTOS and NuttX: see
+[freertos/README.md](freertos/README.md) and [nuttx/README.md](nuttx/README.md).
+
 ## Running
 
 One-time setup on the Mac:

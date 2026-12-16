@@ -15,23 +15,23 @@ use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 /// d = 1024 and the rotated surface code up to d = 31 (961 qubits).
 pub const MAX_QUBITS: usize = 1024;
 /// Vertices: the repetition code has d + 1, the surface code (d^2 + 3) / 2.
-const MAX_VERTICES: usize = MAX_QUBITS + 2;
-const QUBIT_WORDS: usize = MAX_QUBITS.div_ceil(64);
-const VERTEX_WORDS: usize = MAX_VERTICES.div_ceil(64);
+pub const MAX_VERTICES: usize = MAX_QUBITS + 2;
+pub(crate) const QUBIT_WORDS: usize = MAX_QUBITS.div_ceil(64);
+pub(crate) const VERTEX_WORDS: usize = MAX_VERTICES.div_ceil(64);
 
-/// All memory one run needs (~82 KB): the graph, the decoder's workspace
+/// All memory one run needs (~76 KB): the graph, the decoder's workspace
 /// and the per-shot buffers. Too big for krust's 16 KB stacks, so the
 /// caller provides it: krust keeps one in a static, the bench on the heap.
 pub struct Scratch {
-    edges: [[u32; 2]; MAX_QUBITS],
-    logical: [u32; 32],
-    inc_start: [u32; MAX_VERTICES + 1], // incidence lists, see
-    inc: [u32; 2 * MAX_QUBITS],         // DecodingGraph::with_incidence
-    ws: Workspace<MAX_VERTICES, MAX_QUBITS>,
-    errors: [u64; QUBIT_WORDS],
-    syndrome: [u64; VERTEX_WORDS],
-    correction: [u64; QUBIT_WORDS],
-    defects: [u32; MAX_VERTICES],
+    pub(crate) edges: [[u32; 2]; MAX_QUBITS],
+    pub(crate) logical: [u32; 32],
+    pub(crate) inc_start: [u32; MAX_VERTICES + 1], // incidence lists, see
+    pub(crate) inc: [u32; 2 * MAX_QUBITS],         // DecodingGraph::with_incidence
+    pub(crate) ws: Workspace<MAX_VERTICES, MAX_QUBITS>,
+    pub(crate) errors: [u64; QUBIT_WORDS],
+    pub(crate) syndrome: [u64; VERTEX_WORDS],
+    pub(crate) correction: [u64; QUBIT_WORDS],
+    pub(crate) defects: [u32; MAX_VERTICES],
 }
 
 impl Scratch {
@@ -142,25 +142,15 @@ pub fn run<F: FnMut() -> u64>(
         correction,
         defects: dl,
     } = scratch;
-    let g = match code {
-        Code::Repetition => DecodingGraph::repetition(d, &mut edges[..d], &mut logical[..1]),
-        Code::Surface => DecodingGraph::rotated_surface(d, &mut edges[..d * d], &mut logical[..d]),
-    };
-    let (nv, ne) = (g.n_vertices(), g.n_qubits());
-    let g = g.with_incidence(&mut inc_start[..nv + 1], &mut inc[..2 * ne]);
+    let g = graph(code, d, edges, logical, inc_start, inc);
     let errors = &mut errors[..words(g.n_qubits())];
     let correction = &mut correction[..words(g.n_qubits())];
     let syndrome = &mut syndrome[..words(g.n_vertices())];
 
     // One shot: returns (logical failure?, decode time in ticks).
     let mut shot = |rng: &mut XorShift64| -> (bool, u64) {
-        // 1. sample: integer math only (krust is a softfloat target)
-        errors.fill(0);
-        for q in 0..g.n_qubits() {
-            if rng.next_u64() % 1_000_000 < p_ppm {
-                flip(errors, q);
-            }
-        }
+        // 1. sample
+        sample(&g, p_ppm, rng, errors);
 
         // 2. syndrome bitset -> defect list
         g.syndrome(errors, syndrome);
@@ -190,9 +180,39 @@ pub fn run<F: FnMut() -> u64>(
     fails
 }
 
+/// The decoding graph for `code` at distance `d`, built in the given
+/// scratch arrays, with its incidence lists.
+pub(crate) fn graph<'a>(
+    code: Code,
+    d: usize,
+    edges: &'a mut [[u32; 2]; MAX_QUBITS],
+    logical: &'a mut [u32; 32],
+    inc_start: &'a mut [u32; MAX_VERTICES + 1],
+    inc: &'a mut [u32; 2 * MAX_QUBITS],
+) -> DecodingGraph<'a> {
+    let g = match code {
+        Code::Repetition => DecodingGraph::repetition(d, &mut edges[..d], &mut logical[..1]),
+        Code::Surface => DecodingGraph::rotated_surface(d, &mut edges[..d * d], &mut logical[..d]),
+    };
+    let (nv, ne) = (g.n_vertices(), g.n_qubits());
+    g.with_incidence(&mut inc_start[..nv + 1], &mut inc[..2 * ne])
+}
+
+/// One shot's errors: each qubit flips independently with probability
+/// `p_ppm` parts per million. Integer math only (krust is a softfloat
+/// target).
+pub(crate) fn sample(g: &DecodingGraph, p_ppm: u64, rng: &mut XorShift64, errors: &mut [u64]) {
+    errors.fill(0);
+    for q in 0..g.n_qubits() {
+        if rng.next_u64() % 1_000_000 < p_ppm {
+            flip(errors, q);
+        }
+    }
+}
+
 /// Seed for the warm-up stream: derived from `seed` but far from it in
 /// the generator's sequence, and never 0 (XorShift64 rejects 0).
-fn warmup_seed(seed: u64) -> u64 {
+pub(crate) fn warmup_seed(seed: u64) -> u64 {
     (seed ^ 0x9E37_79B9_7F4A_7C15).rotate_left(29) | 1
 }
 

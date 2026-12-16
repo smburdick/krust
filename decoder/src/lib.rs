@@ -4,6 +4,7 @@ use core::fmt;
 pub mod hist;
 pub mod rng;
 pub mod sim;
+pub mod stream;
 // mod planar;   // TODO: port to no_std (same pattern as repetition.rs)
 mod repetition;
 mod surface;
@@ -119,6 +120,13 @@ impl<'a> DecodingGraph<'a> {
             }
         }
         cnt % 2 == 1
+    }
+
+    /// Parity of `bits` on the logical's support. `logical_flipped(e, c)` is
+    /// `logical_parity(e) != logical_parity(c)`, so the side that knows the
+    /// errors can send this one bit instead of the whole error pattern.
+    pub fn logical_parity(&self, bits: &[u64]) -> bool {
+        self.logical.iter().filter(|&&q| get(bits, q as usize)).count() % 2 == 1
     }
 }
 

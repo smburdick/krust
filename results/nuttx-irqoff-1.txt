@@ -1,0 +1,9 @@
+gmake: Entering directory '/Users/sam/krust/target/nuttx-bench/nuttx'
+Create version.h
+gmake[3]: *** No rule to make target 'context'.  Stop.
+gmake[2]: *** [Makefile:57: /Users/sam/krust/target/nuttx-bench/apps/qecbench_context] Error 2
+gmake[2]: *** Waiting for unfinished jobs....
+LN: platform/board to /Users/sam/krust/target/nuttx-bench/apps/platform/dummy
+gmake[1]: *** [Makefile:187: context] Error 2
+gmake: *** [tools/Unix.mk:474: /Users/sam/krust/target/nuttx-bench/apps/.context] Error 2
+gmake: Leaving directory '/Users/sam/krust/target/nuttx-bench/nuttx'

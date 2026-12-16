@@ -49,5 +49,7 @@ impl Write for Crlf {
 // the stack, so they live here, behind locks.
 pub static RTT: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 pub static ON_CORE1: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// Per-decode times for the `decode` shell command.
+// Per-decode times for the `decode`, `decode1` and `stream` shell commands.
 pub static DECODE: SpinLock<Histogram> = SpinLock::new(Histogram::new());
+// Arrival-to-correction times for `stream`.
+pub static LATENCY: SpinLock<Histogram> = SpinLock::new(Histogram::new());
