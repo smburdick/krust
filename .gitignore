@@ -2,7 +2,7 @@ bin
 *.o
 *.elf
 *.map
-
+.DS_Store
 
 # Added by cargo
 
