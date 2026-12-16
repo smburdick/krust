@@ -104,7 +104,7 @@ impl Pmm {
     }
 
     pub fn stats(&self) -> (usize, usize) {
-        let mut s = self.0.lock();
+        let s = self.0.lock();
         (s.pages, s.free)
     }
 }

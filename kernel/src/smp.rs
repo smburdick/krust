@@ -3,8 +3,8 @@ use crate::jobs;
 use crate::jobs::run;
 use crate::jobs::JobResult;
 use crate::pmm::PMM;
+use crate::read_sysreg;
 use crate::timer::now;
-use crate::{println, read_sysreg};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -118,7 +118,7 @@ pub fn start_secondary() -> Result<(), &'static str> {
         };
     }
 
-    let entry = _secondary_start as usize as u64;
+    let entry = _secondary_start as *const () as usize as u64;
     let ret = psci_call(PSCI_CPU_ON, 1, entry, SECONDARY_BOOT.0.get() as u64);
 
     if ret != 0 {

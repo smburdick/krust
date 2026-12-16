@@ -1,10 +1,8 @@
 #![no_std]
 #![no_main]
 
-use banner::print_banner;
 use core::arch::asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::Ordering;
 use exception::*;
 use gic::*;
 use shell::*;

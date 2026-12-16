@@ -9,7 +9,6 @@ use crate::smp;
 use crate::stats;
 use crate::stats::Print;
 use crate::timer::now;
-use crate::uart::*;
 use crate::utils::*;
 use crate::{print, println};
 use core::arch::asm;
@@ -60,7 +59,7 @@ impl Shell {
                 println!("{:?}", GLOBAL_TICK_CTR.load(Ordering::Relaxed));
             }
             "el" => {
-                let current_el: u64;
+                let _current_el: u64;
                 println!("EL{:x}", read_sysreg!("CurrentEL") >> 2);
             }
             "peek" => {
@@ -226,7 +225,7 @@ impl Shell {
                 let mut c1 = stats::ON_CORE1.lock();
                 c1.reset();
                 for i in 0..n {
-                    let mut t0 = now();
+                    let t0 = now();
                     submit(Job {
                         id: i as u32,
                         kind: JobKind::Nop,

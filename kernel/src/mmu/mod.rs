@@ -4,7 +4,7 @@ mod table;
 use crate::read_sysreg;
 use core::arch::asm;
 use descriptor::{ADDR_MASK, MT_DEVICE, MT_NORMAL};
-use table::{build_l1, build_tables, PageTable, L1_TABLE, PAGE_TABLE_LEN};
+use table::{build_tables, L1_TABLE};
 
 const MAIR_DEVICE_NGNRNE: u64 = 0x0;
 const MAIR_NORMAL_WB: u64 = 0xFF;

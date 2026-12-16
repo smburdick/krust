@@ -56,11 +56,11 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) -> () {
 }
 
 #[no_mangle]
-pub extern "C" fn irq_handler_rs(frame: &mut ExceptionFrame) {
+pub extern "C" fn irq_handler_rs(_frame: &mut ExceptionFrame) {
     let id = unsafe { acknowledge_interrupt() };
 
-    let pending = unsafe { gicd_read(0x200) }; // GICD_ISPENDR0
-    let active = unsafe { gicd_read(0x300) }; // GICD_ISACTIVER0
+    let _pending = unsafe { gicd_read(0x200) }; // GICD_ISPENDR0
+    let _active = unsafe { gicd_read(0x300) }; // GICD_ISACTIVER0
 
     if id >= 1020 {
         return;
