@@ -378,7 +378,7 @@ pub unsafe extern "C" fn qecbench_stream_produce(
 
 /// The decoder side of a stream run: decode `warmup` + `n` shots of `code`
 /// at distance `d` as they arrive, recording each timed shot's latency
-/// (arrival to correction) and decode time. Stores the number of logical
+/// (from when it was due to its correction) and decode time. Stores the number of logical
 /// failures in `*failures` (if not NULL). Polls; returns when every shot
 /// is decoded, so it waits for the producer as long as it takes.
 ///

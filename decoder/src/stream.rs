@@ -1,20 +1,26 @@
 //! Streaming: syndromes arrive one at a time, on a fixed schedule, and the
 //! decoder keeps up with them, as it must next to a running quantum
 //! computer. Where `sim::run` times each decode on its own, this measures
-//! what a real system sees: the time from a syndrome *arriving* to its
+//! what a real system sees: the time from a syndrome being *due* to its
 //! correction being ready, which also counts any wait behind earlier shots
 //! and the hand-off between the core that receives syndromes and the core
 //! that decodes them.
+//!
+//! Latency counts from when a shot was due, not from when the producer
+//! managed to publish it: quantum hardware delivers syndromes on schedule
+//! whether the decoder is ready or not, so a shot that had to wait for room
+//! (a backlog) waited in a real system too, upstream. Without a schedule
+//! (`period` 0) there is no due time, and latency counts from publishing.
 //!
 //! Two sides, normally on two cores:
 //!
 //! * `produce` plays the hardware: it samples each shot (exactly as
 //!   `sim::run` does: same seeds, same errors), waits until the shot is
-//!   due (one every `period` counter ticks), stamps its arrival time and
-//!   hands it over through a `Channel`.
+//!   due (one every `period` counter ticks), stamps its due and arrival
+//!   times and hands it over through a `Channel`.
 //! * `consume` is the decoder: it polls the channel, decodes each shot as
-//!   soon as it sees it, and records arrival-to-correction latency and
-//!   decode time.
+//!   soon as it sees it, and records due-to-correction latency and decode
+//!   time.
 //!
 //! The channel holds only what a decoder would get from hardware: the
 //! fired checks. The errors stay with the producer, which sends one bit,
@@ -33,7 +39,11 @@ use crate::{decode, defects, words};
 /// One syndrome in flight.
 #[derive(Clone, Copy)]
 pub struct Shot {
-    /// Counter value when the syndrome became available (was published).
+    /// Counter value when the syndrome was due: when hardware would have
+    /// delivered it (with `period` 0, no schedule: same as `arrival`).
+    pub due: u64,
+    /// Counter value when the syndrome became available (was published):
+    /// `due`, or later if the producer had to wait for room.
     pub arrival: u64,
     /// A warm-up shot: decoded, but not timed or counted.
     pub warmup: bool,
@@ -46,6 +56,7 @@ pub struct Shot {
 
 impl Shot {
     pub const EMPTY: Shot = Shot {
+        due: 0,
         arrival: 0,
         warmup: false,
         logical_parity: false,
@@ -136,7 +147,8 @@ pub struct ProducerReport {
     /// Shots published later than due by more than one period: the
     /// producer itself (sampling) couldn't keep up with the schedule.
     pub late: u64,
-    /// The latest a shot was published, in ticks after it was due.
+    /// The latest a shot was published, in ticks after it was due (0 with
+    /// no schedule, `period` 0).
     pub max_late: u64,
     /// Shots that found every slot in use and had to wait for the decoder.
     pub blocked: u64,
@@ -154,7 +166,8 @@ pub struct ProducerReport {
 /// Each shot is sampled before it's due, then published when due (or as
 /// soon as possible after), and its arrival stamped at that moment. If
 /// the channel is full, the producer waits for a free slot: a backlog,
-/// counted in `blocked` (a real system would have to buffer or drop).
+/// counted in `blocked` (a real system would have to buffer or drop). The
+/// wait counts in the shot's latency, which runs from when it was due.
 #[allow(clippy::too_many_arguments)]
 pub fn produce<const N: usize, F: FnMut() -> u64>(
     code: Code,
@@ -204,6 +217,7 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
                     t = now();
                 }
                 s.arrival = t;
+                s.due = if period > 0 { due } else { t };
                 last = t;
             });
             if published {
@@ -216,7 +230,7 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
             core::hint::spin_loop();
         }
         if !warm {
-            let late = last - due;
+            let late = if period > 0 { last - due } else { 0 }; // no schedule: never late
             rep.max_late = rep.max_late.max(late);
             rep.late += (period > 0 && late > period) as u64;
             rep.max_in_flight = rep.max_in_flight.max(ch.in_flight());
@@ -228,7 +242,7 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
 
 /// The decoder side: decode `warmup + n` shots from `ch` as they arrive,
 /// for the same `code` and `d` as the producer. Records each timed shot's
-/// arrival-to-correction time in `latency` and its decode time in
+/// due-to-correction time in `latency` and its decode time in
 /// `decode_time`; returns the number of logical failures.
 ///
 /// It polls: no interrupts, no sleeping, so it reacts within a few
@@ -265,15 +279,15 @@ pub fn consume<const N: usize, F: FnMut() -> u64>(
             let t0 = now();
             decode(&g, ws, &s.defects[..s.n_defects as usize], correction);
             let t1 = now();
-            (s.arrival, s.warmup, s.logical_parity, t0, t1)
+            (s.due, s.warmup, s.logical_parity, t0, t1)
         });
-        let Some((arrival, warm, parity, t0, t1)) = shot else {
+        let Some((due, warm, parity, t0, t1)) = shot else {
             core::hint::spin_loop();
             continue;
         };
         done += 1;
         if !warm {
-            latency.record(t1 - arrival);
+            latency.record(t1 - due);
             decode_time.record(t1 - t0);
             fails += (parity != g.logical_parity(correction)) as u64;
         }
@@ -300,6 +314,8 @@ mod tests {
             (Code::Surface, 5, 80_000, 20_000, 0),
             (Code::Surface, 13, 50_000, 5_000, 2_000),
             (Code::Repetition, 9, 100_000, 10_000, 0),
+            // Faster than it can decode: a backlog
+            (Code::Surface, 13, 50_000, 5_000, 100),
         ] {
             let want = {
                 let mut s = Box::new(Scratch::new());
@@ -317,15 +333,21 @@ mod tests {
                 let mut s = Box::new(Scratch::new());
                 let (mut lat, mut dec) = (Box::new(Histogram::new()), Box::new(Histogram::new()));
                 let fails = consume(code, d, n, 100, &mut s, &ch2, &mut lat, &mut dec, ticks(t0));
-                (fails, lat.count(), dec.count())
+                (fails, lat.count(), dec.count(), lat.max().unwrap())
             });
             let mut s = Box::new(Scratch::new());
             let rep = produce(code, d, p, n, 7, 100, period, &mut s, &ch, ticks(t0));
-            let (fails, nl, nd) = consumer.join().unwrap();
+            let (fails, nl, nd, lat_max) = consumer.join().unwrap();
             assert_eq!(fails, want, "{code:?} d={d}");
             assert_eq!((nl, nd), (n as u32, n as u32));
             assert_eq!(ch.in_flight(), 0);
             assert!(rep.max_in_flight <= 4);
+            // Latency runs from when a shot was due, so it includes any
+            // wait to be published: never below the latest publication.
+            assert!(lat_max >= rep.max_late);
+            if period == 100 {
+                assert!(rep.blocked > 0, "a 100 ns period should back up");
+            }
         }
     }
 

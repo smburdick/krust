@@ -41,8 +41,9 @@ pub extern "C" fn kernel_main() -> () {
     pmm::PMM.init(&layout::layout());
     println!("PMM initialized.");
 
-    match smp::start_secondary() {
-        Ok(()) => println!("SMP: core 1 online"),
+    match smp::start_secondaries() {
+        Ok(2) => println!("SMP: core 1 online"),
+        Ok(n) => println!("SMP: cores 1-{} online", n - 1),
         Err(e) => println!("SMP: {}", e),
     }
 

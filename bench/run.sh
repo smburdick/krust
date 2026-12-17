@@ -1,7 +1,10 @@
 #!/bin/sh
 # Run the decoder experiment outside krust, for comparison with `decode`.
 #
-#   bench/run.sh <mode> [rep|surf <d> <p_ppm> <n> <seed>]
+#   bench/run.sh <mode> [rep|surf <d> <p_ppm> <n> <seed>] [bench options]
+#
+# bench options as `bench` takes them, e.g. --dump, or --stream NS
+# --decoders K for krust's mstream (see SMP below for the CPUs it needs).
 #
 # modes:
 #   native  this machine, under its own OS (e.g. macOS on Apple silicon)
@@ -14,6 +17,10 @@
 # failures for it, and so must every mode here. Environment overrides:
 #   KERNEL=path   AArch64 Linux kernel to boot (default: Debian's, fetched once)
 #   MEM=256M      guest RAM (krust uses 128M; the bench needs ~10 KB of it)
+#   SMP=2         CPUs (default 2, as `make qemu`). tuned isolates all but
+#                 CPU 0. For --stream with K decoders give K+2: CPU 0 for
+#                 Linux's housekeeping, CPU 1 for the producer (the test's
+#                 stand-in for the hardware), CPUs 2..K+1 for the decoders
 #   ACCEL=hvf     run on the Mac's own cores (Apple's hypervisor) instead of
 #                 emulating a Cortex-A57; implies GIC=3
 #   GIC=2|3       interrupt controller (default 2, as `make qemu`)
@@ -46,7 +53,9 @@ case $MODE in
     KARGS=""
     BARGS="--cpu 1" ;;
   tuned)
-    KARGS="isolcpus=nohz,domain,managed_irq,1 nohz_full=1 rcu_nocbs=1 irqaffinity=0 nowatchdog nosoftlockup"
+    SMP=${SMP:-2}
+    if [ "$SMP" -gt 2 ]; then ISO=1-$((SMP - 1)); else ISO=1; fi
+    KARGS="isolcpus=nohz,domain,managed_irq,$ISO nohz_full=$ISO rcu_nocbs=$ISO irqaffinity=0 nowatchdog nosoftlockup"
     BARGS="--cpu 1 --fifo --mlock" ;;
   *)
     awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
@@ -94,10 +103,10 @@ python3 bench/mkcpio.py "$WORK/initramfs.cpio" "target/$TARGET/release/bench"
 # -- 3. boot: the same machine as `make qemu` -------------------------------
 # Under Apple's hypervisor QEMU can only emulate a GICv3.
 if [ "${ACCEL:-}" = hvf ]; then CPU="-accel hvf -cpu host"; GIC=3; else CPU="-cpu cortex-a57"; GIC=${GIC:-2}; fi
-echo "run.sh: mode $MODE, qemu $CPU, kernel sha256 ${SUM%% *}" >&2
+echo "run.sh: mode $MODE, qemu $CPU, ${SMP:-2} CPUs, kernel sha256 ${SUM%% *}" >&2
 echo "run.sh: booting Linux; the bench runs as init and powers off when done" >&2
 exec qemu-system-aarch64 \
-  -machine virt,gic-version=$GIC $CPU -smp 2 -m "$MEM" \
+  -machine virt,gic-version=$GIC $CPU -smp "${SMP:-2}" -m "$MEM" \
   -display none -serial stdio -monitor none -no-reboot ${QEMU_EXTRA:-} \
   -kernel "$KERNEL" -initrd "$WORK/initramfs.cpio" \
   -append "console=ttyAMA0 quiet panic=-1 $KARGS -- $EXP $BARGS"

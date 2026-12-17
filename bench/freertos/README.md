@@ -70,8 +70,10 @@ decodes). Both sides are `libqecbench.a`'s `qecbench_stream_*`, the same
 `decoder::stream` code krust runs.
 
 The output matches krust's `stream` (except the line naming the CPUs):
-**latency** is from a syndrome's arrival to its correction, so it includes
-waiting behind earlier shots; **decode** is the decode alone. The
+**latency** is from when a syndrome was due to its correction, so it
+includes waiting behind earlier shots, and any wait for room in the queue
+before it could be published (real hardware delivers on schedule whether
+the decoder is ready or not); **decode** is the decode alone. The
 producer line shows whether the hardware side itself kept to schedule.
 `--dump` prints both histograms.
 

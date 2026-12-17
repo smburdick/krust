@@ -51,5 +51,8 @@ pub static RTT: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 pub static ON_CORE1: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // Per-decode times for the `decode`, `decode1` and `stream` shell commands.
 pub static DECODE: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// Arrival-to-correction times for `stream`.
+// Due-to-correction times for `stream`, and for `mstream` from when a
+// syndrome was due to its correction being available in order.
 pub static LATENCY: SpinLock<Histogram> = SpinLock::new(Histogram::new());
+// `mstream`: from when a syndrome was due to its own decode finishing.
+pub static DECODED: SpinLock<Histogram> = SpinLock::new(Histogram::new());

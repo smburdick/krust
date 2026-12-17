@@ -66,7 +66,7 @@ int qecbench_dump(qecbench_write_fn write, void *ctx);
  * once the last one is published.
  *
  * qecbench_stream_consume decodes them as they arrive (polling), timing
- * each shot from its arrival to its correction (latency) and its decode
+ * each shot from when it was due to its correction (latency) and its decode
  * alone, and stores the logical failures in *failures (may be NULL): the
  * same count as qecbench_run's for the same arguments.
  *

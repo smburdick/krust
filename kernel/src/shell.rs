@@ -54,7 +54,9 @@ impl Shell {
                 println!("\tdecode1 ... (the same, on core 1: no interrupts)");
                 println!("\tstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]");
                 println!("\t\t(streaming: core 0 sends a syndrome every period_ns, core 1 decodes)");
-                println!("\thist [latency] (last run's decode times, or stream latencies, as CSV)");
+                println!("\tmstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]");
+                println!("\t\t(the same with 1-3 decoder cores sharing the work, released in order)");
+                println!("\thist [latency|decoded] (last run's decode times, or stream latencies, as CSV)");
                 println!();
             }
             "ticks" => {
@@ -171,13 +173,16 @@ impl Shell {
             }
             "cores" => {
                 println!("core 0: online (MPIDR {:#010x})", read_sysreg!("MPIDR_EL1"));
-                match smp::core1_info() {
-                    Some((mpidr, sctlr)) => println!(
-                        "core 1: online (MPIDR {:#010x}) {}",
-                        mpidr,
-                        SctlrFlags::from_raw(sctlr)
-                    ),
-                    None => println!("core 1: offline"),
+                for core in 1..smp::MAX_CORES {
+                    match smp::core_info(core) {
+                        Some((mpidr, sctlr)) => println!(
+                            "core {}: online (MPIDR {:#010x}) {}",
+                            core,
+                            mpidr,
+                            SctlrFlags::from_raw(sctlr)
+                        ),
+                        None => println!("core {}: offline", core),
+                    }
                 }
             }
             "smptest" => {
@@ -306,12 +311,13 @@ impl Shell {
                 // The last run's full histogram, one CSV line per non-empty
                 // bucket, for plotting: decode times (decode, decode1,
                 // stream), or with `latency`, a stream run's
-                // arrival-to-correction times.
+                // due-to-correction times.
                 let (h, label) = match tokens.next() {
                     None => (&stats::DECODE, "decode"),
                     Some("latency") => (&stats::LATENCY, "latency"),
+                    Some("decoded") => (&stats::DECODED, "decoded"),
                     Some(_) => {
-                        println!("usage: hist [latency]");
+                        println!("usage: hist [latency|decoded]");
                         self.escape();
                         return;
                     }
@@ -336,6 +342,25 @@ impl Shell {
                             "usage: stream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]"
                         );
                         println!("  as decode, plus period_ns: time between syndromes (0: no pause)");
+                    }
+                }
+            }
+            "mstream" => {
+                // mstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]:
+                // as stream, with `cores` decoder cores (1..=3) pulling
+                // shots from a shared queue; core 0 releases them in order.
+                match mstream_args(&mut tokens) {
+                    Some((code, d, p, n, seed, period_ns, cores, warmup)) => {
+                        run_mstream(code, d, p, n, seed, period_ns, cores, warmup)
+                    }
+                    None => {
+                        println!(
+                            "usage: mstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]"
+                        );
+                        println!(
+                            "  as stream, plus cores: decoder cores (1 to {}; QEMU -smp 4 for 3)",
+                            smp::online() - 1
+                        );
                     }
                 }
             }
@@ -445,6 +470,130 @@ fn decode_args<'a>(
 
 const DECODE_JOB_ID: u32 = 0xDEC0;
 const STREAM_JOB_ID: u32 = 0x5743;
+const MSTREAM_JOB_ID: u32 = 0x3573;
+
+/// Parse `<rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]`.
+#[allow(clippy::type_complexity)]
+fn mstream_args<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+) -> Option<(qec::Code, usize, u64, u64, u64, u64, usize, u64)> {
+    let code = qec::Code::parse(tokens.next()?)?;
+    let mut num = || tokens.next()?.parse::<u64>().ok();
+    let d = num()? as usize;
+    let (p, n, seed, period_ns, cores) = (num()?, num()?, num()?, num()?, num()? as usize);
+    let warmup = match tokens.next() {
+        None => decoder::sim::DEFAULT_WARMUP,
+        Some(s) => s.parse::<u64>().ok()?,
+    };
+    if tokens.next().is_some() {
+        return None;
+    }
+    let ok = code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0;
+    let ok = ok && period_ns <= 1_000_000_000 && (1..smp::online()).contains(&cores);
+    ok.then_some((code, d, p, n, seed, period_ns, cores, warmup))
+}
+
+/// An `mstream` run: cores 1..=cores decode (core 1 through the job queue,
+/// cores 2 and 3 through qec::start_workers) while this core publishes the
+/// syndromes and releases the corrections in order, interrupts masked.
+#[allow(clippy::too_many_arguments)]
+fn run_mstream(
+    code: qec::Code,
+    d: usize,
+    p: u64,
+    n: u64,
+    seed: u64,
+    period_ns: u64,
+    cores: usize,
+    warmup: u64,
+) {
+    let freq = read_sysreg!("CNTFRQ_EL0");
+    let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
+    qec::POOL.prepare(); // before any decoder core starts
+    qec::start_workers(code, d, cores);
+    let job = Job {
+        id: MSTREAM_JOB_ID,
+        kind: JobKind::PoolDecode { code, d: d as u32 },
+    };
+    if !submit(job) {
+        println!("job queue full");
+        return;
+    }
+
+    let (rep, fails) = {
+        let mut lat = stats::LATENCY.lock();
+        let mut dec = stats::DECODED.lock();
+        let mut dt = stats::DECODE.lock();
+        lat.reset();
+        dec.reset();
+        dt.reset();
+        let daif = read_sysreg!("DAIF");
+        unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+        let r = qec::produce_pool(code, d, p, n, seed, warmup, period, &mut lat, &mut dec, &mut dt);
+        unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+        r
+    };
+
+    // Every shot is released, so the decoders are only noticing `stop`.
+    match wait_result_for(freq) {
+        Some(r) if r.id == MSTREAM_JOB_ID => {}
+        _ => {
+            println!("mstream: core 1 did not finish");
+            return;
+        }
+    }
+    let deadline = now() + freq;
+    while qec::workers_exited() < cores as u64 - 1 {
+        if now() > deadline {
+            println!("mstream: cores 2-{} did not finish", cores);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+
+    let ns = |ticks: u64| (ticks as u128 * 1_000_000_000 / freq as u128) as u64;
+    println!(
+        "{} d={} p={} ppm n={} seed={} warmup={}",
+        code.name(),
+        d,
+        p,
+        n,
+        seed,
+        warmup
+    );
+    println!(
+        "mstream: one syndrome every {} ns ({} ticks), core 0 -> {} decoder core{}",
+        period_ns,
+        period,
+        cores,
+        if cores > 1 { "s" } else { "" }
+    );
+    println!("logical failures: {} ({} ppm)", fails, fails * 1_000_000 / n);
+    stats::LATENCY.lock().print("latency");
+    stats::DECODED.lock().print("decoded");
+    stats::DECODE.lock().print("decode");
+    println!(
+        "producer: {} shots more than a period late (latest {} ns), {} waited for a free slot, at most {} in flight",
+        rep.late,
+        ns(rep.max_late),
+        rep.blocked,
+        rep.max_in_flight
+    );
+    println!(
+        "throughput: {} shots in {} ms ({} per second)",
+        n,
+        ns(rep.elapsed) / 1_000_000,
+        if rep.elapsed > 0 { n as u128 * freq as u128 / rep.elapsed as u128 } else { 0 }
+    );
+    print!("decoded per core:");
+    for c in 0..cores {
+        print!(" core {}: {}", c + 1, qec::POOL.decoded_by(c));
+    }
+    println!();
+    println!("latency: from each syndrome's due time until its correction is available in order;");
+    println!("decoded: until its own decode finished");
+    println!("ran with interrupts masked on every core");
+}
 
 /// Parse `<rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]`.
 fn stream_args<'a>(

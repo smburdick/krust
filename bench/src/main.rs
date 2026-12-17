@@ -4,12 +4,18 @@
 //! space. Same arguments give the same logical-failure count as krust, so
 //! any difference in the latency histogram comes from the platform.
 //!
+//! With `--stream`, it runs krust's `mstream` instead: one thread plays the
+//! hardware, publishing a syndrome every period, and `--decoders` threads
+//! decode them through `decoder::pool`, the same queue and pool krust uses,
+//! each thread pinned to its own CPU.
+//!
 //! As PID 1 (inside the initramfs `run.sh` builds) it also mounts /proc
 //! and powers the machine off when it is done.
 
 mod sys;
 
 use decoder::hist::Histogram;
+use decoder::pool::{self, Pool, Times};
 use decoder::sim::{self, Code, Scratch};
 
 const USAGE: &str = "\
@@ -20,7 +26,11 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   --dump      print every histogram bucket as CSV, for plotting
   --cpu N     pin to CPU N            (Linux)
   --fifo      SCHED_FIFO priority 50, RT throttling off  (Linux, root)
-  --mlock     lock all memory          (Linux, root)";
+  --mlock     lock all memory          (Linux, root)
+  --stream NS krust's mstream: a syndrome every NS ns (0: as fast as
+              they're taken), decoded by --decoders threads as they arrive
+  --decoders K decoder threads for --stream, 1..=8 (default 1); with --cpu N
+              the producer is pinned to CPU N and the decoders to N+1..N+K";
 
 struct Opts {
     code: Code,
@@ -33,11 +43,14 @@ struct Opts {
     cpu: Option<usize>,
     fifo: bool,
     mlock: bool,
+    stream: Option<u64>, // period in ns
+    decoders: usize,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
     let (mut warmup, mut dump) = (sim::DEFAULT_WARMUP, false);
+    let (mut stream, mut decoders) = (None, 1);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -52,6 +65,17 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--fifo" => fifo = true,
             "--mlock" => mlock = true,
+            "--stream" => {
+                let v = it.next().ok_or("--stream needs a period in ns")?;
+                stream = Some(v.parse().map_err(|_| format!("bad period: {v}"))?);
+            }
+            "--decoders" => {
+                let v = it.next().ok_or("--decoders needs a number of threads")?;
+                decoders = v.parse().map_err(|_| format!("bad decoder count: {v}"))?;
+                if !(1..=pool::MAX_WORKERS).contains(&decoders) {
+                    return Err(format!("--decoders must be 1..={}", pool::MAX_WORKERS));
+                }
+            }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
             s => pos.push(s),
         }
@@ -76,6 +100,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         cpu,
         fifo,
         mlock,
+        stream,
+        decoders,
     })
 }
 
@@ -175,6 +201,11 @@ fn run(o: &Opts) {
     }
     println!("bench: config: {}", config.join(" "));
 
+    if let Some(period_ns) = o.stream {
+        run_stream(o, period_ns, freq);
+        return;
+    }
+
     // -- the experiment ---------------------------------------------------
     let irq_before = sys::interrupts();
     let cs_before = sys::context_switches();
@@ -238,6 +269,153 @@ fn run(o: &Opts) {
         let mut text = String::new();
         hist.dump(&mut text, "decode", freq)
             .expect("formatting to a String");
+        print!("{text}");
+    }
+}
+
+/// Shots of a `--stream` run in flight: 64, as in krust's mstream.
+static POOL: Pool<64> = Pool::new();
+
+/// `--stream`: krust's `mstream`. This thread (already pinned and made
+/// SCHED_FIFO by `run`, if asked) produces and releases; `o.decoders`
+/// threads, pinned to the next CPUs with the same priority, decode.
+fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
+    let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
+    POOL.prepare(); // before any decoder starts
+
+    // New threads inherit this one's CPU and SCHED_FIFO priority, so each
+    // starts on the producer's CPU, where a spinning SCHED_FIFO producer
+    // would never let it run. So the producer blocks (sleeps) on `ready`
+    // until every decoder has moved to its own CPU.
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(o.decoders + 1));
+    let decoders: Vec<_> = (0..o.decoders)
+        .map(|w| {
+            let (code, d, cpu, fifo) = (o.code, o.d, o.cpu.map(|c| c + 1 + w), o.fifo);
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                let mut notes = Vec::new();
+                if let Some(cpu) = cpu {
+                    if let Err(e) = sys::pin_to_cpu(cpu) {
+                        notes.push(format!("pin to CPU {cpu} FAILED ({e})"));
+                    }
+                }
+                if fifo {
+                    if let Err(e) = sys::set_fifo(50) {
+                        notes.push(format!("SCHED_FIFO FAILED ({e})"));
+                    }
+                }
+                let mut scratch = Box::new(Scratch::new());
+                ready.wait();
+                let before = sys::current_cpu();
+                let count = pool::decode_worker(
+                    code,
+                    d,
+                    w,
+                    &mut scratch,
+                    &POOL,
+                    clock::now,
+                    std::hint::spin_loop,
+                );
+                (count, before, sys::current_cpu(), notes)
+            })
+        })
+        .collect();
+
+    let mut scratch = Box::new(Scratch::new());
+    let (mut lat, mut dec, mut dt) = (
+        Box::new(Histogram::new()),
+        Box::new(Histogram::new()),
+        Box::new(Histogram::new()),
+    );
+    ready.wait(); // every decoder on its own CPU
+    let irq_before = sys::interrupts();
+    let producer_cpu = sys::current_cpu();
+    let (rep, fails) = pool::produce(
+        o.code,
+        o.d,
+        o.p_ppm,
+        o.n,
+        o.seed,
+        o.warmup,
+        period,
+        &mut scratch,
+        &POOL,
+        Times {
+            latency: &mut lat,
+            decoded: &mut dec,
+            decode_time: &mut dt,
+        },
+        clock::now,
+    );
+    let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
+    let irq_after = sys::interrupts();
+
+    // -- results: the first lines match krust's `mstream` output ----------
+    let ns = |ticks: u64| (ticks as u128 * 1_000_000_000 / freq as u128) as u64;
+    println!(
+        "{} d={} p={} ppm n={} seed={} warmup={}",
+        o.code.name(),
+        o.d,
+        o.p_ppm,
+        o.n,
+        o.seed,
+        o.warmup
+    );
+    println!(
+        "mstream: one syndrome every {} ns ({} ticks), producer -> {} decoder thread{}",
+        period_ns,
+        period,
+        o.decoders,
+        if o.decoders > 1 { "s" } else { "" }
+    );
+    println!(
+        "logical failures: {} ({} ppm)",
+        fails,
+        fails * 1_000_000 / o.n
+    );
+    let mut text = String::new();
+    lat.report(&mut text, "latency", freq).unwrap();
+    dec.report(&mut text, "decoded", freq).unwrap();
+    dt.report(&mut text, "decode", freq).unwrap();
+    print!("{text}");
+    println!(
+        "producer: {} shots more than a period late (latest {} ns), {} waited for a free slot, at most {} in flight",
+        rep.late,
+        ns(rep.max_late),
+        rep.blocked,
+        rep.max_in_flight
+    );
+    println!(
+        "throughput: {} shots in {} ms ({} per second)",
+        o.n,
+        ns(rep.elapsed) / 1_000_000,
+        if rep.elapsed > 0 { o.n as u128 * freq as u128 / rep.elapsed as u128 } else { 0 }
+    );
+    print!("decoded per core:");
+    for (w, (count, ..)) in results.iter().enumerate() {
+        print!(" decoder {}: {}", w + 1, count);
+    }
+    println!();
+    println!("latency: from each syndrome's due time until its correction is available in order;");
+    println!("decoded: until its own decode finished");
+
+    // -- where everything ran, and what the OS did meanwhile -------------
+    let cpu = |c: Option<usize>| c.map_or("?".to_string(), |c| c.to_string());
+    println!("bench: producer on CPU {}", cpu(producer_cpu));
+    for (w, (_, a, b, notes)) in results.iter().enumerate() {
+        println!("bench: decoder {} on CPU {} (start) / {} (end)", w + 1, cpu(*a), cpu(*b));
+        for n in notes {
+            println!("bench: decoder {}: {}", w + 1, n);
+        }
+    }
+    if let (Some(before), Some(after)) = (irq_before, irq_after) {
+        print_interrupt_deltas(&before, &after);
+    }
+    if o.dump {
+        let mut text = String::new();
+        lat.dump(&mut text, "latency", freq).unwrap();
+        dec.dump(&mut text, "decoded", freq).unwrap();
+        dt.dump(&mut text, "decode", freq).unwrap();
         print!("{text}");
     }
 }

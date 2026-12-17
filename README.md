@@ -49,11 +49,45 @@ interrupts masked during the run; one run each.
 * So any difference between operating systems lies around the decode: timer
   ticks, other interrupts, and handing syndromes from the core that
   receives them to the core that decodes. That is what streaming runs
-  measure (`stream`, below). Under hardware virtualization those runs are
-  dominated by macOS pausing QEMU's virtual CPUs, for up to 4 ms, on the
-  producing core too and with interrupts masked, so they wait for the
-  Raspberry Pi.
-* Linux has not been run under hardware virtualization yet.
+  measure (below).
+
+### Multicore streaming, krust vs tuned Linux
+
+Syndromes arrive on a clock and several cores decode them: one core plays
+the hardware, publishing a syndrome every period into a pool of 64 shots,
+and three decoder cores pull shots from a shared lock-free queue; the
+corrections are released in order. Latency counts from when each syndrome
+was *due*, so a backlog counts as it would with real hardware. Krust
+(`mstream`) and Linux (`bench --stream`) run the same code
+([decoder/src/pool.rs](decoder/src/pool.rs),
+[decoder/src/queue.rs](decoder/src/queue.rs)). Linux is tuned for its best
+case: 5 CPUs, CPU 0 for its housekeeping, the producer and the three
+decoder threads each on their own isolated CPU, `SCHED_FIFO`, `mlockall`.
+
+Hardware virtualization, $d = 13$, $p = 5\%$, one syndrome every 4 µs,
+100,000 shots, two alternating runs each:
+
+|                       | krust             | tuned Linux        |
+|-----------------------|-------------------|--------------------|
+| latency, median       | 1.25 µs, 1.25 µs  | 1.25 µs, 1.58 µs   |
+| latency, p99          | 4.2 µs, 4.4 µs    | 3.9 µs, 13.0 µs    |
+| decode time, median   | 1.13 µs, 1.13 µs  | 1.13 µs, 1.21 µs   |
+| interrupts on decoder cores | none (masked) | 1–3 per CPU per run |
+
+* Krust and tuned Linux can't be told apart here. Linux's second run was
+  slower throughout, but so was its decode time, pure computation on an
+  isolated core that only 1–3 interrupts reached: the host, not Linux.
+  Linux's isolation works: its timer ticked only on CPU 0.
+* Tails (p99.9 and beyond) are not reported: under hardware virtualization
+  they are dominated by macOS pausing QEMU's virtual CPUs, for up to
+  several milliseconds, on every platform and with interrupts masked.
+  They wait for the Raspberry Pi, along with long runs, where Linux's
+  remaining interrupts and rare stalls would show if they matter.
+* Handing a shot to another core through the queue costs about 0.1 µs (the
+  latency median minus the decode median: 2–3 counter ticks). Two decoder cores double the
+  throughput of one (emulated); three kept up with one syndrome per
+  microsecond at $d = 13$ on average (hardware virtualization), with
+  backlogs whenever the host paused a core.
 
 ### Earlier comparison, emulated
 
@@ -141,14 +175,16 @@ under [Building and running](#building-and-running)):
 
 ### Next
 
-1. Real hardware: the same experiment on a Raspberry Pi 4 (Cortex-A72), timed
-   with the cycle counter.
-2. Find the cause of the 1–2 µs gap to Linux: run Linux under hardware
-   virtualization too (krust and FreeRTOS already match there), and compare
-   the code the two builds generate for `decode`.
-3. Streaming decoding with measurement errors and sliding windows. The
-   streaming harness (syndromes arriving on a clock, where an OS stall turns
-   into a backlog) is done; the decoder still sees one round at a time.
+1. Real hardware: the same experiments on a Raspberry Pi 4 (Cortex-A72),
+   krust against tuned Linux (and `PREEMPT_RT`), in long runs, reported as
+   the fastest sustainable round rate, how often a correction misses a
+   latency budget (1, 2, 5, 10 µs after its syndrome was due), and the
+   worst stall, with its cause.
+2. Measurement errors and sliding windows: syndromes as rounds, decoded in
+   overlapping windows spread over the decoder cores. Plan:
+   [docs/windows.md](docs/windows.md).
+3. Syndromes in from a peripheral (SPI/GPIO) and decisions out on a pin,
+   timed from outside with a logic analyzer.
 4. PyMatching (sparse blossom) on krust, which needs a heap, floating point
    and a C++ runtime.
 
@@ -166,7 +202,8 @@ under [Building and running](#building-and-running)):
 * Per-section memory permissions (W^X)
 * Stack guard page
 * Page allocator
-* Dedicated decoder core (core 1, interrupts masked)
+* Dedicated decoder cores (1, 2 and 3, interrupts masked); cores 2 and 3
+  wait with WFE between runs and are started only if the machine has them
 * Shell commands:
     * Address peeking, poking, and translation
     * Memory layout
@@ -175,9 +212,13 @@ under [Building and running](#building-and-running)):
     * Cross-core job round trip (`ping`)
     * Decoding runs (`decode`, `decode1`) and their histograms (`hist`)
     * Streaming runs (`stream`): core 0 publishes a syndrome every period,
-      core 1 decodes them as they arrive; latency from arrival to
-      correction, decode time, and whether the producer kept to schedule
+      core 1 decodes them as they arrive; latency from when each syndrome
+      was due to its correction (so a backlog counts, as it would with real
+      hardware), decode time, and whether the producer kept to schedule
       (`hist latency`)
+    * Multicore streaming runs (`mstream`): the same with 1–3 decoder
+      cores pulling shots from a shared lock-free queue, and core 0
+      releasing the corrections in order (`hist decoded`)
 * Spin locks
 * Job queue
 * Union-find decoder [Delfosse & Nickerson 2021] for repetition and rotated
@@ -190,7 +231,8 @@ under [Building and running](#building-and-running)):
   CSV dump for plotting (`hist`)
 * Untimed warm-up before every timed run
 * Linux benchmark: the same decoder code under stock and tuned Linux
-  ([bench/](bench/))
+  ([bench/](bench/)), including multicore streaming (`--stream NS
+  --decoders K`, the producer and each decoder thread on its own CPU)
 * FreeRTOS benchmark: the same decoder machine code under FreeRTOS, in the
   same virtual machine, with a 1 kHz tick or interrupts masked, and
   streaming with a bare-metal producer on CPU 1
@@ -214,7 +256,7 @@ under [Building and running](#building-and-running)):
 ### Planned:
 
 * Streaming decoding: measurement errors and sliding windows
-* Streaming under Linux (producer and decoder threads pinned to CPUs 0 and 1)
+  ([docs/windows.md](docs/windows.md))
 * Tracing the interrupts that still reach Linux's isolated CPU
 * `PREEMPT_RT` Linux comparison
 * Syndrome input from an external source (GPIO/SPI)
@@ -254,6 +296,7 @@ decode1 surf 13 50000 100000 1  # code, distance, error rate (ppm), shots, seed;
 hist                            # the last run's full histogram, as CSV
 decode surf 13 50000 100000 1   # the same on core 0, with timer interrupts on
 stream surf 13 50000 100000 1 10000   # streaming: one syndrome every 10 µs, core 0 -> core 1
+mstream surf 13 50000 100000 1 4000 3 # the same with 3 decoder cores (SMP=4 bench/krust.sh)
 ```
 
 These are the figure's arguments: every run must report 893 logical
@@ -265,6 +308,7 @@ The same experiment under Linux, in the same virtual machine:
 
 ```sh
 bench/run.sh tuned surf 13 50000 100000 1 --dump | tee results/tuned-1.txt   # or stock, pinned, native
+SMP=5 bench/run.sh tuned surf 13 50000 100000 1 --stream 4000 --decoders 3       # multicore streaming
 ```
 
 And under FreeRTOS (the first run fetches FreeRTOS-Kernel):

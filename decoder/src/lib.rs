@@ -2,6 +2,8 @@
 use core::fmt;
 
 pub mod hist;
+pub mod pool;
+pub mod queue;
 pub mod rng;
 pub mod sim;
 pub mod stream;

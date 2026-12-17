@@ -15,6 +15,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const PSCI_VERSION: u32 = 0x8400_0000;
 pub const PSCI_CPU_ON: u32 = 0xC400_0003;
 
+/// Cores krust brings up at most: core 0 (the shell), core 1 (jobs:
+/// decode1, stream) and cores 2 and 3 (more decoders, for mstream).
+pub const MAX_CORES: usize = 4;
+
 #[repr(C)]
 pub struct SecondaryBoot {
     pub main_stack_top: u64, // offset 0  → becomes SP_EL0
@@ -22,17 +26,20 @@ pub struct SecondaryBoot {
 }
 
 // Filled by core 0 before CPU_ON; read by _secondary_start (assembly).
+// One per secondary core (index core - 1), so each keeps its own stacks.
 struct BootCell(UnsafeCell<SecondaryBoot>);
-unsafe impl Sync for BootCell {} // safety: written once by core 0 *before* CPU_ON, then only read by core 1
-static SECONDARY_BOOT: BootCell = BootCell(UnsafeCell::new(SecondaryBoot {
-    main_stack_top: 0,
-    exc_stack_top: 0,
-}));
+unsafe impl Sync for BootCell {} // safety: written once by core 0 *before* CPU_ON, then only read by that core
+static SECONDARY_BOOT: [BootCell; MAX_CORES - 1] = [const {
+    BootCell(UnsafeCell::new(SecondaryBoot {
+        main_stack_top: 0,
+        exc_stack_top: 0,
+    }))
+}; MAX_CORES - 1];
 
-// Written by core 1, read by core 0.
-static CORE1_ALIVE: AtomicBool = AtomicBool::new(false);
-static CORE1_MPIDR: AtomicU64 = AtomicU64::new(0);
-static CORE1_SCTLR: AtomicU64 = AtomicU64::new(0);
+// Written by each secondary core about itself, read by core 0.
+static ALIVE: [AtomicBool; MAX_CORES] = [const { AtomicBool::new(false) }; MAX_CORES];
+static MPIDR: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+static SCTLR: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 /// Make a PSCI call through the HVC conduit (QEMU `virt`: method = "hvc").
 ///
@@ -70,16 +77,24 @@ pub fn psci_version() -> (u32, u32) {
 #[no_mangle]
 pub extern "C" fn secondary_main() -> ! {
     crate::mmu::enable();
-    // Core 1's job is to run with no interrupts at all (the decode1
-    // experiment depends on it). PSCI CPU_ON starts it with DAIF masked and
-    // nothing here unmasks it; make that a checked fact, not an assumption.
+    let mpidr = read_sysreg!("MPIDR_EL1");
+    let core = (mpidr & 0xff) as usize;
+    // The secondary cores' job is to run with no interrupts at all (the
+    // decode1 and stream experiments depend on it). PSCI CPU_ON starts them
+    // with DAIF masked and nothing here unmasks it; make that a checked
+    // fact, not an assumption.
     assert!(
         read_sysreg!("DAIF") & (1 << 7) != 0,
-        "core 1 started with IRQs unmasked"
+        "secondary core started with IRQs unmasked"
     );
-    CORE1_MPIDR.store(read_sysreg!("MPIDR_EL1"), Ordering::Relaxed);
-    CORE1_SCTLR.store(read_sysreg!("SCTLR_EL1"), Ordering::Relaxed);
-    CORE1_ALIVE.store(true, Ordering::Release);
+    MPIDR[core].store(mpidr, Ordering::Relaxed);
+    SCTLR[core].store(read_sysreg!("SCTLR_EL1"), Ordering::Relaxed);
+    ALIVE[core].store(true, Ordering::Release);
+    if core != 1 {
+        // Cores 2 and 3: extra decoders, waiting for an mstream run.
+        crate::qec::worker_loop(core);
+    }
+    // Core 1: the job queue (decode1, stream, and mstream's first decoder).
     loop {
         if let Some(job) = jobs::JOBS.pop() {
             let start = now();
@@ -104,26 +119,29 @@ extern "C" {
     fn _secondary_start();
 }
 
-pub fn start_secondary() -> Result<(), &'static str> {
+/// Start secondary core `core` (its MPIDR affinity 0 on QEMU virt) and wait
+/// up to a second for it to check in. Err(-2) from PSCI means there is no
+/// such core.
+fn start_core(core: usize) -> Result<(), &'static str> {
     let main = PMM.alloc_pages(4);
     let exc = PMM.alloc_pages(2);
     if main.is_none() || exc.is_none() {
         return Err("out of memory");
     }
-
+    let boot = &SECONDARY_BOOT[core - 1];
     unsafe {
-        *SECONDARY_BOOT.0.get() = SecondaryBoot {
+        *boot.0.get() = SecondaryBoot {
             main_stack_top: main.unwrap() + 4 * PAGE_SIZE,
             exc_stack_top: exc.unwrap() + 2 * PAGE_SIZE,
         };
     }
 
     let entry = _secondary_start as *const () as usize as u64;
-    let ret = psci_call(PSCI_CPU_ON, 1, entry, SECONDARY_BOOT.0.get() as u64);
+    let ret = psci_call(PSCI_CPU_ON, core as u64, entry, boot.0.get() as u64);
 
     if ret != 0 {
         match ret {
-            -2 => return Err("Invalid params."),
+            -2 => return Err("no such core"),
             -4 => return Err("Already on."),
             -9 => return Err("Invalid address."),
             _ => return Err("psci_call: ret != 0"),
@@ -132,23 +150,43 @@ pub fn start_secondary() -> Result<(), &'static str> {
 
     let freq = read_sysreg!("CNTFRQ_EL0");
     let deadline = read_sysreg!("CNTVCT_EL0") + freq;
-    while !CORE1_ALIVE.load(Ordering::Acquire) {
+    while !ALIVE[core].load(Ordering::Acquire) {
         if read_sysreg!("CNTVCT_EL0") > deadline {
-            return Err("core 1 did not come up");
+            return Err("core did not come up");
         }
         core::hint::spin_loop();
     }
     Ok(())
 }
 
-pub fn core1_info() -> Option<(u64, u64)> {
-    // Acquire on the flag pairs with core 1's Release store, so the values
-    // it wrote before setting the flag are visible; they can load Relaxed.
-    if CORE1_ALIVE.load(Ordering::Acquire) {
+/// Start core 1 (required) and then cores 2 and 3 if the machine has them
+/// (QEMU `-smp 4`). Returns how many cores are online, core 0 included.
+pub fn start_secondaries() -> Result<usize, &'static str> {
+    start_core(1)?;
+    let mut online = 2;
+    while online < MAX_CORES && start_core(online).is_ok() {
+        online += 1;
+    }
+    Ok(online)
+}
+
+/// Cores online, core 0 included.
+pub fn online() -> usize {
+    1 + (1..MAX_CORES)
+        .filter(|&c| ALIVE[c].load(Ordering::Acquire))
+        .count()
+}
+
+/// A secondary core's MPIDR and SCTLR, if it's online.
+pub fn core_info(core: usize) -> Option<(u64, u64)> {
+    // Acquire on the flag pairs with the core's Release store, so the
+    // values it wrote before setting the flag are visible; they can load
+    // Relaxed.
+    if ALIVE[core].load(Ordering::Acquire) {
         return Some((
-            CORE1_MPIDR.load(Ordering::Relaxed),
-            CORE1_SCTLR.load(Ordering::Relaxed),
+            MPIDR[core].load(Ordering::Relaxed),
+            SCTLR[core].load(Ordering::Relaxed),
         ));
     }
-    return None;
+    None
 }
