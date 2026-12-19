@@ -37,6 +37,7 @@ pub fn start_timer(ticks: u64) {
     }
 }
 
+#[allow(dead_code)]
 pub fn stop_timer() {
     unsafe {
         asm!(
@@ -47,6 +48,7 @@ pub fn stop_timer() {
     }
 }
 
+#[allow(dead_code)]
 pub fn read_timer_control() -> u64 {
     read_sysreg!("CNTV_CTL_EL0")
 }

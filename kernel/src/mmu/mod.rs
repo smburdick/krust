@@ -39,7 +39,7 @@ pub fn read_state() -> MmuState {
     let sctlr = read_sysreg!("SCTLR_EL1");
     MmuState {
         flags: SctlrFlags::from_raw(sctlr),
-        sctlr: sctlr,
+        sctlr,
         tcr: read_sysreg!("TCR_EL1"),
         ttbr0: read_sysreg!("TTBR0_EL1"),
         mair: read_sysreg!("MAIR_EL1"),
@@ -103,13 +103,13 @@ pub fn init() {
 }
 
 pub fn enable() {
+    let mmfr0: u64 = read_sysreg!("ID_AA64MMFR0_EL1");
+    let ips = (mmfr0 & 0xF) << 32;
     unsafe {
-        let mmfr0: u64 = read_sysreg!("ID_AA64MMFR0_EL1");
-        let ips = (mmfr0 & 0xF) << 32;
         asm!("msr MAIR_EL1, {}", in(reg) MAIR_VALUE, options(nomem, nostack));
         asm!("msr TCR_EL1, {}", in(reg) TCR_STATIC | ips, options(nomem, nostack));
         // use page tables
-        let table_addr = L1_TABLE.addr() as u64;
+        let table_addr = L1_TABLE.addr();
         asm!(
             "msr TTBR0_EL1, {ttbr}",           // where the walk starts
             "isb",                             // MAIR/TCR/TTBR0 take effect

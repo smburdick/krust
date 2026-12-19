@@ -33,6 +33,7 @@ pub(super) static L1_TABLE: PageTable = PageTable::new();
 pub(super) static L2_TABLE: PageTable = PageTable::new();
 pub(super) static L3_TABLE: PageTable = PageTable::new();
 
+#[allow(dead_code)]
 pub(super) const fn build_l1() -> [u64; PAGE_TABLE_LEN] {
     let mut t = [0u64; PAGE_TABLE_LEN]; // 0 = invalid
     t[0] = DEVICE_BASE | BLOCK | ATTR_IDX_DEVICE | AP_EL1_RW | SH_NONE | AF | PXN | UXN; // device block descriptor

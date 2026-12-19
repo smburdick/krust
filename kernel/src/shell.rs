@@ -231,11 +231,7 @@ impl Shell {
                 }
             }
             "ping" => {
-                let n: usize;
-                match tokens.next().and_then(parse_usize) {
-                    Some(k) => n = k,
-                    _ => n = 1000,
-                }
+                let n: usize = tokens.next().and_then(parse_usize).unwrap_or(1000);
                 let mut rtt = stats::RTT.lock();
                 rtt.reset();
                 let mut c1 = stats::ON_CORE1.lock();
@@ -246,14 +242,11 @@ impl Shell {
                         id: i as u32,
                         kind: JobKind::Nop,
                     });
-                    match wait_result() {
-                        Some(r) => {
-                            let t1 = now();
-                            debug_assert_eq!(r.id, i as u32);
-                            rtt.record(t1 - t0);
-                            c1.record(r.end - r.start);
-                        }
-                        _ => {}
+                    if let Some(r) = wait_result() {
+                        let t1 = now();
+                        debug_assert_eq!(r.id, i as u32);
+                        rtt.record(t1 - t0);
+                        c1.record(r.end - r.start);
                     }
                 }
                 rtt.print("round trip");

@@ -24,7 +24,6 @@ pub const GICC_IAR: usize = 0x00C;
 pub const GICC_EOIR: usize = 0x010;
 
 pub const GICD_CTLR: usize = 0x000;
-pub const GICD_TYPER: usize = 0x004;
 pub const GICD_IGROUPR: usize = 0x080;
 pub const GICD_ISENABLER: usize = 0x100;
 pub const GICD_IPRIORITYR: usize = 0x400;

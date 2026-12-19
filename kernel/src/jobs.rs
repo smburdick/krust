@@ -5,7 +5,8 @@ use crate::stats;
 
 #[derive(Clone, Copy)]
 pub enum JobKind {
-    Nop,       // do nothing: measures pure queue overhead
+    Nop, // do nothing: measures pure queue overhead
+    #[allow(dead_code)]
     Spin(u32), // busy-loop n iterations: a known amount of work
     PrintTest(u32),
     /// A whole `decode` run on core 1 (the shell's `decode1`): the same

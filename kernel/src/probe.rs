@@ -24,14 +24,10 @@ pub fn probe_write_u32(addr: usize, val: u32) -> bool {
     PROBE_FAULTED.store(false, Ordering::SeqCst);
     PROBE_ACTIVE.store(true, Ordering::SeqCst); // fault is expected
     compiler_fence(Ordering::SeqCst);
-    unsafe { write_volatile(addr as *mut u32, val as u32) };
+    unsafe { write_volatile(addr as *mut u32, val) };
     compiler_fence(Ordering::SeqCst);
     PROBE_ACTIVE.store(false, Ordering::SeqCst);
-    if PROBE_FAULTED.load(Ordering::SeqCst) {
-        false
-    } else {
-        true
-    }
+    !PROBE_FAULTED.load(Ordering::SeqCst)
 }
 
 pub fn handle_fault(esr: u64) -> bool {

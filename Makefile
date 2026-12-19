@@ -3,7 +3,7 @@ KLIB = target/aarch64-unknown-none-softfloat/release/libkrust.a
 all:
 	mkdir -p bin
 	clang --target=aarch64-none-elf -c kernel/src/boot.S -o bin/boot.o
-	cargo build -p krust --release --target aarch64-unknown-none-softfloat
+	KRUST_GIT=$$(git describe --always --dirty) cargo build -p krust --release --target aarch64-unknown-none-softfloat
 	aarch64-elf-gcc -nostdlib -T kernel/src/linker.ld \
 		-Wl,-Map=bin/kernel.map -Wl,--orphan-handling=warn \
 		bin/boot.o $(KLIB) -o bin/kernel.elf

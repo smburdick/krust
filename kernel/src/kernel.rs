@@ -28,7 +28,7 @@ mod uart;
 mod utils;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_main() -> () {
+pub extern "C" fn kernel_main() {
     // println!("Kernel booted.");
     mmu::init();
     println!("MMU initialized.");
@@ -65,8 +65,9 @@ pub extern "C" fn kernel_main() -> () {
     let (major, minor) = crate::smp::psci_version();
     println!("SMP: using PSCI version {}.{}", major, minor);
 
-    // print_banner();
-    // println!("\n\n");
+    println!();
+    banner::print_banner(version);
+    println!();
 
     let mut shell = Shell::new();
     shell.prompt();

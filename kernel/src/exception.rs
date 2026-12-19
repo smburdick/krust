@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub static GLOBAL_TICK_CTR: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
-pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) -> () {
+pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) {
     let ec = (frame.esr >> 26) & 0x3f;
     match ec {
         0x0 => {

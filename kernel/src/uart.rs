@@ -43,7 +43,7 @@ fn write_str_raw(message: &str) {
 
 pub unsafe fn enable_rx_interrupt() {
     let mut reg: u32 = read_volatile(UARTIMSC);
-    reg = reg | (RXIM as u32);
+    reg |= RXIM;
     write_volatile(UARTIMSC, reg);
 }
 
@@ -52,7 +52,7 @@ pub unsafe fn try_read_byte() -> Option<u8> {
     if val & RXFE != 0 {
         return None;
     }
-    return Some((read_volatile(UART_DR) & 0xFF) as u8);
+    Some((read_volatile(UART_DR) & 0xFF) as u8)
 }
 
 #[macro_export]

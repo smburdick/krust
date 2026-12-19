@@ -90,7 +90,7 @@ impl Pmm {
     pub fn free_pages(&self, addr: u64, count: usize) {
         let mut s = self.0.lock();
         assert!(count > 0, "No pages to free.");
-        assert!(addr % PAGE_SIZE == 0, "Page is not aligned");
+        assert!(addr.is_multiple_of(PAGE_SIZE), "Page is not aligned");
         assert!(addr >= s.base, "Address is below managed range.");
         let start = ((addr - s.base) / PAGE_SIZE) as usize;
         assert!(start + count <= s.pages, "Invalid index.");
