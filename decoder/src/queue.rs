@@ -2,7 +2,7 @@
 //! from at once: how krust hands decoding work to whichever core is free.
 //!
 //! The design is Dmitry Vyukov's bounded MPMC queue
-//! (<https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue>).
+//! (<https://sites.google.com/site/1024cores/home/lock-free-algorithms/queues/bounded-mpmc-queue>).
 //! Each slot carries a sequence number saying whose turn it is:
 //!
 //! * slot `i` starts with `seq = i`, meaning "free for the push with

@@ -7,7 +7,6 @@ pub mod queue;
 pub mod rng;
 pub mod sim;
 pub mod stream;
-// mod planar;   // TODO: port to no_std (same pattern as repetition.rs)
 mod repetition;
 mod surface;
 mod uf;
