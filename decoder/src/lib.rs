@@ -4,10 +4,10 @@ use core::fmt;
 pub mod hist;
 pub mod pool;
 pub mod queue;
+mod repetition;
 pub mod rng;
 pub mod sim;
 pub mod stream;
-mod repetition;
 mod surface;
 mod uf;
 
@@ -127,7 +127,12 @@ impl<'a> DecodingGraph<'a> {
     /// `logical_parity(e) != logical_parity(c)`, so the side that knows the
     /// errors can send this one bit instead of the whole error pattern.
     pub fn logical_parity(&self, bits: &[u64]) -> bool {
-        self.logical.iter().filter(|&&q| get(bits, q as usize)).count() % 2 == 1
+        self.logical
+            .iter()
+            .filter(|&&q| get(bits, q as usize))
+            .count()
+            % 2
+            == 1
     }
 }
 

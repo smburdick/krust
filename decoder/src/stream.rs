@@ -206,7 +206,12 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
         let mut waited = false;
         loop {
             let published = ch.produce(|s| {
-                sample(&g, p_ppm, if warm { &mut warm_rng } else { &mut rng }, errors);
+                sample(
+                    &g,
+                    p_ppm,
+                    if warm { &mut warm_rng } else { &mut rng },
+                    errors,
+                );
                 g.syndrome(errors, syndrome);
                 s.n_defects = defects(syndrome, g.n_checks(), &mut s.defects) as u32;
                 s.logical_parity = g.logical_parity(errors);

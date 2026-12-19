@@ -650,7 +650,15 @@ mod tests {
         let mut support = [0u8; 5];
         let (mut fused, mut grown) = ([0u32; 5], [0u32; 5]);
         let mut active = [0u32; 6];
-        let (nf, ng) = grow(&g, &mut c, &[0, 2], &mut support, &mut fused, &mut grown, &mut active);
+        let (nf, ng) = grow(
+            &g,
+            &mut c,
+            &[0, 2],
+            &mut support,
+            &mut fused,
+            &mut grown,
+            &mut active,
+        );
 
         assert_eq!(support, [2, 2, 2, 2, 0]); // q4 never touched
         let (mut f, mut gr) = (fused[..nf].to_vec(), grown[..ng].to_vec());
@@ -872,7 +880,11 @@ mod tests {
                 head += 1;
                 for &q in &adj[x] {
                     let [u, v] = g.edges[q];
-                    let y = if u as usize == x { v as usize } else { u as usize };
+                    let y = if u as usize == x {
+                        v as usize
+                    } else {
+                        u as usize
+                    };
                     if !nodes[y].visited {
                         nodes[y].parent_edge = q as u32;
                         nodes[y].visited = true;

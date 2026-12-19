@@ -7,8 +7,8 @@ impl<'a> DecodingGraph<'a> {
         assert!(d >= 2 && edges.len() == d && logical.len() == 1);
         edges[0] = [d as u32 - 1, 0]; // left boundary
         edges[d - 1] = [d as u32 - 2, d as u32]; // right boundary
-        for k in 1..=d - 2 {
-            edges[k] = [(k as u32) - 1, k as u32];
+        for (k, e) in edges.iter_mut().enumerate().take(d - 1).skip(1) {
+            *e = [(k as u32) - 1, k as u32];
         }
         logical[0] = 0;
         Self {
@@ -110,9 +110,9 @@ mod tests {
                 counts[u as usize] += 1;
                 counts[v as usize] += 1;
             }
-            for v in 0..=d {
+            for (v, &count) in counts.iter().enumerate().take(d + 1) {
                 let expected = if g.is_boundary(v) { 1 } else { 2 };
-                assert_eq!(counts[v], expected);
+                assert_eq!(count, expected);
             }
             assert_eq!(g.n_qubits(), d);
             assert_eq!(g.n_vertices(), d + 1);

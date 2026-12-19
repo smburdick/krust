@@ -135,7 +135,10 @@ unsafe fn init_v3() {
 
     // The UART's SPI: group 1, priority, routed to core 0 (affinity 0.0.0.0).
     let n = UART0_IRQ as usize;
-    gicd_write(GICD_IGROUPR + 4 * (n / 32), gicd_read(GICD_IGROUPR + 4 * (n / 32)) | 1 << (n % 32));
+    gicd_write(
+        GICD_IGROUPR + 4 * (n / 32),
+        gicd_read(GICD_IGROUPR + 4 * (n / 32)) | 1 << (n % 32),
+    );
     gicd_write_byte(GICD_IPRIORITYR + n, 0x80);
     write_volatile((GICD_BASE + GICD_IROUTER + 8 * n) as *mut u64, 0);
     gicd_write(GICD_ISENABLER + 4 * (n / 32), 1 << (n % 32));
@@ -174,7 +177,10 @@ pub unsafe fn check() {
     if is_v3() {
         assert_eq!(gicr_read_byte(GICR_IPRIORITYR + t), 0x80);
         assert_eq!(gicd_read_byte(GICD_IPRIORITYR + u), 0x80);
-        assert_eq!(read_volatile((GICD_BASE + GICD_IROUTER + 8 * u) as *const u64), 0);
+        assert_eq!(
+            read_volatile((GICD_BASE + GICD_IROUTER + 8 * u) as *const u64),
+            0
+        );
     } else {
         assert_eq!(gicd_read_byte(GICD_IPRIORITYR + t), 0x80);
         assert_eq!(gicd_read_byte(GICD_IPRIORITYR + u), 0x80);
@@ -213,7 +219,8 @@ pub unsafe fn acknowledge_interrupt() -> u32 {
 
 pub unsafe fn end_interrupt(id: u32) {
     if is_v3() {
-        core::arch::asm!("msr S3_0_C12_C12_1, {}", in(reg) id as u64, options(nostack)); // ICC_EOIR1_EL1
+        core::arch::asm!("msr S3_0_C12_C12_1, {}", in(reg) id as u64, options(nostack));
+    // ICC_EOIR1_EL1
     } else {
         gicc_write(GICC_EOIR, id);
     }

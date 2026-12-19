@@ -239,7 +239,12 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
         // SAFETY: slot idx is free (its last shot was released) and not
         // yet published: only the producer touches it until the push.
         let s = unsafe { &mut *pool.slots[idx as usize].shot.get() };
-        sample(&g, p_ppm, if warm { &mut warm_rng } else { &mut rng }, errors);
+        sample(
+            &g,
+            p_ppm,
+            if warm { &mut warm_rng } else { &mut rng },
+            errors,
+        );
         g.syndrome(errors, syndrome);
         s.n_defects = defects(syndrome, g.n_checks(), &mut s.defects) as u32;
         s.logical_parity = g.logical_parity(errors);
@@ -387,13 +392,31 @@ mod tests {
                 decoded: &mut dec,
                 decode_time: &mut dt,
             };
-            let (rep, fails) =
-                produce(code, d, p, n, 7, 100, period, &mut s, &pool, times, ticks(t0));
+            let (rep, fails) = produce(
+                code,
+                d,
+                p,
+                n,
+                7,
+                100,
+                period,
+                &mut s,
+                &pool,
+                times,
+                ticks(t0),
+            );
             let counts: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
             assert_eq!(fails, want, "{code:?} d={d} with {workers} decoders");
-            assert_eq!((lat.count(), dec.count(), dt.count()), (n as u32, n as u32, n as u32));
-            assert_eq!(counts.iter().sum::<u64>(), n + 100, "every shot decoded once");
+            assert_eq!(
+                (lat.count(), dec.count(), dt.count()),
+                (n as u32, n as u32, n as u32)
+            );
+            assert_eq!(
+                counts.iter().sum::<u64>(),
+                n + 100,
+                "every shot decoded once"
+            );
             for (w, &c) in counts.iter().enumerate() {
                 assert_eq!(pool.decoded_by(w), c);
             }
@@ -416,7 +439,15 @@ mod tests {
             let p2 = pool.clone();
             let h = std::thread::spawn(move || {
                 let mut s = Box::new(Scratch::new());
-                decode_worker(Code::Surface, 5, 0, &mut s, &p2, ticks(t0), std::hint::spin_loop)
+                decode_worker(
+                    Code::Surface,
+                    5,
+                    0,
+                    &mut s,
+                    &p2,
+                    ticks(t0),
+                    std::hint::spin_loop,
+                )
             });
             let mut s = Box::new(Scratch::new());
             let (mut a, mut b, mut c) = (Histogram::new(), Histogram::new(), Histogram::new());
@@ -425,15 +456,36 @@ mod tests {
                 decoded: &mut b,
                 decode_time: &mut c,
             };
-            let (_, fails) =
-                produce(Code::Surface, 5, 80_000, 1000, 3, 10, 0, &mut s, &pool, times, ticks(t0));
+            let (_, fails) = produce(
+                Code::Surface,
+                5,
+                80_000,
+                1000,
+                3,
+                10,
+                0,
+                &mut s,
+                &pool,
+                times,
+                ticks(t0),
+            );
             assert_eq!(h.join().unwrap(), 1010);
             let mut s = Box::new(Scratch::new());
             let mut t = 0;
-            let want = crate::sim::run(Code::Surface, 5, 80_000, 1000, 3, 10, &mut s, &mut Histogram::new(), || {
-                t += 1;
-                t
-            });
+            let want = crate::sim::run(
+                Code::Surface,
+                5,
+                80_000,
+                1000,
+                3,
+                10,
+                &mut s,
+                &mut Histogram::new(),
+                || {
+                    t += 1;
+                    t
+                },
+            );
             assert_eq!(fails, want);
         }
     }

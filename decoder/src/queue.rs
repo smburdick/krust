@@ -326,7 +326,11 @@ mod tests {
             commit: u32,
         }
         static Q: Queue<Window, 2> = Queue::new();
-        let w = Window { first: 10, last: 30, commit: 20 };
+        let w = Window {
+            first: 10,
+            last: 30,
+            commit: 20,
+        };
         Q.push(w).unwrap();
         assert_eq!(Q.pop(), Some(w));
     }

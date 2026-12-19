@@ -108,8 +108,7 @@ pub fn consume(
 pub static POOL: Pool<64> = Pool::new();
 
 /// Working memory of the decoder cores 1, 2 and 3 in an `mstream` run.
-static WORKER_SCRATCH: [SpinLock<Scratch>; 3] =
-    [const { SpinLock::new(Scratch::new()) }; 3];
+static WORKER_SCRATCH: [SpinLock<Scratch>; 3] = [const { SpinLock::new(Scratch::new()) }; 3];
 
 /// The `mstream` run cores 2 and 3 should join: core 0 fills it in and
 /// bumps `generation`; each idle core sees the new generation and, if the
@@ -173,7 +172,8 @@ pub fn worker_loop(core: usize) -> ! {
 /// Announce an `mstream` run of `code` at distance `d` to cores 2..=cores
 /// (core 1 is started separately, through the job queue).
 pub fn start_workers(code: Code, d: usize, cores: usize) {
-    RUN.code.store((code == Code::Surface) as u64, Ordering::Relaxed);
+    RUN.code
+        .store((code == Code::Surface) as u64, Ordering::Relaxed);
     RUN.d.store(d as u64, Ordering::Relaxed);
     RUN.cores.store(cores as u64, Ordering::Relaxed);
     RUN.exited.store(0, Ordering::Relaxed);

@@ -362,12 +362,30 @@ pub unsafe extern "C" fn qecbench_stream_produce(
         let rep = match user_clock() {
             #[cfg(target_arch = "aarch64")]
             None => stream::produce(
-                code, d, p_ppm, n, seed, warmup, period, &mut s.scratch, &CHANNEL, counter,
+                code,
+                d,
+                p_ppm,
+                n,
+                seed,
+                warmup,
+                period,
+                &mut s.scratch,
+                &CHANNEL,
+                counter,
             ),
             #[cfg(not(target_arch = "aarch64"))]
             None => unreachable!("no clock (checked above)"),
             Some(f) => stream::produce(
-                code, d, p_ppm, n, seed, warmup, period, &mut s.scratch, &CHANNEL, || f(),
+                code,
+                d,
+                p_ppm,
+                n,
+                seed,
+                warmup,
+                period,
+                &mut s.scratch,
+                &CHANNEL,
+                || f(),
             ),
         };
         let run = StreamRun { code, d, n, warmup };
@@ -408,12 +426,22 @@ pub unsafe extern "C" fn qecbench_stream_consume(
         } = s;
         let fails = match user_clock() {
             #[cfg(target_arch = "aarch64")]
-            None => stream::consume(code, d, n, warmup, scratch, &CHANNEL, latency, decode, counter),
+            None => stream::consume(
+                code, d, n, warmup, scratch, &CHANNEL, latency, decode, counter,
+            ),
             #[cfg(not(target_arch = "aarch64"))]
             None => unreachable!("no clock (checked above)"),
-            Some(f) => {
-                stream::consume(code, d, n, warmup, scratch, &CHANNEL, latency, decode, || f())
-            }
+            Some(f) => stream::consume(
+                code,
+                d,
+                n,
+                warmup,
+                scratch,
+                &CHANNEL,
+                latency,
+                decode,
+                || f(),
+            ),
         };
         s.last = Some((StreamRun { code, d, n, warmup }, fails));
         if !failures.is_null() {
@@ -424,9 +452,7 @@ pub unsafe extern "C" fn qecbench_stream_consume(
 }
 
 /// Both sides of the last stream run, if both finished the same run.
-fn with_stream(
-    f: impl FnOnce(&ProducerState, &ConsumerState) -> c_int,
-) -> c_int {
+fn with_stream(f: impl FnOnce(&ProducerState, &ConsumerState) -> c_int) -> c_int {
     PRODUCER.with(|p| {
         CONSUMER.with(|c| match (p.last, c.last) {
             (Some((a, ..)), Some((b, _))) if a == b => f(p, c),
@@ -457,7 +483,11 @@ pub extern "C" fn qecbench_stream_report(write: WriteFn, ctx: *mut c_void) -> c_
                 seed,
                 run.warmup
             )?;
-            writeln!(w, "stream: one syndrome every {} ns ({} ticks)", period_ns, period)?;
+            writeln!(
+                w,
+                "stream: one syndrome every {} ns ({} ticks)",
+                period_ns, period
+            )?;
             writeln!(
                 w,
                 "logical failures: {} ({} ppm)",

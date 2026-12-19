@@ -389,7 +389,11 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
         "throughput: {} shots in {} ms ({} per second)",
         o.n,
         ns(rep.elapsed) / 1_000_000,
-        if rep.elapsed > 0 { o.n as u128 * freq as u128 / rep.elapsed as u128 } else { 0 }
+        if rep.elapsed > 0 {
+            o.n as u128 * freq as u128 / rep.elapsed as u128
+        } else {
+            0
+        }
     );
     print!("decoded per core:");
     for (w, (count, ..)) in results.iter().enumerate() {
@@ -403,7 +407,12 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
     let cpu = |c: Option<usize>| c.map_or("?".to_string(), |c| c.to_string());
     println!("bench: producer on CPU {}", cpu(producer_cpu));
     for (w, (_, a, b, notes)) in results.iter().enumerate() {
-        println!("bench: decoder {} on CPU {} (start) / {} (end)", w + 1, cpu(*a), cpu(*b));
+        println!(
+            "bench: decoder {} on CPU {} (start) / {} (end)",
+            w + 1,
+            cpu(*a),
+            cpu(*b)
+        );
         for n in notes {
             println!("bench: decoder {}: {}", w + 1, n);
         }

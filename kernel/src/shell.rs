@@ -53,9 +53,15 @@ impl Shell {
                 );
                 println!("\tdecode1 ... (the same, on core 1: no interrupts)");
                 println!("\tstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]");
-                println!("\t\t(streaming: core 0 sends a syndrome every period_ns, core 1 decodes)");
-                println!("\tmstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]");
-                println!("\t\t(the same with 1-3 decoder cores sharing the work, released in order)");
+                println!(
+                    "\t\t(streaming: core 0 sends a syndrome every period_ns, core 1 decodes)"
+                );
+                println!(
+                    "\tmstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]"
+                );
+                println!(
+                    "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
+                );
                 println!("\thist [latency|decoded] (last run's decode times, or stream latencies, as CSV)");
                 println!();
             }
@@ -131,6 +137,9 @@ impl Shell {
                 }
             }
             "overflow" => {
+                // Unbounded on purpose: runs into the guard page to test the
+                // stack overflow report in exception.rs.
+                #[allow(unconditional_recursion)]
                 fn recurse(depth: u64) -> u64 {
                     let buf = core::hint::black_box([depth; 64]); // 512 bytes per frame
                     recurse(depth + 1) + buf[0] // work after the call: no tail-call shortcut
@@ -341,7 +350,9 @@ impl Shell {
                         println!(
                             "usage: stream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]"
                         );
-                        println!("  as decode, plus period_ns: time between syndromes (0: no pause)");
+                        println!(
+                            "  as decode, plus period_ns: time between syndromes (0: no pause)"
+                        );
                     }
                 }
             }
@@ -529,7 +540,9 @@ fn run_mstream(
         dt.reset();
         let daif = read_sysreg!("DAIF");
         unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
-        let r = qec::produce_pool(code, d, p, n, seed, warmup, period, &mut lat, &mut dec, &mut dt);
+        let r = qec::produce_pool(
+            code, d, p, n, seed, warmup, period, &mut lat, &mut dec, &mut dt,
+        );
         unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
         r
     };
@@ -568,7 +581,11 @@ fn run_mstream(
         cores,
         if cores > 1 { "s" } else { "" }
     );
-    println!("logical failures: {} ({} ppm)", fails, fails * 1_000_000 / n);
+    println!(
+        "logical failures: {} ({} ppm)",
+        fails,
+        fails * 1_000_000 / n
+    );
     stats::LATENCY.lock().print("latency");
     stats::DECODED.lock().print("decoded");
     stats::DECODE.lock().print("decode");
@@ -583,7 +600,11 @@ fn run_mstream(
         "throughput: {} shots in {} ms ({} per second)",
         n,
         ns(rep.elapsed) / 1_000_000,
-        if rep.elapsed > 0 { n as u128 * freq as u128 / rep.elapsed as u128 } else { 0 }
+        if rep.elapsed > 0 {
+            n as u128 * freq as u128 / rep.elapsed as u128
+        } else {
+            0
+        }
     );
     print!("decoded per core:");
     for c in 0..cores {
@@ -668,7 +689,11 @@ fn run_stream(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, period_ns: u
         "stream: one syndrome every {} ns ({} ticks), core 0 -> core 1",
         period_ns, period
     );
-    println!("logical failures: {} ({} ppm)", fails, fails * 1_000_000 / n);
+    println!(
+        "logical failures: {} ({} ppm)",
+        fails,
+        fails * 1_000_000 / n
+    );
     stats::LATENCY.lock().print("latency");
     stats::DECODE.lock().print("decode");
     println!(
@@ -683,7 +708,11 @@ fn run_stream(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, period_ns: u
         "throughput: {} shots in {} ms ({} per second)",
         n,
         ms,
-        if rep.elapsed > 0 { n as u128 * freq as u128 / rep.elapsed as u128 } else { 0 }
+        if rep.elapsed > 0 {
+            n as u128 * freq as u128 / rep.elapsed as u128
+        } else {
+            0
+        }
     );
     println!("ran with syndromes from core 0 to core 1, interrupts masked on both");
 }

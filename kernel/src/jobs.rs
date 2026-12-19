@@ -34,7 +34,10 @@ pub enum JobKind {
     /// others): decode shots from qec::POOL until core 0 has released them
     /// all. The number of shots this core decoded comes back in
     /// JobResult::value.
-    PoolDecode { code: Code, d: u32 },
+    PoolDecode {
+        code: Code,
+        d: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -105,7 +108,14 @@ pub fn run(kind: JobKind) -> u64 {
             let mut dec = stats::DECODE.lock();
             lat.reset();
             dec.reset();
-            qec::consume(code, d as usize, n as u64, warmup as u64, &mut lat, &mut dec)
+            qec::consume(
+                code,
+                d as usize,
+                n as u64,
+                warmup as u64,
+                &mut lat,
+                &mut dec,
+            )
         }
     }
 }
