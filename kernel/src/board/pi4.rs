@@ -11,3 +11,6 @@ pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // 128 MB
 pub const UART0_IRQ: u32 = 153;
 
 pub const PAGE_SIZE: u64 = 4 * 1024; // L3 entry
+
+pub const L2_SIZE: u64 = 1024 * 1024; // 1 MB, shared by all cores
+pub const L2_WAYS: u64 = 16;

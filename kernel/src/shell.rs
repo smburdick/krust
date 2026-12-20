@@ -1,7 +1,7 @@
 use crate::exception::*;
 use crate::jobs::{collect, submit, Job, JobKind, JobResult};
 use crate::mmu::*;
-use crate::pmm::PMM;
+use crate::pmm::{PMM, color_of};
 use crate::probe::{probe_read_u32, probe_write_u32};
 use crate::qec;
 use crate::read_sysreg;
@@ -165,6 +165,16 @@ impl Shell {
                         None => println!("out of memory (no run of {} free pages)", n),
                     },
                     _ => println!("usage: alloc <n>"),
+                }
+            }
+            "calloc" => {
+                // calloc <mask>: allocate one page, print its address and color
+                match tokens.next().and_then(parse_hex) {
+                    Some(mask) => match PMM.alloc_page_colored(mask as u32) {
+                        Some(addr) => println!("page {:#010x}, color {}", addr, color_of(addr as u64)),
+                        None => println!("Failed."),
+                    },
+                    _ => println!("usage: calloc <mask>"),
                 }
             }
             "free" => {

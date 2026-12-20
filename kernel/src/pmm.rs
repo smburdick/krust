@@ -2,6 +2,10 @@ use crate::board::*;
 use crate::layout::Layout;
 use crate::sync::SpinLock;
 
+/// Number of page colors: how many 4 KB pages fit in one way of the L2.
+pub const CACHE_COLORS: usize = (L2_SIZE / L2_WAYS / PAGE_SIZE) as usize; // 16 on the Pi 4
+const _: () = assert!(CACHE_COLORS <= 32);
+
 const BITMAP_WORDS: usize = (RAM_SIZE / PAGE_SIZE) as usize / 64;
 
 #[repr(C)]
@@ -87,6 +91,26 @@ impl Pmm {
         None
     }
 
+    /// Allocate one page whose color is in `colors` (bit c set = color c allowed).
+    pub fn alloc_page_colored(&self, colors: u32) -> Option<u64> {
+        let mut s = self.0.lock();
+        for i in 0..s.pages {
+            if !s.is_set(i) {
+                let addr = s.base + i as u64 * PAGE_SIZE;
+                let color = color_of(addr);
+                if colors & (1 << color) != 0 {
+                    s.free -= 1;
+                    s.set(i, true);
+                    unsafe {
+                        core::ptr::write_bytes(addr as *mut u8, 0, PAGE_SIZE as usize);
+                    }
+                    return Some(addr);
+                }
+            }
+        }
+        None
+    }
+
     pub fn free_pages(&self, addr: u64, count: usize) {
         let mut s = self.0.lock();
         assert!(count > 0, "No pages to free.");
@@ -107,4 +131,8 @@ impl Pmm {
         let s = self.0.lock();
         (s.pages, s.free)
     }
+}
+
+pub fn color_of(pa: u64) -> usize {
+    ((pa / PAGE_SIZE) as usize) % CACHE_COLORS
 }
