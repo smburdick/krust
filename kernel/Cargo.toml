@@ -11,3 +11,8 @@ bench = false
 
 [dependencies]
 decoder = { path = "../decoder" }
+
+[features]
+default = ["qemu"]
+qemu = []
+pi4 = []

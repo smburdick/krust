@@ -10,7 +10,7 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x40080000;
+    . = KERNEL_BASE;
 
     .text : {
         __text_start = .;

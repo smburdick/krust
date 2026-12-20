@@ -5,6 +5,7 @@ use core::cell::UnsafeCell;
 
 pub(super) const PAGE_TABLE_LEN: usize = 512;
 pub(super) const L2_BLOCK_SIZE: u64 = 2 * 1024 * 1024; // L2 entry
+pub(super) const L1_SHIFT: u32 = 30; // each L1 entry covers 1 GB
 
 #[repr(C, align(4096))]
 pub(super) struct PageTable(UnsafeCell<[u64; PAGE_TABLE_LEN]>);
@@ -33,23 +34,14 @@ pub(super) static L1_TABLE: PageTable = PageTable::new();
 pub(super) static L2_TABLE: PageTable = PageTable::new();
 pub(super) static L3_TABLE: PageTable = PageTable::new();
 
-#[allow(dead_code)]
-pub(super) const fn build_l1() -> [u64; PAGE_TABLE_LEN] {
-    let mut t = [0u64; PAGE_TABLE_LEN]; // 0 = invalid
-    t[0] = DEVICE_BASE | BLOCK | ATTR_IDX_DEVICE | AP_EL1_RW | SH_NONE | AF | PXN | UXN; // device block descriptor
-    assert!(t[0] == 0x0060_0000_0000_0401);
-    t[1] = RAM_BASE | BLOCK | ATTR_IDX_NORMAL | AP_EL1_RW | SH_INNER | AF | UXN; // ram block descriptor
-    assert!(t[1] == 0x0040_0000_4000_0705);
-    t
-}
 
 pub(super) fn build_tables(l: &Layout) {
     assert!(
         (l.stack_el1.end as u64) <= RAM_BASE + L2_BLOCK_SIZE,
         "kernel image exceeds the first 2 MB covered by L3"
     );
-    L1_TABLE.set(0, block_desc(DEVICE_BASE, DEVICE));
-    L1_TABLE.set(1, table_desc(L2_TABLE.addr()));
+    L1_TABLE.set((DEVICE_BASE >> L1_SHIFT) as usize, block_desc(DEVICE_BASE, DEVICE));
+    L1_TABLE.set((RAM_BASE >> L1_SHIFT) as usize, table_desc(L2_TABLE.addr()));
     L2_TABLE.set(0, table_desc(L3_TABLE.addr()));
     for i in 1..(RAM_SIZE / L2_BLOCK_SIZE) as usize {
         L2_TABLE.set(

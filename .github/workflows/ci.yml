@@ -54,8 +54,11 @@ jobs:
           aarch64-linux-gnu-gcc -c kernel/src/boot.S -o bin/boot.o
           cargo build -p krust --release --target aarch64-unknown-none-softfloat
           aarch64-linux-gnu-gcc -nostdlib -static -no-pie -Wl,--build-id=none \
+            -Wl,--defsym=KERNEL_BASE=0x40080000 \
             -T kernel/src/linker.ld bin/boot.o \
             target/aarch64-unknown-none-softfloat/release/libkrust.a \
             -o bin/kernel.elf
       - name: Boot it and run each decoding command
         run: python3 kernel/smoke.py bin/kernel.elf
+      - name: Check that Pi4 compiles
+        run: cargo build -p krust --release --target aarch64-unknown-none-softfloat --no-default-features --features pi4
