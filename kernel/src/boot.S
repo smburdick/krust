@@ -38,6 +38,26 @@ _start:
     msr     ELR_EL2, x0
     eret
 
+// Drop to EL1 if we're at EL2; return to the caller (at EL1) either way.
+// Uses only x9; no stack needed.
+drop_to_el1:
+    mrs     x9, CurrentEL
+    lsr     x9, x9, #2
+    cmp     x9, #2
+    b.ne    1f                      // already EL1: plain return
+    ldr     x9, =0x80000000
+    msr     HCR_EL2, x9
+    mov     x9, #0b11
+    msr     CNTHCTL_EL2, x9
+    msr     CNTVOFF_EL2, xzr
+    ldr     x9, =0x30D00800
+    msr     SCTLR_EL1, x9
+    mov     x9, #0x3C5
+    msr     SPSR_EL2, x9
+    msr     ELR_EL2, x30            // "return" to the caller, but at EL1
+    eret
+1:  ret
+
 el1_entry:
     // Clear BSS
     ldr x0, =__bss_start
@@ -104,6 +124,16 @@ _secondary_start:
 
 1:  wfe                         // park if secondary_main ever returns
     b 1b
+
+.global _secondary_spin_start
+_secondary_spin_start:
+    bl      drop_to_el1
+    mrs     x0, MPIDR_EL1
+    and     x0, x0, #0xff           // core number (1, 2 or 3)
+    sub     x0, x0, #1              // index into SECONDARY_BOOT
+    ldr     x1, =SECONDARY_BOOT
+    add     x0, x1, x0, lsl #4      // + index * 16 (sizeof SecondaryBoot)
+    b       _secondary_start        // x0 = &SecondaryBoot, as PSCI gives it
 
 .section .stack, "aw", %nobits
 .balign 4096

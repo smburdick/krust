@@ -29,6 +29,7 @@ pub struct SecondaryBoot {
 // One per secondary core (index core - 1), so each keeps its own stacks.
 struct BootCell(UnsafeCell<SecondaryBoot>);
 unsafe impl Sync for BootCell {} // safety: written once by core 0 *before* CPU_ON, then only read by that core
+#[unsafe(no_mangle)]
 static SECONDARY_BOOT: [BootCell; MAX_CORES - 1] = [const {
     BootCell(UnsafeCell::new(SecondaryBoot {
         main_stack_top: 0,
@@ -117,6 +118,34 @@ pub extern "C" fn secondary_main() -> ! {
 
 extern "C" {
     fn _secondary_start();
+    #[cfg(feature = "pi4")]
+    fn _secondary_spin_start();
+}
+
+#[cfg(feature = "qemu")]
+fn wake(core: usize, boot: u64) -> Result<(), &'static str> {
+    let entry = _secondary_start as *const () as usize as u64;
+    match psci_call(PSCI_CPU_ON, core as u64, entry, boot) {
+        0 => Ok(()),
+        -2 => Err("no such core"),
+        -4 => Err("Already on."),
+        -9 => Err("Invalid address."),
+        _ => Err("psci_call: ret != 0"),
+    }
+}
+
+#[cfg(feature = "pi4")]
+fn wake(core: usize, boot: u64) -> Result<(), &'static str> {
+    let entry = _secondary_spin_start as *const () as usize as u64;
+    let slot = (0xE0 + 8 * (core - 1)) as *mut u64; // core 1 → 0xE0, 2 → 0xE8, 3 → 0xF0
+    unsafe {
+        core::ptr::write_volatile(slot, entry);
+        asm!("dc cvac, {}", in(reg) slot); // push the slot out to RAM
+        asm!("dc cvac, {}", in(reg) boot); // and the SecondaryBoot
+        asm!("dsb sy"); // wait until both writes are in RAM
+        asm!("sev"); // then wake the parked cores
+    }
+    Ok(())
 }
 
 /// Start secondary core `core` (its MPIDR affinity 0 on QEMU virt) and wait
@@ -136,17 +165,7 @@ fn start_core(core: usize) -> Result<(), &'static str> {
         };
     }
 
-    let entry = _secondary_start as *const () as usize as u64;
-    let ret = psci_call(PSCI_CPU_ON, core as u64, entry, boot.0.get() as u64);
-
-    if ret != 0 {
-        match ret {
-            -2 => return Err("no such core"),
-            -4 => return Err("Already on."),
-            -9 => return Err("Invalid address."),
-            _ => return Err("psci_call: ret != 0"),
-        }
-    }
+    wake(core, boot.0.get() as u64)?;
 
     let freq = read_sysreg!("CNTFRQ_EL0");
     let deadline = read_sysreg!("CNTVCT_EL0") + freq;
@@ -162,8 +181,6 @@ fn start_core(core: usize) -> Result<(), &'static str> {
 /// Start core 1 (required) and then cores 2 and 3 if the machine has them
 /// (QEMU `-smp 4`). Returns how many cores are online, core 0 included.
 pub fn start_secondaries() -> Result<usize, &'static str> {
-    #[cfg(feature = "pi4")]
-    return Err("spin table not implemented yet");
     start_core(1)?;
     let mut online = 2;
     while online < MAX_CORES && start_core(online).is_ok() {
