@@ -43,7 +43,7 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) {
                 frame.elr,
                 frame.esr & 0x3F
             );
-        },
+        }
         _ => {
             println!("Unexpected exception EC={:#x} ESR={:#x}", ec, frame.esr);
         }

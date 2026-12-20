@@ -34,13 +34,15 @@ pub(super) static L1_TABLE: PageTable = PageTable::new();
 pub(super) static L2_TABLE: PageTable = PageTable::new();
 pub(super) static L3_TABLE: PageTable = PageTable::new();
 
-
 pub(super) fn build_tables(l: &Layout) {
     assert!(
         (l.stack_el1.end as u64) <= RAM_BASE + L2_BLOCK_SIZE,
         "kernel image exceeds the first 2 MB covered by L3"
     );
-    L1_TABLE.set((DEVICE_BASE >> L1_SHIFT) as usize, block_desc(DEVICE_BASE, DEVICE));
+    L1_TABLE.set(
+        (DEVICE_BASE >> L1_SHIFT) as usize,
+        block_desc(DEVICE_BASE, DEVICE),
+    );
     L1_TABLE.set((RAM_BASE >> L1_SHIFT) as usize, table_desc(L2_TABLE.addr()));
     L2_TABLE.set(0, table_desc(L3_TABLE.addr()));
     for i in 1..(RAM_SIZE / L2_BLOCK_SIZE) as usize {
