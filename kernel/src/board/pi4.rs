@@ -14,3 +14,5 @@ pub const PAGE_SIZE: u64 = 4 * 1024; // L3 entry
 
 pub const L2_SIZE: u64 = 1024 * 1024; // 1 MB, shared by all cores
 pub const L2_WAYS: u64 = 16;
+
+pub const UART_CLOCK_HZ: u32 = 48_000_000;
