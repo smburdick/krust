@@ -7,6 +7,38 @@
 .global _stack_el1_bottom
 
 _start:
+    // ---- Drop from EL2 to EL1 if we started at EL2 (Raspberry Pi) ----
+    // QEMU virt starts at EL1 and skips all of this.
+    mrs     x0, CurrentEL
+    lsr     x0, x0, #2              // the level is in bits 3:2
+    cmp     x0, #2
+    b.ne    el1_entry               // already at EL1: nothing to do
+
+    // EL1 runs in AArch64 (HCR_EL2.RW). No other EL2 traps or stage-2 translation.
+    mov     x0, #(1 << 31)
+    msr     HCR_EL2, x0
+
+    // Let EL1 read the counter and use the timer, instead of trapping to EL2.
+    mov     x0, #0b11               // EL1PCTEN | EL1PCEN
+    msr     CNTHCTL_EL2, x0
+
+    // Virtual counter = physical counter. krust times everything with
+    // CNTVCT_EL0, which is the physical count minus this offset.
+    msr     CNTVOFF_EL2, xzr
+
+    // A known SCTLR_EL1: reserved-as-one bits set, MMU and caches off,
+    // little-endian. Nothing initializes EL1's registers on the Pi.
+    ldr     x0, =0x30D00800
+    msr     SCTLR_EL1, x0
+
+    // "Return" into EL1h (EL1 with its own stack pointer), DAIF masked.
+    mov     x0, #0x3C5
+    msr     SPSR_EL2, x0
+    adr     x0, el1_entry
+    msr     ELR_EL2, x0
+    eret
+
+el1_entry:
     // Clear BSS
     ldr x0, =__bss_start
     ldr x1, =__bss_end

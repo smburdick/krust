@@ -43,7 +43,7 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) {
                 frame.elr,
                 frame.esr & 0x3F
             );
-        }
+        },
         _ => {
             println!("Unexpected exception EC={:#x} ESR={:#x}", ec, frame.esr);
         }
@@ -65,7 +65,7 @@ pub extern "C" fn irq_handler_rs(_frame: &mut ExceptionFrame) {
     if id == TIMER_IRQ {
         start_timer(timer_frequency()); // once a second, whatever the counter's rate
         GLOBAL_TICK_CTR.fetch_add(1, Ordering::Relaxed);
-    } else if id == 33 {
+    } else if id == crate::board::UART0_IRQ {
         unsafe {
             while let Some(b) = try_read_byte() {
                 RX.push(b);

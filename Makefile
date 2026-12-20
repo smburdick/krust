@@ -28,6 +28,11 @@ qemu: all
     -monitor tcp:127.0.0.1:4444,server,nowait \
     -kernel bin/kernel.elf
 
+pi4:
+	$(MAKE) BOARD=pi4 all
+	aarch64-elf-objcopy -O binary bin/kernel.elf bin/kernel8.img
+	qemu-system-aarch64 -M raspi4b -kernel bin/kernel8.img -serial stdio -display none
+
 clean:
 	rm -f *.o *.elf *.map *.dtb *.dts *.a
 	rm -rf bin/

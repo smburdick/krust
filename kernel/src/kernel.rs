@@ -62,8 +62,11 @@ pub extern "C" fn kernel_main() {
     unmask_irq();
     println!("Enabled interrupts.");
 
-    let (major, minor) = crate::smp::psci_version();
-    println!("SMP: using PSCI version {}.{}", major, minor);
+    #[cfg(not(feature = "pi4"))]
+    {
+        let (major, minor) = crate::smp::psci_version();
+        println!("SMP: using PSCI version {}.{}", major, minor);
+    }
 
     println!();
     banner::print_banner(version);

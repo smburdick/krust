@@ -162,6 +162,8 @@ fn start_core(core: usize) -> Result<(), &'static str> {
 /// Start core 1 (required) and then cores 2 and 3 if the machine has them
 /// (QEMU `-smp 4`). Returns how many cores are online, core 0 included.
 pub fn start_secondaries() -> Result<usize, &'static str> {
+    #[cfg(feature = "pi4")]
+    return Err("spin table not implemented yet");
     start_core(1)?;
     let mut online = 2;
     while online < MAX_CORES && start_core(online).is_ok() {
