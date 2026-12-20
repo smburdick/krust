@@ -1,7 +1,7 @@
 use crate::exception::*;
 use crate::jobs::{collect, submit, Job, JobKind, JobResult};
 use crate::mmu::*;
-use crate::pmm::{PMM, color_of};
+use crate::pmm::{color_of, PMM};
 use crate::probe::{probe_read_u32, probe_write_u32};
 use crate::qec;
 use crate::read_sysreg;
@@ -125,8 +125,12 @@ impl Shell {
                         let write: Result<Translation, u8> = translate(addr as u64, Access::Write);
                         let report = |label: &str, res: Result<Translation, u8>| match res {
                             Ok(tr) => println!(
-                                "{:<5}: PA {:#010x}  attr {:#04x}  sh {:#04b}",
-                                label, tr.pa, tr.attr, tr.sh
+                                "{:<5}: PA {:#010x}  attr {:#04x}  sh {:#04b}  color {}",
+                                label,
+                                tr.pa,
+                                tr.attr,
+                                tr.sh,
+                                color_of(tr.pa)
                             ),
                             Err(status) => println!("{:<5}: fault {:#04x}", label, status),
                         };
@@ -171,7 +175,9 @@ impl Shell {
                 // calloc <mask>: allocate one page, print its address and color
                 match tokens.next().and_then(parse_hex) {
                     Some(mask) => match PMM.alloc_page_colored(mask as u32) {
-                        Some(addr) => println!("page {:#010x}, color {}", addr, color_of(addr as u64)),
+                        Some(addr) => {
+                            println!("page {:#010x}, color {}", addr, color_of(addr as u64))
+                        }
                         None => println!("Failed."),
                     },
                     _ => println!("usage: calloc <mask>"),

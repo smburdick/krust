@@ -63,6 +63,20 @@ impl<const V: usize, const E: usize> Workspace<V, E> {
         }
     }
 
+    /// Initialize a workspace in place at `p`, without building it on the
+    /// stack (see `Scratch::init_at`).
+    ///
+    /// # Safety
+    /// `p` must be valid for writes of `size_of::<Self>()` bytes and suitably
+    /// aligned.
+    pub(crate) unsafe fn init_at(p: *mut Self) {
+        // Every field is a plain array of integers, bools or structs of them,
+        // all valid as zero bytes, except `clean`: Rust doesn't promise what
+        // bytes `None` is stored as, so write it properly.
+        core::ptr::write_bytes(p, 0, 1);
+        core::ptr::addr_of_mut!((*p).clean).write(None);
+    }
+
     /// Make the arrays clean for a graph of this shape, from any state.
     /// O(V + E); `decode` only needs it when the graph changes.
     fn reset(&mut self, (nv, nc, ne): (usize, usize, usize)) {

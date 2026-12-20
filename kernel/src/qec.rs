@@ -107,8 +107,23 @@ pub fn consume(
 /// whichever decoder core takes each one.
 pub static POOL: Pool<64> = Pool::new();
 
-/// Working memory of the decoder cores 1, 2 and 3 in an `mstream` run.
+/// Working memory of the decoder cores 1, 2 and 3 in an `mstream` run,
+/// used only for a core whose arena couldn't be mapped at boot.
 static WORKER_SCRATCH: [SpinLock<Scratch>; 3] = [const { SpinLock::new(Scratch::new()) }; 3];
+
+/// Where each decoder core's Scratch lives in its cache-colored arena
+/// (virtual address), set at boot by `use_arena`; 0 = no arena.
+static ARENA_SCRATCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Put decoder core `core`'s (1..=3) mstream Scratch at `va`, the start of
+/// its arena, which must be at least `size_of::<Scratch>()` bytes. Call once
+/// per core, at boot, before the secondary cores start.
+pub fn use_arena(core: usize, va: u64) {
+    // Safety: the arena is mapped, page-aligned, big enough (checked by the
+    // caller) and used by nothing else; only core `core` touches it later.
+    unsafe { Scratch::init_at(va as *mut Scratch) };
+    ARENA_SCRATCH[core - 1].store(va, Ordering::Release);
+}
 
 /// The `mstream` run cores 2 and 3 should join: core 0 fills it in and
 /// bumps `generation`; each idle core sees the new generation and, if the
@@ -132,12 +147,23 @@ static RUN: Run = Run {
 /// The decoder side of an `mstream` run on `core` (1..=3): decode shots
 /// from POOL until core 0 says stop. Returns the shots this core decoded.
 pub fn pool_decode(core: usize, code: Code, d: usize) -> u64 {
-    let mut scratch = WORKER_SCRATCH[core - 1].lock();
+    let va = ARENA_SCRATCH[core - 1].load(Ordering::Acquire);
+    if va != 0 {
+        // Safety: only core `core` ever uses its arena, and a core runs one
+        // pool_decode at a time, so this is the only reference to it.
+        let scratch = unsafe { &mut *(va as *mut Scratch) };
+        decode_shots(core, code, d, scratch)
+    } else {
+        decode_shots(core, code, d, &mut WORKER_SCRATCH[core - 1].lock())
+    }
+}
+
+fn decode_shots(core: usize, code: Code, d: usize, scratch: &mut Scratch) -> u64 {
     pool::decode_worker(
         code,
         d,
         core - 1,
-        &mut scratch,
+        scratch,
         &POOL,
         crate::timer::now,
         core::hint::spin_loop,

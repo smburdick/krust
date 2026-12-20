@@ -22,6 +22,11 @@ pub(crate) const VERTEX_WORDS: usize = MAX_VERTICES.div_ceil(64);
 /// All memory one run needs (~76 KB): the graph, the decoder's workspace
 /// and the per-shot buffers. Too big for krust's 16 KB stacks, so the
 /// caller provides it: krust keeps one in a static, the bench on the heap.
+///
+/// `Scratch::init_at` relies on every field (here and in `Workspace`) being
+/// valid as zero bytes, except the ones it writes explicitly. A new field
+/// whose starting value isn't zero bytes (an Option, an enum, a non-zero
+/// sentinel) needs its own line there.
 pub struct Scratch {
     pub(crate) edges: [[u32; 2]; MAX_QUBITS],
     pub(crate) logical: [u32; 32],
@@ -47,6 +52,22 @@ impl Scratch {
             correction: [0; QUBIT_WORDS],
             defects: [0; MAX_VERTICES],
         }
+    }
+}
+
+impl Scratch {
+    /// Initialize a `Scratch` in place at `p`, equal to `Scratch::new()`,
+    /// without building it on the stack first (it's far bigger than krust's
+    /// 16 KB stacks). krust uses this to put each decoder core's scratch in
+    /// its cache-colored arena.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes of `size_of::<Scratch>()` bytes, suitably
+    /// aligned, and not used by anything else for the returned lifetime.
+    pub unsafe fn init_at<'a>(p: *mut Scratch) -> &'a mut Scratch {
+        core::ptr::write_bytes(p, 0, 1);
+        Workspace::init_at(core::ptr::addr_of_mut!((*p).ws));
+        &mut *p
     }
 }
 
@@ -240,6 +261,35 @@ mod tests {
         let (fails, h) = run_simple(Code::Surface, 5, 80_000, 100_000, 1);
         assert_eq!(fails, 9874);
         assert_eq!(h.count(), 100_000);
+    }
+
+    /// A Scratch initialized in place behaves exactly like Scratch::new().
+    #[test]
+    fn init_at_matches_new() {
+        let layout = std::alloc::Layout::new::<Scratch>();
+        // Fill the memory with garbage first, so init_at has to do its job.
+        let p = unsafe { std::alloc::alloc(layout) } as *mut Scratch;
+        assert!(!p.is_null());
+        unsafe { core::ptr::write_bytes(p as *mut u8, 0xA5, layout.size()) };
+        let s = unsafe { Scratch::init_at(p) };
+        let mut h = Histogram::new();
+        let mut t = 0u64;
+        let fails = run(
+            Code::Surface,
+            5,
+            80_000,
+            20_000,
+            1,
+            DEFAULT_WARMUP,
+            s,
+            &mut h,
+            || {
+                t += 1;
+                t
+            },
+        );
+        assert_eq!(fails, run_simple(Code::Surface, 5, 80_000, 20_000, 1).0);
+        unsafe { std::alloc::dealloc(p as *mut u8, layout) };
     }
 
     /// Warm-up shots are invisible in the results: any amount of warm-up

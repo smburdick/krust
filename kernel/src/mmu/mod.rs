@@ -1,5 +1,7 @@
+mod arena;
 mod descriptor;
 mod table;
+pub use arena::map_arena;
 
 use crate::read_sysreg;
 use core::arch::asm;

@@ -29,7 +29,6 @@ mod utils;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() {
-
     mmu::init();
     println!("MMU initialized.");
     let st = mmu::read_state();
@@ -40,6 +39,17 @@ pub extern "C" fn kernel_main() {
 
     pmm::PMM.init(&layout::layout());
     println!("PMM initialized.");
+
+    let pages = core::mem::size_of::<decoder::sim::Scratch>().div_ceil(4096);
+    for (core, colors) in [(1, 0x00F0), (2, 0x0F00), (3, 0xF000)] {
+        match mmu::map_arena(core, colors, pages) {
+            Some(va) => {
+                qec::use_arena(core, va);
+                println!("arena: core {} at {:#x}, {} pages", core, va, pages);
+            }
+            None => println!("arena: core {} failed (out of colored pages)", core),
+        }
+    }
 
     match smp::start_secondaries() {
         Ok(2) => println!("SMP: core 1 online"),
