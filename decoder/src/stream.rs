@@ -33,7 +33,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
-use crate::sim::{graph, sample, warmup_seed, Code, Scratch, MAX_VERTICES};
+use crate::sim::{graph, sample, warmup_seed, Code, Scratch};
+
+/// Most defects (fired checks) one shot can carry. A shot needs room for
+/// its defects, not for every vertex of the graph: at realistic error rates
+/// they are a small fraction. A shot with more stops the run (see
+/// `crate::defects`).
+pub const MAX_DEFECTS: usize = 1024;
 use crate::{decode, defects, words};
 
 /// One syndrome in flight.
@@ -51,7 +57,7 @@ pub struct Shot {
     pub logical_parity: bool,
     pub n_defects: u32,
     /// The fired checks, `defects[..n_defects]`, in increasing order.
-    pub defects: [u32; MAX_VERTICES],
+    pub defects: [u32; MAX_DEFECTS],
 }
 
 impl Shot {
@@ -61,7 +67,7 @@ impl Shot {
         warmup: false,
         logical_parity: false,
         n_defects: 0,
-        defects: [0; MAX_VERTICES],
+        defects: [0; MAX_DEFECTS],
     };
 }
 
@@ -323,7 +329,7 @@ mod tests {
             (Code::Surface, 13, 50_000, 5_000, 100),
         ] {
             let want = {
-                let mut s = Box::new(Scratch::new());
+                let mut s = Scratch::boxed();
                 let mut h = Histogram::new();
                 let mut t = 0;
                 crate::sim::run(code, d, p, n, 7, 100, &mut s, &mut h, || {
@@ -335,12 +341,12 @@ mod tests {
             let t0 = Instant::now();
             let ch2 = ch.clone();
             let consumer = std::thread::spawn(move || {
-                let mut s = Box::new(Scratch::new());
+                let mut s = Scratch::boxed();
                 let (mut lat, mut dec) = (Box::new(Histogram::new()), Box::new(Histogram::new()));
                 let fails = consume(code, d, n, 100, &mut s, &ch2, &mut lat, &mut dec, ticks(t0));
                 (fails, lat.count(), dec.count(), lat.max().unwrap())
             });
-            let mut s = Box::new(Scratch::new());
+            let mut s = Scratch::boxed();
             let rep = produce(code, d, p, n, 7, 100, period, &mut s, &ch, ticks(t0));
             let (fails, nl, nd, lat_max) = consumer.join().unwrap();
             assert_eq!(fails, want, "{code:?} d={d}");

@@ -11,9 +11,11 @@ use crate::hist::Histogram;
 use crate::rng::XorShift64;
 use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 
-/// Largest graph: 1024 qubits (edges). Covers the repetition code up to
-/// d = 1024 and the rotated surface code up to d = 31 (961 qubits).
-pub const MAX_QUBITS: usize = 1024;
+/// Largest graph: 16384 edges (one per fault mechanism; in code-capacity
+/// graphs, one per qubit). Covers the repetition code up to d = 16384, the
+/// rotated surface code up to d = 127, and space-time windows such as
+/// d = 13 circuit-level noise over 26 rounds.
+pub const MAX_QUBITS: usize = 16384;
 /// Vertices: the repetition code has d + 1, the surface code (d^2 + 3) / 2.
 pub const MAX_VERTICES: usize = MAX_QUBITS + 2;
 pub(crate) const QUBIT_WORDS: usize = MAX_QUBITS.div_ceil(64);
@@ -71,6 +73,26 @@ impl Scratch {
     }
 }
 
+#[cfg(test)]
+impl Scratch {
+    /// A `Scratch` on the heap, built in place, for the tests (the bench has
+    /// its own copy). `Box::new(Scratch::new())` may build it on the stack
+    /// first, and at over a megabyte that overflows a test thread's stack.
+    pub(crate) fn boxed() -> std::boxed::Box<Scratch> {
+        let layout = std::alloc::Layout::new::<Scratch>();
+        // Safety: freshly allocated memory of Scratch's size and alignment,
+        // initialized by init_at before the Box takes ownership of it.
+        unsafe {
+            let p = std::alloc::alloc(layout) as *mut Scratch;
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Scratch::init_at(p);
+            std::boxed::Box::from_raw(p)
+        }
+    }
+}
+
 impl Default for Scratch {
     fn default() -> Self {
         Self::new()
@@ -111,10 +133,7 @@ impl Code {
 
     /// The largest supported distance (for usage messages).
     pub fn max_d(self) -> usize {
-        match self {
-            Code::Repetition => MAX_QUBITS,
-            Code::Surface => 31,
-        }
+        (2..=MAX_QUBITS).rev().find(|&d| self.valid(d)).unwrap_or(0)
     }
 }
 
@@ -242,7 +261,7 @@ mod tests {
     use super::*;
 
     fn run_simple(code: Code, d: usize, p: u64, n: u64, seed: u64) -> (u64, Histogram) {
-        let mut s = Box::new(Scratch::new());
+        let mut s = Scratch::boxed();
         let mut h = Histogram::new();
         let mut t = 0u64;
         let fails = run(code, d, p, n, seed, DEFAULT_WARMUP, &mut s, &mut h, || {
@@ -298,7 +317,7 @@ mod tests {
     #[test]
     fn warmup_does_not_change_results() {
         for warmup in [0, 1, 1000] {
-            let mut s = Box::new(Scratch::new());
+            let mut s = Scratch::boxed();
             let mut h = Histogram::new();
             let mut t = 0u64;
             let fails = run(
@@ -339,8 +358,9 @@ mod tests {
         assert_eq!(Code::parse("rep"), Some(Code::Repetition));
         assert_eq!(Code::parse("surf"), Some(Code::Surface));
         assert_eq!(Code::parse("toric"), None);
-        assert!(Code::Repetition.valid(1024) && !Code::Repetition.valid(1025));
-        assert!(Code::Surface.valid(31) && !Code::Surface.valid(33) && !Code::Surface.valid(4));
-        assert!(Code::Surface.valid(Code::Surface.max_d()));
+        assert!(Code::Repetition.valid(16384) && !Code::Repetition.valid(16385));
+        assert!(Code::Surface.valid(127) && !Code::Surface.valid(129) && !Code::Surface.valid(4));
+        assert_eq!(Code::Repetition.max_d(), 16384);
+        assert_eq!(Code::Surface.max_d(), 127);
     }
 }

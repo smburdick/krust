@@ -138,6 +138,23 @@ mod clock {
     }
 }
 
+/// A decoder `Scratch` on the heap, built in place. `Box::new(Scratch::new())`
+/// may build it on the stack first, and at over a megabyte that overflows a
+/// thread's stack.
+fn boxed_scratch() -> Box<Scratch> {
+    let layout = std::alloc::Layout::new::<Scratch>();
+    // Safety: freshly allocated memory of Scratch's size and alignment,
+    // initialized by init_at before the Box takes ownership of it.
+    unsafe {
+        let p = std::alloc::alloc(layout) as *mut Scratch;
+        if p.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Scratch::init_at(p);
+        Box::from_raw(p)
+    }
+}
+
 fn main() {
     let pid1 = sys::is_pid1();
     if pid1 {
@@ -211,7 +228,7 @@ fn run(o: &Opts) {
     let cs_before = sys::context_switches();
     let cpu_before = sys::current_cpu();
 
-    let mut scratch = Box::new(Scratch::new());
+    let mut scratch = boxed_scratch();
     let mut hist = Box::new(Histogram::new());
     let fails = sim::run(
         o.code,
@@ -304,7 +321,7 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
                         notes.push(format!("SCHED_FIFO FAILED ({e})"));
                     }
                 }
-                let mut scratch = Box::new(Scratch::new());
+                let mut scratch = boxed_scratch();
                 ready.wait();
                 let before = sys::current_cpu();
                 let count = pool::decode_worker(
@@ -321,7 +338,7 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
         })
         .collect();
 
-    let mut scratch = Box::new(Scratch::new());
+    let mut scratch = boxed_scratch();
     let (mut lat, mut dec, mut dt) = (
         Box::new(Histogram::new()),
         Box::new(Histogram::new()),

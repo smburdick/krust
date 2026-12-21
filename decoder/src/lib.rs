@@ -192,6 +192,7 @@ pub fn defects(syndrome: &[u64], n: usize, out: &mut [u32]) -> usize {
     let mut k = 0;
     for i in 0..n {
         if get(syndrome, i) {
+            assert!(k < out.len(), "more than {} defects in one shot", out.len());
             out[k] = i as u32;
             k += 1;
         }

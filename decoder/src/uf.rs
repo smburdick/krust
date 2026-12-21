@@ -31,7 +31,7 @@ fn at_mut<T>(s: &mut [T], i: usize) -> &mut T {
 /// defects, and afterwards puts back exactly those (see `decode`), so its
 /// cost follows the number of defects rather than the size of the graph.
 /// `decode` handles graphs of up to 64 * MAX_VERTEX_WORDS vertices.
-const MAX_VERTEX_WORDS: usize = 32;
+const MAX_VERTEX_WORDS: usize = crate::sim::MAX_VERTICES.div_ceil(64);
 
 pub struct Workspace<const V: usize, const E: usize> {
     nodes: [Node; V],

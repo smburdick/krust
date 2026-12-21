@@ -361,7 +361,7 @@ mod tests {
             (Code::Repetition, 9, 100_000, 10_000, 0, 3),
         ] {
             let want = {
-                let mut s = Box::new(Scratch::new());
+                let mut s = Scratch::boxed();
                 let mut h = Histogram::new();
                 let mut t = 0;
                 crate::sim::run(code, d, p, n, 7, 100, &mut s, &mut h, || {
@@ -376,12 +376,12 @@ mod tests {
                 .map(|w| {
                     let pool = pool.clone();
                     std::thread::spawn(move || {
-                        let mut s = Box::new(Scratch::new());
+                        let mut s = Scratch::boxed();
                         decode_worker(code, d, w, &mut s, &pool, ticks(t0), std::hint::spin_loop)
                     })
                 })
                 .collect();
-            let mut s = Box::new(Scratch::new());
+            let mut s = Scratch::boxed();
             let (mut lat, mut dec, mut dt) = (
                 Box::new(Histogram::new()),
                 Box::new(Histogram::new()),
@@ -438,7 +438,7 @@ mod tests {
             pool.prepare(); // the first run left `stop` set
             let p2 = pool.clone();
             let h = std::thread::spawn(move || {
-                let mut s = Box::new(Scratch::new());
+                let mut s = Scratch::boxed();
                 decode_worker(
                     Code::Surface,
                     5,
@@ -449,7 +449,7 @@ mod tests {
                     std::hint::spin_loop,
                 )
             });
-            let mut s = Box::new(Scratch::new());
+            let mut s = Scratch::boxed();
             let (mut a, mut b, mut c) = (Histogram::new(), Histogram::new(), Histogram::new());
             let times = Times {
                 latency: &mut a,
@@ -470,7 +470,7 @@ mod tests {
                 ticks(t0),
             );
             assert_eq!(h.join().unwrap(), 1010);
-            let mut s = Box::new(Scratch::new());
+            let mut s = Scratch::boxed();
             let mut t = 0;
             let want = crate::sim::run(
                 Code::Surface,
