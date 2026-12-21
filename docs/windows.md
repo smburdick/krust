@@ -10,6 +10,42 @@ on is done: the lock-free queue (`decoder/src/queue.rs`), the shot pool
 with in-order release (`decoder/src/pool.rs`), and `mstream` / `bench
 --stream`, which run it on krust and Linux.
 
+## Revision (Dec 21): detector error models from Stim
+
+Decided: phase 1 builds the space-time graph from a Stim **detector error
+model** (DEM) instead of a hand-written phenomenological builder. One path
+covers every noise model Stim can describe, and the paper can decode the
+same circuits as Google 2025 and Astra & Li 2026.
+
+* **Export (host, Python + Stim, on the Mac).** `tools/dem_export.py`
+  generates `surface_code:rotated_memory_z` for a given d, rounds and noise,
+  takes `detector_error_model(decompose_errors=True)`, flattens it, and
+  writes a small text file krust's tools can read without Stim:
+  * `D <t>` per detector: its round (the last detector coordinate);
+  * `E <u> <v> <p> <obs>` per graph edge (v = `B` for the boundary;
+    parallel edges merged, probabilities combined; obs = 1 if it flips the
+    logical observable);
+  * `M <p> <e1> [<e2> ...]` per error mechanism: the edges it flips
+    together (a decomposed hyperedge flips several).
+* **Load (Rust).** The bench reads the file; krust embeds a converted copy
+  at build time (`include_bytes!`). It becomes a `DecodingGraph`: detectors
+  are checks, one boundary vertex, logical = the obs edges.
+* **Sample (Rust, no Stim needed).** Each mechanism fires independently
+  with its probability and flips its edges; detection events and the true
+  logical parity follow. Same seeded RNG scheme as now, so krust, Linux and
+  FreeRTOS decode identical shots.
+* **Phenomenological noise is a special case:** generate with only
+  `before_round_data_depolarization` and `before_measure_flip_probability`
+  set. Its threshold (about 2.6%, Delfosse & Nickerson) is the first check.
+* **Correctness check:** decode the same DEMs with PyMatching on the Mac
+  and compare logical error rates. Union-find, unweighted for now, should
+  be slightly worse, never better, and cross at a lower threshold.
+
+Phase 0 (make room) is unchanged and comes first. Phase 1's
+`DecodingGraph::space_time` and hand-written sampling are replaced by the
+three steps above; phases 2–5 work on the loaded graph unchanged, with
+windows cut by detector round.
+
 ## Why this is needed
 
 Today each shot is one perfect measurement of every check, decoded on its
@@ -214,9 +250,9 @@ Measurements, per committed region, from when its last round was due:
 
 ## Decisions to make
 
-* Phenomenological noise first, or go straight to DEMs? Phenomenological is
-  simpler to verify, and the threshold is published; DEMs are the
-  realistic target.
+* ~~Phenomenological noise first, or go straight to DEMs?~~ Decided Dec 21:
+  DEMs, with phenomenological noise as a Stim-generated special case (see
+  the revision at the top).
 * Raise the limits, or make them const generics? Generics keep
   code-capacity runs lean but complicate `qecbench`'s C interface.
 * Window sizes: *c* = *b* = *d* is standard; worth one plot of the failure
