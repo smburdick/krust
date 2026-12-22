@@ -1,9 +1,10 @@
 use crate::board::{UART_BASE, UART_CLOCK_HZ};
-use crate::ringbuf::RingBuffer;
 use crate::sync::SpinLock;
 use core::fmt::{self, Write};
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
+use kcore::ringbuf::RingBuffer;
+use kcore::uart::baud_divisors;
 
 const UART_DR: *mut u32 = UART_BASE as *mut u32; // data reg
 const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32; // flag reg
@@ -22,16 +23,6 @@ const CR_ENABLE: u32 = (1 << 9) | (1 << 8) | 1; // RX on, TX on, UART on (0x301)
 const ICR_ALL: u32 = 0x7FF; // clear every interrupt
 
 const BAUD: u32 = 115_200;
-
-/// PL011 divisors for `baud` from a `clock` Hz UART clock:
-/// clock / (16 * baud), as (integer part, fraction in 64ths), rounded.
-/// Pi 4 (48 MHz, 115200 baud): (26, 3).
-const fn baud_divisors(clock: u32, baud: u32) -> (u32, u32) {
-    let div64 = (4 * clock as u64 + baud as u64 / 2) / baud as u64;
-    ((div64 >> 6) as u32, (div64 & 63) as u32)
-}
-const _: () = assert!(baud_divisors(48_000_000, 115_200).0 == 26);
-const _: () = assert!(baud_divisors(48_000_000, 115_200).1 == 3);
 
 const UARTIMSC: *mut u32 = (UART_BASE + 0x38) as *mut u32;
 const RXIM: u32 = 1 << 4; // RX FIFO reached its trigger level
@@ -62,6 +53,13 @@ fn write_byte_raw(byte: u8) {
 fn write_str_raw(message: &str) {
     for byte in message.bytes() {
         write_byte_raw(byte);
+    }
+}
+
+/// Wait until everything written has left the wire.
+pub fn flush() {
+    while unsafe { read_volatile(UART_FR) } & UART_FR_BUSY != 0 {
+        spin_loop();
     }
 }
 

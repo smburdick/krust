@@ -644,3 +644,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = write!(b, "qecbench: {info}");
     unsafe { qecbench_panic(b.b.as_ptr().cast(), b.n) }
 }
+
+// TODO(test, P2): nothing tests this library: `test = false`, and CI only runs
+// clippy on it. A small C or Rust program that links it could check that
+// qecbench_run gives the golden counts; that every error code comes back when
+// it should; that the codes match qecbench.h; and that qecbench_report prints
+// what krust's `decode` prints, which is copied by hand in three places.

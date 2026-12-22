@@ -1,11 +1,10 @@
 mod arena;
-mod descriptor;
 mod table;
 pub use arena::map_arena;
 
 use crate::read_sysreg;
 use core::arch::asm;
-use descriptor::{ADDR_MASK, MT_DEVICE, MT_NORMAL};
+use kcore::paging::{ADDR_MASK, MT_DEVICE, MT_NORMAL};
 use table::{build_tables, L1_TABLE};
 
 const MAIR_DEVICE_NGNRNE: u64 = 0x0;

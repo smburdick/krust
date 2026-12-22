@@ -4,6 +4,8 @@ pub const GICD_BASE: usize = 0xFF84_1000; // GIC-400 distributor
 pub const GICC_BASE: usize = 0xFF84_2000; // GIC-400 CPU interface CPU interface
 pub const GICR_BASE: usize = 0; // Unused on Pi4.
 
+pub const PM_BASE: usize = 0xFE10_0000; // power manager: watchdog and reset
+
 pub const DEVICE_BASE: u64 = 0xC000_0000; // fourth GB: flash, GIC, UART
 pub const RAM_BASE: u64 = 0x0;
 pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // 128 MB

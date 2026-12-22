@@ -200,4 +200,9 @@ mod tests {
             }
         }
     }
+
+    // TODO(test, P2): extend corrects_up_to_half_distance to d = 7 (19,649 error
+    // patterns of weight 3 or less, still quick), and check the same guarantee
+    // for the repetition code, where nothing does. bench/examples/lowweight.rs
+    // goes further, but only when someone remembers to run it.
 }

@@ -53,6 +53,24 @@ Cortex-A57, 2 CPUs. That's as close as emulation gets to "same chip,
 different OS": the bench is `/init` in a tiny initramfs, so nothing else runs
 in user space, and it powers the VM off when it finishes.
 
+## Batches on the Raspberry Pi
+
+`bench/batch.py` runs the streaming experiments on the Pi 4 unattended: krust
+and Linux, several boots of each in random order, every histogram saved.
+
+```sh
+python3 bench/batch.py check                      # is everything set up?
+python3 bench/batch.py run results/pi4/first      # krust, stock, tuned; 1M shots, 5 boots
+python3 bench/batch.py summary results/pi4/first  # a table, any time
+```
+
+It drives Linux over SSH and krust over the serial line, starting each through
+`tryboot.txt`, so the Pi's own `config.txt` and `cmdline.txt` stay as they are
+and a power cycle always brings its usual Linux back. If it stops, the same
+command continues. `python3 bench/batch.py run --help` lists the options;
+`LINUX` at the top of the script is the list of Linux setups. Keep the Mac
+plugged in with its lid open. `bench/test_batch.py` tests it without a Pi.
+
 ## Warm-up
 
 Both krust and the bench run 1000 untimed shots before the timed ones

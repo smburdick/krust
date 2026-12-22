@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "decoder", "bench", "qecbench"]
+members = ["kernel", "kcore", "decoder", "bench", "qecbench"]
 # Plain `cargo build` / `cargo test` skip the kernel (it only builds for the
 # bare-metal target, via the Makefile) and qecbench (the decoder as a C
 # library, built by bench/freertos/run.sh and bench/nuttx/run.sh).
-default-members = ["decoder", "bench"]
+default-members = ["kcore", "decoder", "bench"]
 
 # Profiles live here, so the decoder is compiled IDENTICALLY for krust and Linux.
 [profile.dev]

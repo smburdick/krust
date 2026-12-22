@@ -73,6 +73,10 @@ def components(targets):
     return comps
 
 
+# TODO(test, P2): convert() and write() on a few hand-written DEMs (Stim can
+# parse them from text): repeated edges merge with the right combined
+# probability, a one-detector error goes to the boundary, a decomposed error
+# keeps all its pieces, and an undecomposed one is refused.
 def convert(dem):
     """Graph edges and mechanisms from a flattened DEM."""
     n = dem.num_detectors

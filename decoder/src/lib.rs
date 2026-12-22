@@ -11,6 +11,7 @@ pub mod sim;
 pub mod stream;
 mod surface;
 mod uf;
+pub mod window;
 
 pub use uf::{decode, Workspace};
 
@@ -205,3 +206,10 @@ pub fn defects(syndrome: &[u64], n: usize, out: &mut [u32]) -> usize {
 pub fn flip(b: &mut [u64], i: usize) {
     b[i / 64] ^= 1 << (i % 64);
 }
+
+// TODO(test, P3): the helpers above have no tests of their own:
+// - get, flip and words at the edges of a word (bits 0, 63 and 64);
+// - defects ignores set bits at or above n, and panics rather than writing
+//   past the end when `out` is full;
+// - logical_flipped(e, c) == (logical_parity(e) != logical_parity(c)) for
+//   random e and c: streaming relies on the two agreeing.

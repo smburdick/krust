@@ -489,4 +489,14 @@ mod tests {
             assert_eq!(fails, want);
         }
     }
+
+    // TODO(test, P1): check in-order release with times chosen by hand. If shot 0
+    // finishes at 100 and shot 1 at 40, shot 1's `decoded` runs to 40 but its
+    // `latency` to 100, because it had to wait its turn. That rule is the main
+    // result of every mstream run, and today only `lat.min() >= dec.min()` checks
+    // it. (Pull `release` out of `produce`, so a test can call it directly.)
+    //
+    // TODO(test, P2): decide what should happen if a decoder core dies in the
+    // middle of a run. Today the producer waits for its shot forever, with no
+    // message.
 }

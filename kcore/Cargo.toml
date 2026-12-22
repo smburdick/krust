@@ -1,0 +1,12 @@
+[package]
+name = "kcore"
+version = "0.1.0"
+edition = "2021"
+
+# The parts of krust that are plain logic: no assembly, no device registers,
+# no statics. The kernel links this crate, and `cargo test -p kcore` runs its
+# tests on the Mac and in CI, which the kernel itself can't do (it only builds
+# for bare metal). See src/lib.rs.
+
+[dependencies]
+decoder = { path = "../decoder" }

@@ -334,4 +334,10 @@ mod tests {
         Q.push(w).unwrap();
         assert_eq!(Q.pop(), Some(w));
     }
+
+    // TODO(test, P2): run `stress` on an ARM machine in CI. x86 orders memory
+    // strongly enough to hide a missing Acquire or Release, and CI is x86, so
+    // there these tests can't catch the bug they look for. (On the Mac, which is
+    // ARM, they can.) The same goes for stream::Channel and pool::Pool. The
+    // `loom` crate goes further: it tries every ordering the memory model allows.
 }

@@ -9,10 +9,10 @@ use crate::smp;
 use crate::stats;
 use crate::stats::Print;
 use crate::timer::now;
-use crate::utils::*;
 use crate::{print, println};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
+use kcore::args::{decode_args, mstream_args, parse_hex, stream_args};
 
 const BUF_LEN: usize = 128;
 
@@ -62,6 +62,7 @@ impl Shell {
                 println!(
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
+                println!("\treboot (restart the machine; on the Pi, back into Linux)");
                 println!("\thist [latency|decoded] (last run's decode times, or stream latencies, as CSV)");
                 println!();
             }
@@ -109,6 +110,10 @@ impl Shell {
                     _ => println!("usage: poke <addr> <val>"),
                 }
             }
+            "reboot" => {
+                println!("rebooting");
+                crate::reboot::reboot();
+            }
             "mmu" => {
                 let state = read_state();
                 println!("SCTLR_EL1 = {:#018x} {}", state.sctlr, state.flags);
@@ -116,7 +121,7 @@ impl Shell {
                 println!("TTBR0_EL1 = {:#018x}", state.ttbr0);
                 println!("MAIR_EL1  = {:#018x}", state.mair);
             }
-            "layout" => crate::layout::layout().print(),
+            "layout" => crate::layout::print(),
             "at" => {
                 // translate address on demand
                 match tokens.next().and_then(parse_hex) {
@@ -316,7 +321,7 @@ impl Shell {
                             qec::Code::Repetition.max_d(),
                             qec::Code::Surface.max_d()
                         );
-                        println!("  p_ppm in 0..=1000000, n >= 1, seed != 0");
+                        println!("  p_ppm in 0..=1000000, n in 1..=4294967295, seed != 0");
                         println!(
                             "  warmup: untimed shots first (default {})",
                             decoder::sim::DEFAULT_WARMUP
@@ -369,7 +374,7 @@ impl Shell {
                 // mstream <rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]:
                 // as stream, with `cores` decoder cores (1..=3) pulling
                 // shots from a shared queue; core 0 releases them in order.
-                match mstream_args(&mut tokens) {
+                match mstream_args(&mut tokens, smp::online() - 1) {
                     Some((code, d, p, n, seed, period_ns, cores, warmup)) => {
                         run_mstream(code, d, p, n, seed, period_ns, cores, warmup)
                     }
@@ -469,49 +474,13 @@ fn wait_result_idle(ticks: u64) -> Option<JobResult> {
     }
 }
 
-/// Parse `<rep|surf> <d> <p_ppm> <n> <seed> [warmup]` for decode/decode1.
-/// None if anything is missing, extra or out of range.
-fn decode_args<'a>(
-    tokens: &mut impl Iterator<Item = &'a str>,
-) -> Option<(qec::Code, usize, u64, u64, u64, u64)> {
-    let code = qec::Code::parse(tokens.next()?)?;
-    let mut num = || tokens.next()?.parse::<u64>().ok();
-    let d = num()? as usize;
-    let (p, n, seed) = (num()?, num()?, num()?);
-    let warmup = match tokens.next() {
-        None => decoder::sim::DEFAULT_WARMUP,
-        Some(s) => s.parse::<u64>().ok()?,
-    };
-    if tokens.next().is_some() {
-        return None;
-    }
-    (code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0).then_some((code, d, p, n, seed, warmup))
-}
+// TODO(test, P3): Shell::handle_byte: a line longer than the buffer, backspace
+// on an empty line, and a line of only spaces. (The line editor could move to
+// kcore if it returned what to print instead of printing it.)
 
 const DECODE_JOB_ID: u32 = 0xDEC0;
 const STREAM_JOB_ID: u32 = 0x5743;
 const MSTREAM_JOB_ID: u32 = 0x3573;
-
-/// Parse `<rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]`.
-#[allow(clippy::type_complexity)]
-fn mstream_args<'a>(
-    tokens: &mut impl Iterator<Item = &'a str>,
-) -> Option<(qec::Code, usize, u64, u64, u64, u64, usize, u64)> {
-    let code = qec::Code::parse(tokens.next()?)?;
-    let mut num = || tokens.next()?.parse::<u64>().ok();
-    let d = num()? as usize;
-    let (p, n, seed, period_ns, cores) = (num()?, num()?, num()?, num()?, num()? as usize);
-    let warmup = match tokens.next() {
-        None => decoder::sim::DEFAULT_WARMUP,
-        Some(s) => s.parse::<u64>().ok()?,
-    };
-    if tokens.next().is_some() {
-        return None;
-    }
-    let ok = code.valid(d) && p <= 1_000_000 && n > 0 && seed != 0;
-    let ok = ok && period_ns <= 1_000_000_000 && (1..smp::online()).contains(&cores);
-    ok.then_some((code, d, p, n, seed, period_ns, cores, warmup))
-}
 
 /// An `mstream` run: cores 1..=cores decode (core 1 through the job queue,
 /// cores 2 and 3 through qec::start_workers) while this core publishes the
@@ -625,26 +594,6 @@ fn run_mstream(
     println!("ran with interrupts masked on every core");
 }
 
-/// Parse `<rep|surf> <d> <p_ppm> <n> <seed> <period_ns> [warmup]`.
-fn stream_args<'a>(
-    tokens: &mut impl Iterator<Item = &'a str>,
-) -> Option<(qec::Code, usize, u64, u64, u64, u64, u64)> {
-    let code = qec::Code::parse(tokens.next()?)?;
-    let mut num = || tokens.next()?.parse::<u64>().ok();
-    let d = num()? as usize;
-    let (p, n, seed, period_ns) = (num()?, num()?, num()?, num()?);
-    let warmup = match tokens.next() {
-        None => decoder::sim::DEFAULT_WARMUP,
-        Some(s) => s.parse::<u64>().ok()?,
-    };
-    if tokens.next().is_some() {
-        return None;
-    }
-    let ok = code.valid(d) && p <= 1_000_000 && n > 0 && n <= u32::MAX as u64;
-    let ok = ok && seed != 0 && warmup <= u32::MAX as u64 && period_ns <= 1_000_000_000;
-    ok.then_some((code, d, p, n, seed, period_ns, warmup))
-}
-
 /// A `stream` run: core 1 decodes (a Stream job) while this core publishes
 /// the syndromes, with its interrupts masked so nothing disturbs the
 /// schedule. Prints the results.
@@ -729,10 +678,7 @@ fn run_stream(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, period_ns: u
 /// Run a decode batch on core 1 and wait for it (up to 10 minutes: a big
 /// run takes a while). Returns the failure count; times are in stats::DECODE.
 fn run_on_core1(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, warmup: u64) -> Option<u64> {
-    if n > u32::MAX as u64 || warmup > u32::MAX as u64 {
-        println!("decode1: n and warmup must be below 2^32");
-        return None;
-    }
+    // decode_args made sure that n and warmup fit in a u32
     let job = Job {
         id: DECODE_JOB_ID,
         kind: JobKind::Decode {

@@ -7,6 +7,9 @@
 //!
 //! A control: add `control` at the end to allow one extra error; then some
 //! failures must appear, which shows the check can see them.
+// TODO(test, P2): run a short version of this in CI (d = 7, exhaustive to
+// weight 3), with `control` as well, to show that the check can fail.
+
 use decoder::rng::XorShift64;
 use decoder::{decode, defects, flip, words, DecodingGraph, Workspace};
 

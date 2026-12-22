@@ -998,4 +998,13 @@ mod tests {
         decode(&g, &mut ws, &[0, 2], &mut correction);
         assert_eq!(correction, [0b00110]);
     }
+
+    // TODO(test, P1): sparse_grow_matches_dense and decode_matches_full_method
+    // only see repetition and surface graphs. Run both on a DEM's graph and on a
+    // window's too. Those have things the others don't: one boundary touched by
+    // a great many edges, pairs of edges between the same two vertices, and
+    // checks with far more than 4 edges. (Let TestGraph hold a Dem as well.)
+    //
+    // TODO(test, P3): the same comparison at one large distance (surface 63,
+    // say), so `touched` spans many words.
 }

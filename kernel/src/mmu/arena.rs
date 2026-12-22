@@ -1,8 +1,8 @@
 use crate::board::{DEVICE_BASE, RAM_BASE};
-use crate::mmu::descriptor::{page_desc, table_desc, KERNEL_RW};
 use crate::mmu::table::{PageTable, L1_SHIFT, L1_TABLE};
 use crate::pmm::PMM;
 use core::arch::asm;
+use kcore::paging::{page_desc, table_desc, KERNEL_RW};
 
 const ARENA_SLOT: usize = 2; // L1 slot 2: virtual 0x8000_0000..0xBFFF_FFFF
 const ARENA_BASE: u64 = (ARENA_SLOT as u64) << L1_SHIFT;
@@ -38,3 +38,12 @@ pub fn map_arena(core: usize, colors: u32, pages: usize) -> Option<u64> {
     }
     Some(ARENA_BASE + (core as u64 - 1) * ARENA_STRIDE)
 }
+
+// TODO(test, P1): check each whole arena, page by page: translate every page
+// and confirm that its color is in that core's mask, and that no physical page
+// appears twice, within an arena or across them. The paper will say that the
+// decoder cores share no L2 cache sets; so far that was only checked with `at`
+// on a few addresses. (A shell command could do it, and smoke.py run it.)
+//
+// TODO(test, P3): with too few pages of a color, map_arena returns None and
+// mstream still works, using WORKER_SCRATCH.

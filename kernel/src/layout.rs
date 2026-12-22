@@ -1,5 +1,6 @@
 use crate::println;
 use core::ptr::addr_of;
+pub use kcore::layout::{Layout, Region};
 
 // Section boundaries defined in linker.ld (and the stack in boot.S).
 // These are addresses with nothing stored at them: never read them,
@@ -19,32 +20,6 @@ extern "C" {
     static __guard_end: u8;
     static _stack_el1_bottom: u8;
     static _stack_el1_top: u8;
-}
-
-/// A half-open address range: [start, end).
-#[derive(Clone, Copy)]
-pub struct Region {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl Region {
-    pub fn size(&self) -> usize {
-        self.end - self.start
-    }
-    pub fn contains(&self, addr: usize) -> bool {
-        self.start <= addr && addr < self.end
-    }
-}
-
-pub struct Layout {
-    pub text: Region,
-    pub rodata: Region,
-    pub data: Region,
-    pub bss: Region,
-    pub stack: Region,
-    pub guard: Region,
-    pub stack_el1: Region, // exception stack (SP_EL1)
 }
 
 // Taking the address of an extern static needed `unsafe` on older
@@ -85,25 +60,25 @@ pub fn layout() -> Layout {
     }
 }
 
-impl Layout {
-    pub fn print(&self) {
-        let rows = [
-            (".text", self.text),
-            (".rodata", self.rodata),
-            (".data", self.data),
-            (".bss", self.bss),
-            ("guard", self.guard),
-            ("stack", self.stack),
-            ("exc stk", self.stack_el1),
-        ];
-        for (name, r) in rows {
-            println!(
-                "{:<8} {:#010x} - {:#010x}  ({:#x} bytes)",
-                name,
-                r.start,
-                r.end,
-                r.size()
-            );
-        }
+/// Print every section's address range (the shell's `layout`).
+pub fn print() {
+    let l = layout();
+    let rows = [
+        (".text", l.text),
+        (".rodata", l.rodata),
+        (".data", l.data),
+        (".bss", l.bss),
+        ("guard", l.guard),
+        ("stack", l.stack),
+        ("exc stk", l.stack_el1),
+    ];
+    for (name, r) in rows {
+        println!(
+            "{:<8} {:#010x} - {:#010x}  ({:#x} bytes)",
+            name,
+            r.start,
+            r.end,
+            r.size()
+        );
     }
 }

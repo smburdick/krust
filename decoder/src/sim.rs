@@ -363,4 +363,17 @@ mod tests {
         assert_eq!(Code::Repetition.max_d(), 16384);
         assert_eq!(Code::Surface.max_d(), 127);
     }
+
+    // TODO(test, P2): the limits went up to d = 127 (surface) and d = 16384
+    // (repetition), but the tests stop at 31 and 1024. The larger ones run
+    // (tried by hand, Dec 22); pin a golden count for each, at an error rate
+    // high enough that some shots fail.
+    //
+    // TODO(test, P2): large_distances compares 0 failures with 1, so one shot
+    // decides it. Use more shots nearer the threshold, and check both sides of
+    // it: well below, d = 11 fails less often than d = 5; well above, more often.
+    //
+    // TODO(test, P2): check that `sample` flips each qubit at the rate it was
+    // asked for (say 5% over 100,000 draws, within a few standard deviations).
+    // Nothing would notice if every error rate in the paper were off by 10%.
 }

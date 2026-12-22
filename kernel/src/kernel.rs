@@ -1,3 +1,9 @@
+// The kernel has no unit tests, because it only builds for the bare-metal
+// target. Its plain logic is in the kcore crate instead, which does: see
+// kcore/src/lib.rs. What needs a running kernel is tested by kernel/smoke.py.
+//
+// Missing tests are marked: grep -rnI "TODO(test" --exclude-dir=target --exclude-dir=.venv .
+
 #![no_std]
 #![no_main]
 
@@ -18,7 +24,7 @@ mod mmu;
 mod pmm;
 mod probe;
 mod qec;
-mod ringbuf;
+mod reboot;
 mod shell;
 mod smp;
 mod stats;

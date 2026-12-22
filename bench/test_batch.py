@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Tests of bench/batch.py: python3 bench/test_batch.py
+
+There is no Pi here. `ssh` and `scp` are replaced by scripts that run
+batch.py's real shell commands against a directory laid out like the Pi's file
+system, and the serial line by a pseudo-terminal with a stand-in for krust on
+the other end. Needs nothing but Python and a Unix shell.
+"""
+import argparse
+import contextlib
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import tty
+import unittest
+
+import batch
+import plot
+
+RESULTS = os.path.join(batch.ROOT, "results")
+CMDLINE = "console=tty1 root=PARTUUID=1-02 isolcpus=domain,1-3 rcu_nocbs=1-3 nowatchdog"
+
+SSH = """#!/bin/sh
+[ -e FAKE/down ] && exit 255
+sed -E 's#(^| )/(boot|proc|sys)/#\\1FAKE/\\2/#g; s#/dev/shm#FAKE/shm#g' > FAKE/script.$$
+cd FAKE/home && HOME=FAKE/home PATH=FAKE/stubs:$PATH exec sh FAKE/script.$$
+"""
+SCP = """#!/bin/sh
+for last; do from=$to; to=$last; done
+cp "$from" "FAKE/home/${to#*:}"
+"""
+SUDO = """#!/bin/sh
+shift
+exec "$@"
+"""
+REBOOT = """#!/bin/sh
+cd FAKE/boot/firmware
+file=cmdline.txt
+if [ "$1" = '0 tryboot' ]; then
+  if grep -q kernel=krust.img tryboot.txt; then touch FAKE/down; exit; fi
+  [ -e FAKE/ignore-tryboot ] || file=$(sed -n 's/^cmdline=//p' tryboot.txt)
+fi
+echo "coherent_pool=1M $(cat $file)" > FAKE/proc/cmdline
+echo boot-$$ > FAKE/proc/sys/kernel/random/boot_id
+"""
+VCGENCMD = """#!/bin/sh
+case $1 in measure_temp) echo "temp=42.8'C";; *) echo throttled=0x0;; esac
+"""
+DMESG = """#!/bin/sh
+echo 'Booting Linux'
+echo 'Unknown kernel command line parameters "rcu_nocbs=1-3 splash", will be passed to user space.'
+"""
+# macOS doesn't always have sha256sum; the Pi does
+SHA256SUM = """#!PYTHON
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(), sys.argv[1])
+"""
+BENCH = """#!/bin/sh
+echo "$@" >> FAKE/bench-args
+exec PYTHON FAKE/bench.py "$@"
+"""
+
+
+def run_log(n, seed, period, slow, last):
+    """The part of a run's log that matters, as krust and the bench print it:
+    n - 1 shots took 30 ticks, one took `slow`."""
+    text = (f"rotated surface d=5 p=20000 ppm n={n} seed={seed} warmup=1000\n"
+            f"mstream: one syndrome every {period} ns (54 ticks), core 0 -> 2 decoder cores\n"
+            f"logical failures: {40 + seed} (2 ppm)\n")
+    for label in ("latency", "decoded", "decode"):
+        text += f"{label}: {n} samples, 0 >= 1024 ticks\n"
+        for name, t in (("p50", 30), ("p99.99", 30), ("max", slow)):
+            text += f"  {name:<6}  {t:>7} ticks   {t * 1000 // 54:>9} ns\n"
+    return text + last
+
+
+def hist_log(label, n, slow):
+    return (f"histogram {label}: {n} samples, counter 54000000 Hz\nlo_ticks,hi_ticks,count\n"
+            f"30,30,{n - 1}\n{slow},{slow},1\nend histogram\n")
+
+
+class Krust(threading.Thread):
+    """krust at the far end of the serial line, whenever the Pi is `down`."""
+
+    def __init__(self, fake):
+        super().__init__(daemon=True)
+        self.fake, self.stop, self.commands, self.hang = fake, False, [], False
+        self.fd, far = os.openpty()
+        tty.setraw(far)
+        self.path = os.ttyname(far)
+
+    def say(self, text):
+        os.write(self.fd, text.replace("\n", "\r\n").encode())
+
+    def run(self):
+        down = os.path.join(self.fake, "down")
+        while not self.stop:
+            if not os.path.exists(down):
+                time.sleep(0.01)
+                continue
+            self.say("firmware chatter\nkrust 0.1.0 (abc, release) on aarch64\n\nkrust> ")
+            line = ""
+            while os.path.exists(down):
+                c = os.read(self.fd, 1).decode()
+                if c != "\r":
+                    line += c
+                    self.say(c)
+                    continue
+                self.say("\n")
+                self.commands.append(line)
+                if line == "reboot":
+                    self.say("rebooting\n")
+                    os.remove(down)
+                    os.system(f"{self.fake}/stubs/reboot")
+                    break
+                if self.hang:
+                    line = ""
+                    continue
+                words, line = line.split(), ""
+                if words[0] == "mstream":
+                    self.n = int(words[4])
+                    self.say(run_log(self.n, int(words[5]), words[6], 279,
+                                     "ran with interrupts masked on every core\n"))
+                elif words[0] == "hist":
+                    self.say(hist_log((words + ["decode"])[1], self.n, 279))
+                self.say("krust> ")
+
+
+class Batch(unittest.TestCase):
+    def setUp(self):
+        self.fake = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.fake, ignore_errors=True)
+        self.dir = os.path.join(self.fake, "results")
+        for d in ("home", "shm", "stubs", "boot/firmware", "proc/sys/kernel/random",
+                  "sys/devices/system/cpu/cpufreq/policy0", "repo/bin",
+                  "repo/" + os.path.dirname(batch.BENCH),
+                  *(f"sys/kernel/debug/sched/fair_server/cpu{c}" for c in range(4))):
+            os.makedirs(os.path.join(self.fake, d))
+        for path, text in (("stubs/ssh", SSH), ("stubs/scp", SCP), ("stubs/sudo", SUDO),
+                           ("stubs/reboot", REBOOT), ("stubs/vcgencmd", VCGENCMD),
+                           ("stubs/sha256sum", SHA256SUM), ("stubs/dmesg", DMESG),
+                           ("repo/" + batch.BENCH, BENCH), ("repo/" + batch.KRUST, "krust"),
+                           ("boot/firmware/config.txt", "[pi4]\narm_boost=1\n"),
+                           ("boot/firmware/cmdline.txt", CMDLINE + "\n"),
+                           ("boot/firmware/tryboot.txt", "his own\n"),
+                           ("proc/cmdline", CMDLINE + "\n"),
+                           ("proc/sys/kernel/random/boot_id", "first\n"),
+                           ("sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", "1500000"),
+                           ("bench.py", f"""
+import sys
+sys.path[:0] = [{os.path.dirname(os.path.abspath(__file__))!r}]
+from test_batch import *
+_, _, _, n, seed, _, period = sys.argv[1:8]
+n, seed = int(n), int(seed)
+print("bench: config: " + ("cpu=1 mlock fifo" if "--fifo" in sys.argv else "untuned"))
+if os.path.exists("{self.fake}/bench-fails"):
+    print("bench: SCHED_FIFO 50: FAILED (not permitted)")
+wrong = os.path.exists("{self.fake}/bench-wrong")
+text = run_log(n, seed + wrong, period, 600, "")
+print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode")), end="")
+""")):
+            path = os.path.join(self.fake, path)
+            with open(path, "w") as f:
+                f.write(text.replace("FAKE", self.fake).replace("PYTHON", sys.executable))
+            os.chmod(path, 0o755)
+        for c in range(4):
+            self.write(f"sys/kernel/debug/sched/fair_server/cpu{c}/runtime", "50000000\n")
+
+        self.krust = Krust(self.fake)
+        self.krust.start()
+        self.addCleanup(setattr, self.krust, "stop", True)
+        real_sleep, old = time.sleep, (batch.ROOT, os.environ["PATH"])
+        batch.ROOT = os.path.join(self.fake, "repo")
+        os.environ["PATH"] = os.path.join(self.fake, "stubs") + ":" + old[1]
+        batch.time.sleep = lambda s: real_sleep(min(s, 0.1))
+
+        def restore():
+            batch.ROOT, os.environ["PATH"] = old
+            batch.time.sleep = real_sleep
+        self.addCleanup(restore)
+
+    def write(self, path, text):
+        with open(os.path.join(self.fake, path), "w") as f:
+            f.write(text)
+
+    def read(self, path):
+        with open(os.path.join(self.fake, path)) as f:
+            return f.read()
+
+    def batch(self, *args, what="run"):
+        """Run batch.py: (what it printed, the error it ended with or None)."""
+        argv, out, error = sys.argv, io.StringIO(), None
+        sys.argv = ["batch.py", what, self.dir, *args]
+        if what == "run":
+            sys.argv += ["--serial", self.krust.path, "--no-build", "--settle", "0"]
+            if "--n" not in args:
+                sys.argv += ["--n", "200000"]
+            if "--boots" not in args:
+                sys.argv += ["--boots", "2"]
+            if "--periods" not in args:
+                sys.argv += ["--periods", "2000,1000"]
+        try:
+            with contextlib.redirect_stdout(out):
+                batch.main()
+        except SystemExit as e:
+            error = str(e)
+        finally:
+            sys.argv = argv
+        return out.getvalue(), error
+
+    def logs(self):
+        return sorted(os.path.basename(p) for p in glob.glob(self.dir + "/*-boot*.txt"))
+
+    def test_whole_batch(self):
+        out, error = self.batch()
+        self.assertIsNone(error, out)
+        self.assertIn("this kernel ignores rcu_nocbs=1-3", out)
+        self.assertEqual(self.logs(), sorted(
+            f"{s}-surf-d5-p20000-{t}ns-boot{b}.txt"
+            for s in ("krust", "stock", "tuned") for t in (1000, 2000) for b in (1, 2)))
+        for name in self.logs():
+            run, = plot.parse(os.path.join(self.dir, name))
+            self.assertEqual(run["seed"], int(re.search(r"boot(\d)", name)[1]))
+            self.assertEqual(run["period_ns"], int(re.search(r"(\d+)ns", name)[1]))
+            self.assertEqual(run["platform"], "krust" if "krust" in name else "linux")
+
+        # each Linux boot had its own command line, and only tuned lost the
+        # fair server
+        boots = [json.loads(line) for line in self.read("results/boots.jsonl").splitlines()]
+        self.assertEqual(len(boots), 6)
+        for b in boots:
+            if b["system"] == "stock":
+                self.assertNotIn("isolcpus", b["cmdline"])
+                self.assertNotIn("nowatchdog", b["cmdline"])
+                self.assertIn("root=PARTUUID=1-02", b["cmdline"])
+            elif b["system"] == "tuned":
+                self.assertIn("isolcpus=domain,managed_irq,1-3", b["cmdline"])
+                self.assertEqual(b["cmdline"].count("isolcpus"), 1)
+                self.assertEqual(b["fair_server"], ["0"] * 4)
+                self.assertEqual(b["ignored"], ["rcu_nocbs=1-3"])
+        for line in self.read("bench-args").splitlines():
+            self.assertRegex(line, r"^surf 5 20000 200000 [12] --stream [12]000 --decoders 2 "
+                                   r"--warmup 1000 --dump( --cpu 1 --fifo --mlock)?$")
+
+        # the Pi is as it was, on its own Linux, except that tryboot.txt is
+        # ready for krust
+        self.assertEqual(self.read("boot/firmware/config.txt"), "[pi4]\narm_boost=1\n")
+        self.assertEqual(self.read("boot/firmware/cmdline.txt"), CMDLINE + "\n")
+        self.assertEqual(self.read("boot/firmware/tryboot.txt"), batch.KRUST_CONFIG)
+        self.assertEqual(self.read("home/tryboot.before-batch.txt"), "his own\n")
+        self.assertIn(CMDLINE, self.read("proc/cmdline"))
+
+        # nothing is run twice, and only what is missing is run again
+        out, error = self.batch()
+        self.assertIsNone(error)
+        self.assertIn("nothing left to run", out)
+        os.remove(os.path.join(self.dir, "krust-surf-d5-p20000-1000ns-boot2.txt"))
+        self.krust.commands.clear()
+        out, error = self.batch()
+        self.assertIsNone(error)
+        self.assertEqual([c.split()[0] for c in self.krust.commands],
+                         ["mstream", "hist", "hist", "hist", "reboot"])
+        self.assertEqual(len(self.logs()), 12)
+
+        # a batch with other settings, or other binaries, can't join it
+        self.assertIn("different --n (200000)", self.batch("--n", "5000")[1])
+        self.write("results/bin/krust.img", "another krust")
+        self.assertIn("not the one this batch started with", self.batch()[1])
+
+        out, error = self.batch(what="summary")
+        self.assertIsNone(error)
+        self.assertIn("| 1 µs | krust | 2 | 0.56 (0.56–0.56) | 0.56 (0.56–0.56) | – | "
+                      "5.17 (5.17–5.17) |", out)
+        self.assertIn("| 2 µs | tuned | 2 | 0.56 (0.56–0.56) | 0.56 (0.56–0.56) | – | "
+                      "11.11 (11.11–11.11) |", out)
+
+    def test_different_failure_counts(self):
+        self.assertIsNone(self.batch("--systems", "krust", "--boots", "1")[1])
+        self.write("bench-wrong", "")
+        _, error = self.batch("--systems", "stock", "--boots", "1")
+        self.assertIn("one of them decoded wrongly", error)
+        self.assertFalse([f for f in self.logs() if f.startswith("stock")])
+
+    def test_settings_that_did_not_take(self):
+        self.write("bench-fails", "")
+        _, error = self.batch("--systems", "tuned", "--boots", "1")
+        self.assertIn("SCHED_FIFO 50: FAILED", error)
+        os.remove(os.path.join(self.fake, "bench-fails"))
+        self.write("ignore-tryboot", "")
+        for system in ("tuned", "stock"):
+            _, error = self.batch("--systems", system, "--boots", "1")
+            self.assertIn("wrong command line", error)
+        self.assertEqual(self.logs(), [])
+
+    def test_krust_hangs(self):
+        self.krust.hang = True
+        read_until = batch.Console.read_until
+        batch.Console.read_until = lambda self, end, timeout, what: read_until(
+            self, end, min(timeout, 1), what)
+        self.addCleanup(setattr, batch.Console, "read_until", read_until)
+        _, error = self.batch("--systems", "krust", "--boots", "1")
+        self.assertIn("Unplug the Pi", error)
+        self.assertEqual(self.logs(), [])
+
+
+class Percentiles(unittest.TestCase):
+    def test_same_as_the_printed_ones(self):
+        """On every saved log, the percentiles from the histogram are the
+        ones that decoder::hist printed (to 1.6% above 1024 ticks)."""
+        checked = 0
+        for path in glob.glob(os.path.join(RESULTS, "*.txt")):
+            for run in plot.parse(path):
+                for metric in run["hists"]:
+                    for name, q in (("p50", 0.5), ("p99", 0.99), ("p99.9", 0.999),
+                                    ("p99.99", 0.9999)):
+                        ours = batch.percentile(run, metric, q)
+                        printed = run["summaries"][metric][name] / run["freq"] * 1e6
+                        if ours is not None:
+                            self.assertAlmostEqual(ours, printed, places=6, msg=path)
+                            checked += 1
+        self.assertGreater(checked, 50)
+
+    def test_too_few_samples(self):
+        run = dict(hists=dict(latency=[(1, 1, 99_999), (5, 5, 1)]), freq=1_000_000,
+                   summaries=dict(latency=dict(max=5)))
+        self.assertEqual(batch.percentile(run, "latency", 0.9999), 1.0)  # 10 slower
+        self.assertIsNone(batch.percentile(run, "latency", 0.99999))  # 1 slower
+
+
+if __name__ == "__main__":
+    unittest.main()

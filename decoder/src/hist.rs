@@ -321,4 +321,19 @@ mod tests {
             "{s}"
         );
     }
+
+    // TODO(test, P1): check `percentile` against the plain definition: record
+    // random values on both sides of EXACT, sort a copy, and compare p50, p99,
+    // p99.9 and p99.99 (exact below EXACT, within 1/64 above). Every latency in
+    // the paper comes through this function, and the test above only tries
+    // 1..=1000 and one constant.
+    //
+    // TODO(test, P1): `reset` clears everything: record, reset, record something
+    // else, and the report must equal a new histogram's. krust reuses one
+    // histogram for every run, so anything left behind would put one run's tail
+    // into the next.
+    //
+    // TODO(test, P3): an empty histogram reports "no samples"; values above EXACT
+    // are marked `~`. Also decide what happens at 2^32 samples: `count` is a u32
+    // and wraps silently in release builds, and `mstream` accepts an n that big.
 }

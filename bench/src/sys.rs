@@ -203,3 +203,8 @@ pub fn context_switches() -> Option<(u64, u64)> {
         field("nonvoluntary_ctxt_switches")?,
     ))
 }
+
+// TODO(test, P2): split `interrupts` into reading the file and parsing the
+// text, then test the parsing on /proc/interrupts saved from the Pi: rows with
+// fewer columns than CPUs (Err:), IPI rows, and descriptions with numbers in
+// them. The paper's claim about which cores were interrupted rests on it.

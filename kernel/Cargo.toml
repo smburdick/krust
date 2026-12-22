@@ -11,6 +11,7 @@ bench = false
 
 [dependencies]
 decoder = { path = "../decoder" }
+kcore = { path = "../kcore" }   # the kernel's own logic, with its tests
 
 [features]
 default = ["qemu"]

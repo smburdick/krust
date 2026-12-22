@@ -148,6 +148,14 @@ impl Dem {
     pub fn n_mechanisms(&self) -> usize {
         self.n_mechanisms
     }
+    /// The two ends of edge `e`; `n_detectors()` is the boundary.
+    pub fn edge(&self, e: usize) -> [u32; 2] {
+        self.edges[e]
+    }
+    /// Whether edge `e` flips the logical observable.
+    pub fn edge_logical(&self, e: usize) -> bool {
+        self.edge_logical[e]
+    }
     /// The round of detector `v`.
     pub fn round(&self, v: usize) -> u32 {
         self.round[v]
@@ -403,7 +411,6 @@ pub fn run<F: FnMut() -> u64>(
         hist.record(ticks);
         fails += failed as u64;
     }
-    assert!(fails > 0);
     fails
 }
 
@@ -618,4 +625,20 @@ M 0.01 7
         assert!(fails > 0 && fails < 100, "{fails} failures");
         assert_eq!(count(1000), fails); // warm-up doesn't change the result
     }
+
+    // TODO(test, P1): decode a file that Stim really wrote. Everything here uses
+    // hand-made DEMs, so nothing checks that dem_export.py and `parse` agree, or
+    // notices if either changes. Check in a small one (d = 3, 3 rounds; *.dem is
+    // in .gitignore, so use another extension) and pin its failure count. By hand
+    // on Dec 22, d5.dem gave 46 failures in 200,000 shots with seed 1.
+    //
+    // TODO(test, P1): once PyMatching's rate for that file is known, record it
+    // here and check that ours is no better, and at most about 3 times worse.
+    //
+    // TODO(test, P2): `sample` fires each mechanism at its rate: p = 0.3 over
+    // 100,000 shots, within a few standard deviations. And two certain mechanisms
+    // that share an edge leave it clear.
+    //
+    // TODO(test, P3): TooLarge for edges, mechanisms and mechanism edges too (only
+    // the detector limit is tested), and a file right at each limit still parses.
 }

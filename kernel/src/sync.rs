@@ -135,3 +135,12 @@ impl<T> Drop for SpinLockIrqGuard<'_, T> {
         }
     }
 }
+
+// TODO(test, P2): two cores adding to one counter under a SpinLock lose no
+// updates; and lock_irqsave puts back the mask it found, so taking it with
+// interrupts already masked must not unmask them.
+//
+// TODO(test, P2): a panic while this core holds UART_LOCK hangs silently. The
+// panic handler prints, printing takes the lock, and the lock isn't reentrant.
+// The same goes for a fault inside println!. Make the handler write to the UART
+// without the lock (or break it), then test it by panicking in a print.

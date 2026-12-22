@@ -229,3 +229,6 @@ pub unsafe fn set_target(id: u32, cpu_mask: u8) {
     let offset = GICD_ITARGETSR + id as usize;
     gicd_write_byte(offset, cpu_mask);
 }
+
+// TODO(test, P2): nothing runs the GICv3 half of this file automatically:
+// smoke.py boots with gic-version=2 only. Run it with 3 as well.

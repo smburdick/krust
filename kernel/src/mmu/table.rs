@@ -1,7 +1,7 @@
-use super::descriptor::*;
 use crate::board::{DEVICE_BASE, PAGE_SIZE, RAM_BASE, RAM_SIZE};
 use crate::layout::Layout;
 use core::cell::UnsafeCell;
+use kcore::paging::*;
 
 pub(super) const PAGE_TABLE_LEN: usize = 512;
 pub(super) const L2_BLOCK_SIZE: u64 = 2 * 1024 * 1024; // L2 entry
@@ -71,15 +71,5 @@ pub(super) fn build_tables(l: &Layout) {
     }
 }
 
-fn attrs_for(pa: u64, l: &Layout) -> Option<u64> {
-    let a = pa as usize;
-    if l.text.contains(a) {
-        Some(KERNEL_TEXT)
-    } else if l.rodata.contains(a) {
-        Some(KERNEL_RO)
-    } else if l.guard.contains(a) {
-        None // guard page: leave unmapped
-    } else {
-        Some(KERNEL_RW) // .data, .bss, stack, free RAM
-    }
-}
+// TODO(test, P2): kcore checks which permissions each page should get; also
+// check the ones it really has, on the running kernel, with `at` (smoke.py).

@@ -378,4 +378,14 @@ mod tests {
         }
         assert_eq!(ch.consume(|s| s.arrival), None);
     }
+
+    // TODO(test, P1): check the latency arithmetic with a fake clock. The tests
+    // here use real time, so they can only say "about right". With a counter the
+    // test controls and a channel big enough to hold every shot, run `produce`,
+    // then `consume`, on one thread, and work out by hand what `latency`, `late`,
+    // `max_late` and `elapsed` must be. Include a shot published late: its
+    // latency must count from when it was *due*, not from when it arrived.
+    //
+    // TODO(test, P3): a shot with more than MAX_DEFECTS defects stops the run
+    // with a message, instead of dropping the extra ones.
 }

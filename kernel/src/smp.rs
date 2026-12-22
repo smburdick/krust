@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // 64-bit arguments.
 pub const PSCI_VERSION: u32 = 0x8400_0000;
 pub const PSCI_CPU_ON: u32 = 0xC400_0003;
+#[cfg(feature = "qemu")] // the Pi 4 has no PSCI: see reboot.rs
+pub const PSCI_SYSTEM_RESET: u32 = 0x8400_0009;
 
 /// Cores krust brings up at most: core 0 (the shell), core 1 (jobs:
 /// decode1, stream) and cores 2 and 3 (more decoders, for mstream).
@@ -209,3 +211,7 @@ pub fn core_info(core: usize) -> Option<(u64, u64)> {
     }
     None
 }
+
+// TODO(test, P3): boot with 1, 2 and 3 cores. start_secondaries needs core 1
+// but should shrug off a missing 2 or 3, and mstream should refuse more decoder
+// cores than there are.

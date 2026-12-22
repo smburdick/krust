@@ -15,6 +15,10 @@ code space; and union-find never beats the minimum weight. Then compares the
 two decoders' failure counts. Needs networkx (pip3 install networkx).
 About 2 s per 1,000 shots at d = 13.
 """
+# TODO(test, P2): run this automatically on a few hundred shots (d = 5 takes
+# seconds). It's the only check of the decoder that shares no code with it.
+# Then do the same for a DEM, with PyMatching.
+
 import argparse
 import sys
 from collections import deque

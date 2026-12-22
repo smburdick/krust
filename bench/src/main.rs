@@ -9,19 +9,31 @@
 //! decode them through `decoder::pool`, the same queue and pool krust uses,
 //! each thread pinned to its own CPU.
 //!
+//! With `--dem`, the shots come from a detector error model instead of a
+//! built-in code: a file written by `tools/dem_export.py`, sampled and
+//! decoded whole by `decoder::dem::run`, or with `--window`, a few rounds at
+//! a time by `decoder::window::run`.
+//!
 //! As PID 1 (inside the initramfs `run.sh` builds) it also mounts /proc
 //! and powers the machine off when it is done.
 
 mod sys;
 
+use decoder::dem::{self, Dem};
 use decoder::hist::Histogram;
 use decoder::pool::{self, Pool, Times};
 use decoder::sim::{self, Code, Scratch};
+use decoder::window::{self, Windows};
 
 const USAGE: &str = "\
 usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
+       bench --dem FILE <n> <seed> [options]
   rep: d in 2..=1024   surf: odd d in 3..=31
   p_ppm in 0..=1000000, n >= 1, seed != 0
+  --dem FILE  decode shots of a detector error model, a file written by
+              tools/dem_export.py (not with --stream yet)
+  --window C B  with --dem: decode in windows that each commit C rounds and
+              look B rounds further; times are then per window, not per shot
   --warmup N  N untimed shots first (default 1000)
   --dump      print every histogram bucket as CSV, for plotting
   --cpu N     pin to CPU N            (Linux)
@@ -33,9 +45,11 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               the producer is pinned to CPU N and the decoders to N+1..N+K";
 
 struct Opts {
-    code: Code,
+    code: Code, // code, d and p_ppm are unused with `dem`
     d: usize,
     p_ppm: u64,
+    dem: Option<String>,            // path of a DEM file
+    window: Option<(usize, usize)>, // rounds to commit, rounds of buffer
     n: u64,
     seed: u64,
     warmup: u64,
@@ -50,10 +64,18 @@ struct Opts {
 fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
     let (mut warmup, mut dump) = (sim::DEFAULT_WARMUP, false);
-    let (mut stream, mut decoders) = (None, 1);
+    let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--dem" => dem = Some(it.next().ok_or("--dem needs a file")?.clone()),
+            "--window" => {
+                let mut rounds = || {
+                    let v = it.next().ok_or("--window needs two numbers of rounds")?;
+                    v.parse().map_err(|_| format!("bad number of rounds: {v}"))
+                };
+                window = Some((rounds()?, rounds()?));
+            }
             "--warmup" => {
                 let v = it.next().ok_or("--warmup needs a number of shots")?;
                 warmup = v.parse().map_err(|_| format!("bad warm-up count: {v}"))?;
@@ -80,12 +102,25 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             s => pos.push(s),
         }
     }
-    let [code, d, p, n, seed] = pos[..] else {
-        return Err("expected 5 arguments".into());
-    };
-    let code = Code::parse(code).ok_or(format!("unknown code: {code} (rep or surf)"))?;
+    if window.is_some() && dem.is_none() {
+        return Err("--window needs --dem".into());
+    }
     let num = |s: &str| s.parse::<u64>().map_err(|_| format!("not a number: {s}"));
-    let (d, p_ppm, n, seed) = (num(d)? as usize, num(p)?, num(n)?, num(seed)?);
+    let (code, d, p_ppm, n, seed) = if dem.is_some() {
+        if stream.is_some() {
+            return Err("--dem doesn't work with --stream yet".into());
+        }
+        let [n, seed] = pos[..] else {
+            return Err("--dem takes 2 arguments: <n> <seed>".into());
+        };
+        (Code::Surface, 3, 0, num(n)?, num(seed)?)
+    } else {
+        let [code, d, p, n, seed] = pos[..] else {
+            return Err("expected 5 arguments".into());
+        };
+        let code = Code::parse(code).ok_or(format!("unknown code: {code} (rep or surf)"))?;
+        (code, num(d)? as usize, num(p)?, num(n)?, num(seed)?)
+    };
     if !(code.valid(d) && p_ppm <= 1_000_000 && n > 0 && seed != 0) {
         return Err("argument out of range".into());
     }
@@ -93,6 +128,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         code,
         d,
         p_ppm,
+        dem,
+        window,
         n,
         seed,
         warmup,
@@ -138,21 +175,68 @@ mod clock {
     }
 }
 
-/// A decoder `Scratch` on the heap, built in place. `Box::new(Scratch::new())`
-/// may build it on the stack first, and at over a megabyte that overflows a
-/// thread's stack.
-fn boxed_scratch() -> Box<Scratch> {
-    let layout = std::alloc::Layout::new::<Scratch>();
-    // Safety: freshly allocated memory of Scratch's size and alignment,
-    // initialized by init_at before the Box takes ownership of it.
-    unsafe {
-        let p = std::alloc::alloc(layout) as *mut Scratch;
-        if p.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Scratch::init_at(p);
-        Box::from_raw(p)
+/// A `T` on the heap, built in place by `init_at`. `Box::new(T::new())` may
+/// build it on the stack first, and the decoder's structs are over a megabyte
+/// each, which overflows a thread's stack.
+///
+/// # Safety
+/// `init_at` must initialize the whole `T` it is given.
+unsafe fn boxed<T>(init_at: impl FnOnce(*mut T)) -> Box<T> {
+    let layout = std::alloc::Layout::new::<T>();
+    let p = std::alloc::alloc(layout) as *mut T;
+    if p.is_null() {
+        std::alloc::handle_alloc_error(layout);
     }
+    init_at(p);
+    Box::from_raw(p)
+}
+
+fn boxed_scratch() -> Box<Scratch> {
+    // Safety: init_at initializes all of it.
+    unsafe {
+        boxed(|p| {
+            Scratch::init_at(p);
+        })
+    }
+}
+
+/// Read and parse a DEM file.
+fn load_dem(path: &str) -> Result<Box<Dem>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    // Safety: init_at initializes all of it.
+    let mut dem = unsafe {
+        boxed(|p| {
+            Dem::init_at(p);
+        })
+    };
+    dem.parse(&text).map_err(|e| format!("{path}: {e}"))?;
+    Ok(dem)
+}
+
+/// Cut a DEM into windows.
+fn cut(dem: &Dem, commit: usize, buffer: usize) -> Result<Box<Windows>, String> {
+    // Safety: init_at initializes all of it.
+    let mut windows = unsafe {
+        boxed(|p| {
+            Windows::init_at(p);
+        })
+    };
+    windows
+        .build(dem, commit, buffer)
+        .map_err(|e| format!("--window {commit} {buffer}: {e}"))?;
+    Ok(windows)
+}
+
+/// The files and tables that the options ask for.
+type Loaded = (Option<Box<Dem>>, Option<Box<Windows>>);
+
+fn load(o: &Opts) -> Result<Loaded, String> {
+    let dem = o.dem.as_deref().map(load_dem).transpose()?;
+    let windows = match (&dem, o.window) {
+        (Some(dem), Some((commit, buffer))) => Some(cut(dem, commit, buffer)?),
+        _ => None,
+    };
+    Ok((dem, windows))
 }
 
 fn main() {
@@ -165,10 +249,16 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let status = match parse(&args) {
-        Ok(opts) => {
-            run(&opts);
-            0
-        }
+        Ok(opts) => match load(&opts) {
+            Ok((dem, windows)) => {
+                run(&opts, dem.as_deref(), windows.as_deref());
+                0
+            }
+            Err(e) => {
+                println!("bench: {e}");
+                2
+            }
+        },
         Err(e) => {
             println!("bench: {e}\n{USAGE}");
             2
@@ -181,7 +271,9 @@ fn main() {
     std::process::exit(status);
 }
 
-fn run(o: &Opts) {
+/// `dem` is the parsed `o.dem`, if one was given, and `windows` what
+/// `o.window` cuts it into.
+fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
     // -- environment ------------------------------------------------------
     if let Ok(v) = std::fs::read_to_string("/proc/version") {
         println!("bench: {}", v.trim());
@@ -230,32 +322,71 @@ fn run(o: &Opts) {
 
     let mut scratch = boxed_scratch();
     let mut hist = Box::new(Histogram::new());
-    let fails = sim::run(
-        o.code,
-        o.d,
-        o.p_ppm,
-        o.n,
-        o.seed,
-        o.warmup,
-        &mut scratch,
-        &mut hist,
-        clock::now,
-    );
+    let fails = match (dem, windows) {
+        (Some(dem), Some(windows)) => window::run(
+            dem,
+            windows,
+            o.n,
+            o.seed,
+            o.warmup,
+            &mut scratch,
+            &mut hist,
+            clock::now,
+        ),
+        (Some(dem), None) => dem::run(
+            dem,
+            o.n,
+            o.seed,
+            o.warmup,
+            &mut scratch,
+            &mut hist,
+            clock::now,
+        ),
+        (None, _) => sim::run(
+            o.code,
+            o.d,
+            o.p_ppm,
+            o.n,
+            o.seed,
+            o.warmup,
+            &mut scratch,
+            &mut hist,
+            clock::now,
+        ),
+    };
 
     let cpu_after = sys::current_cpu();
     let cs_after = sys::context_switches();
     let irq_after = sys::interrupts();
 
     // -- results: the first lines match krust's `decode` output exactly ---
-    println!(
-        "{} d={} p={} ppm n={} seed={} warmup={}",
-        o.code.name(),
-        o.d,
-        o.p_ppm,
-        o.n,
-        o.seed,
-        o.warmup
-    );
+    match (dem, &o.dem) {
+        (Some(dem), Some(path)) => println!(
+            "{path}: {} detectors, {} edges, {} mechanisms n={} seed={} warmup={}",
+            dem.n_detectors(),
+            dem.n_edges(),
+            dem.n_mechanisms(),
+            o.n,
+            o.seed,
+            o.warmup
+        ),
+        _ => println!(
+            "{} d={} p={} ppm n={} seed={} warmup={}",
+            o.code.name(),
+            o.d,
+            o.p_ppm,
+            o.n,
+            o.seed,
+            o.warmup
+        ),
+    }
+    if let (Some(windows), Some((commit, buffer))) = (windows, o.window) {
+        println!(
+            "windows: {} per shot, each commits {commit} and looks {buffer} further; \
+             decode times are per window",
+            windows.n_windows()
+        );
+    }
     println!(
         "logical failures: {} ({} ppm)",
         fails,
@@ -481,3 +612,10 @@ fn print_interrupt_deltas(before: &sys::Interrupts, after: &sys::Interrupts) {
         println!("  (none)");
     }
 }
+
+// TODO(test, P2): the bench has no tests. `parse` is the place to start: every
+// option, a missing value after one, --dem with --stream, and each limit.
+//
+// TODO(test, P2): run the built program and check the known answers: 9874 for
+// `surf 5 80000 100000 1`, 1956 for `surf 5 80000 20000 1` with --stream and
+// 1, 2 and 3 decoders, and a count for --dem on a checked-in file.

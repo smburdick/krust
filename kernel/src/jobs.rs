@@ -1,7 +1,7 @@
 use crate::println;
 use crate::qec::{self, Code};
-use crate::ringbuf::RingBuffer;
 use crate::stats;
+use kcore::ringbuf::RingBuffer;
 
 #[derive(Clone, Copy)]
 pub enum JobKind {

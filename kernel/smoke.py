@@ -10,8 +10,33 @@ The four decoding commands (decode, decode1, stream, mstream) all run the
 same experiment, so for the same arguments they must report the same number
 of logical failures; a difference means one of the paths decoded a shot
 wrongly. Exit status 0 if every command came back to the prompt and the
-counts agree, 1 otherwise.
+counts agree, 1 otherwise. `reboot` must bring krust back up.
 """
+# TODO(test, P1): check the failure count against the known answer (6 for
+# EXPERIMENT), not only that the four commands agree. They share the sampler
+# and the decoder, so a bug there changes all four together and still passes.
+#
+# TODO(test, P1): run this against the real Pi, over its serial port (a
+# --serial /dev/cu.usbserial-0001 option). Both bugs of Dec 21 were invisible
+# in QEMU: taking a lock before the MMU was on, and a UART that only
+# interrupts once 16 bytes have arrived. QEMU will never catch that kind.
+#
+# TODO(test, P2): boot the Pi 4 image too (qemu -M raspi4b, QEMU 9 or later;
+# CI's Ubuntu may be older). CI only checks that it compiles, so the EL2 to EL1
+# drop and the spin-table wake-up never run there.
+#
+# TODO(test, P2): mstream with 1, 2 and 3 decoder cores, several times in one
+# boot and with the code and distance changing in between, as the experiments
+# on the Pi do. Only 2 cores, once, is tested. Also run the repetition code.
+#
+# TODO(test, P2): the parts of the kernel the experiments don't touch:
+# - `peek` of an unmapped address reports an error and the shell survives;
+# - `at` on .text allows reads and refuses writes (addresses from `layout`);
+# - `calloc f0` only ever returns colors 4 to 7;
+# - `ticks` goes up by about 1 a second;
+# - `hist latency` after mstream adds up to n samples;
+# - `overflow` reports a stack overflow (last: it stops the kernel).
+
 import os
 import re
 import select
@@ -27,6 +52,7 @@ COMMANDS = [
     f"decode1 {EXPERIMENT} 100",
     f"stream {EXPERIMENT} 200000 100",
     f"mstream {EXPERIMENT} 200000 2 100",
+    "reboot",  # comes back to the prompt of the next boot
 ]
 TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be generous
 
@@ -78,8 +104,11 @@ def main():
     if "EL1" not in outputs["el"]:
         print("smoke: FAIL: `el` did not print EL1")
         ok = False
+    if "PMM initialized" not in outputs["reboot"]:
+        print("smoke: FAIL: `reboot` did not boot again")
+        ok = False
     failures = {}
-    for cmd in COMMANDS[1:]:
+    for cmd in COMMANDS[1:-1]:
         found = re.findall(r"logical failures: (\d+)", outputs[cmd])
         if len(found) != 1:
             print(f"smoke: FAIL: {cmd!r} printed {len(found)} 'logical failures' lines")

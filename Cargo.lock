@@ -14,10 +14,18 @@ name = "decoder"
 version = "0.1.0"
 
 [[package]]
+name = "kcore"
+version = "0.1.0"
+dependencies = [
+ "decoder",
+]
+
+[[package]]
 name = "krust"
 version = "0.1.0"
 dependencies = [
  "decoder",
+ "kcore",
 ]
 
 [[package]]

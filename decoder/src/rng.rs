@@ -19,3 +19,8 @@ impl XorShift64 {
         x
     }
 }
+
+// TODO(test, P2): pin the first few outputs for seed 1. krust, Linux and
+// FreeRTOS decode the same shots only because they draw the same numbers. If
+// the generator changed, every golden count would break at once, and nothing
+// would say why.
