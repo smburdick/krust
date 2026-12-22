@@ -3,7 +3,9 @@ bin
 *.elf
 *.map
 .DS_Store
+*.dem
 
 # Added by cargo
 
 /target
+.venv/
