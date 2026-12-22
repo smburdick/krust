@@ -34,7 +34,8 @@ const _: () = assert!(baud_divisors(48_000_000, 115_200).0 == 26);
 const _: () = assert!(baud_divisors(48_000_000, 115_200).1 == 3);
 
 const UARTIMSC: *mut u32 = (UART_BASE + 0x38) as *mut u32;
-const RXIM: u32 = 1 << 4;
+const RXIM: u32 = 1 << 4; // RX FIFO reached its trigger level
+const RTIM: u32 = 1 << 6; // bytes waiting, line gone quiet
 const RXFE: u32 = 1 << 4;
 
 pub static UART_LOCK: SpinLock<()> = SpinLock::new(());
@@ -87,7 +88,7 @@ pub fn init() {
 
 pub unsafe fn enable_rx_interrupt() {
     let mut reg: u32 = read_volatile(UARTIMSC);
-    reg |= RXIM;
+    reg |= RXIM | RTIM;
     write_volatile(UARTIMSC, reg);
 }
 

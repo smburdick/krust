@@ -30,10 +30,8 @@ mod utils;
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() {
     uart::init();
-    println!("UART initalized");
-
     mmu::init();
-    println!("MMU initialized.");
+    println!("UART and MMU initialized.");
     let st = mmu::read_state();
     assert!(
         st.flags.mmu && st.flags.dcache && st.flags.icache,
