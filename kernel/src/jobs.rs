@@ -39,6 +39,9 @@ pub enum JobKind {
         code: Code,
         d: u32,
     },
+    /// Core 1's part in a `wstream` run: decode the windows of its own logical
+    /// qubit. Its counts and times go to qec's statics for core 1.
+    Windows,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +107,10 @@ pub fn run(kind: JobKind) -> u64 {
             )
         }
         JobKind::PoolDecode { code, d } => qec::pool_decode(1, code, d as usize),
+        JobKind::Windows => {
+            qec::decode_windows(1);
+            0
+        }
         JobKind::Stream { code, d, n, warmup } => {
             let mut lat = stats::LATENCY.lock();
             let mut dec = stats::DECODE.lock();

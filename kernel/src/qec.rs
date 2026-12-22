@@ -4,10 +4,14 @@
 
 use crate::stats::Histogram;
 use crate::sync::SpinLock;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+use decoder::dem::Dem;
 use decoder::pool::{self, Pool, Times};
+use decoder::rounds::{self, Clock, Feed, Punctuality, Tally};
 use decoder::sim::Scratch;
 use decoder::stream::{self, Channel, ProducerReport};
+use decoder::window::Windows;
 
 pub use decoder::sim::Code;
 
@@ -125,12 +129,13 @@ pub fn use_arena(core: usize, va: u64) {
     ARENA_SCRATCH[core - 1].store(va, Ordering::Release);
 }
 
-/// The `mstream` run cores 2 and 3 should join: core 0 fills it in and
-/// bumps `generation`; each idle core sees the new generation and, if the
-/// run uses it, decodes until the run ends, then counts itself `exited`.
+/// The `mstream` or `wstream` run cores 2 and 3 should join: core 0 fills it
+/// in and bumps `generation`; each idle core sees the new generation and, if
+/// the run uses it, decodes until the run ends, then counts itself `exited`.
 struct Run {
     generation: AtomicU64,
-    code: AtomicU64, // 0: repetition, 1: surface
+    windows: AtomicU64, // 1: a `wstream` run, and code and d don't matter
+    code: AtomicU64,    // 0: repetition, 1: surface
     d: AtomicU64,
     cores: AtomicU64, // decoder cores in the run: 1..=3
     exited: AtomicU64,
@@ -138,6 +143,7 @@ struct Run {
 
 static RUN: Run = Run {
     generation: AtomicU64::new(0),
+    windows: AtomicU64::new(0),
     code: AtomicU64::new(0),
     d: AtomicU64::new(0),
     cores: AtomicU64::new(0),
@@ -147,14 +153,19 @@ static RUN: Run = Run {
 /// The decoder side of an `mstream` run on `core` (1..=3): decode shots
 /// from POOL until core 0 says stop. Returns the shots this core decoded.
 pub fn pool_decode(core: usize, code: Code, d: usize) -> u64 {
+    with_scratch(core, |scratch| decode_shots(core, code, d, scratch))
+}
+
+/// Call `f` with decoder core `core`'s own working memory: its colored arena,
+/// or a static if that couldn't be mapped. Only from that core.
+fn with_scratch<R>(core: usize, f: impl FnOnce(&mut Scratch) -> R) -> R {
     let va = ARENA_SCRATCH[core - 1].load(Ordering::Acquire);
     if va != 0 {
-        // Safety: only core `core` ever uses its arena, and a core runs one
-        // pool_decode at a time, so this is the only reference to it.
-        let scratch = unsafe { &mut *(va as *mut Scratch) };
-        decode_shots(core, code, d, scratch)
+        // Safety: only core `core` ever uses its arena, and it does one run at
+        // a time, so this is the only reference to it.
+        f(unsafe { &mut *(va as *mut Scratch) })
     } else {
-        decode_shots(core, code, d, &mut WORKER_SCRATCH[core - 1].lock())
+        f(&mut WORKER_SCRATCH[core - 1].lock())
     }
 }
 
@@ -171,7 +182,8 @@ fn decode_shots(core: usize, code: Code, d: usize, scratch: &mut Scratch) -> u64
 }
 
 /// Cores 2 and 3, for good: sleep (WFE, no interrupts) until core 0
-/// announces an `mstream` run, join it if it uses this core, repeat.
+/// announces an `mstream` or `wstream` run, join it if it uses this core,
+/// repeat.
 pub fn worker_loop(core: usize) -> ! {
     let mut seen = RUN.generation.load(Ordering::Acquire);
     loop {
@@ -184,12 +196,16 @@ pub fn worker_loop(core: usize) -> ! {
         }
         seen = g;
         if core as u64 <= RUN.cores.load(Ordering::Relaxed) {
-            let code = if RUN.code.load(Ordering::Relaxed) == 0 {
-                Code::Repetition
+            if RUN.windows.load(Ordering::Relaxed) == 1 {
+                decode_windows(core);
             } else {
-                Code::Surface
-            };
-            pool_decode(core, code, RUN.d.load(Ordering::Relaxed) as usize);
+                let code = if RUN.code.load(Ordering::Relaxed) == 0 {
+                    Code::Repetition
+                } else {
+                    Code::Surface
+                };
+                pool_decode(core, code, RUN.d.load(Ordering::Relaxed) as usize);
+            }
             RUN.exited.fetch_add(1, Ordering::Release);
         }
     }
@@ -201,6 +217,18 @@ pub fn start_workers(code: Code, d: usize, cores: usize) {
     RUN.code
         .store((code == Code::Surface) as u64, Ordering::Relaxed);
     RUN.d.store(d as u64, Ordering::Relaxed);
+    RUN.windows.store(0, Ordering::Relaxed);
+    announce(cores);
+}
+
+/// Announce a `wstream` run to cores 2..=cores.
+pub fn start_window_workers(cores: usize) {
+    RUN.windows.store(1, Ordering::Relaxed);
+    announce(cores);
+}
+
+/// Send the run described in RUN to cores 2..=cores.
+fn announce(cores: usize) {
     RUN.cores.store(cores as u64, Ordering::Relaxed);
     RUN.exited.store(0, Ordering::Relaxed);
     RUN.generation.fetch_add(1, Ordering::Release); // publishes the above
@@ -247,4 +275,139 @@ pub fn produce_pool(
         },
         crate::timer::now,
     )
+}
+
+// -- wstream: windows of a detector error model, round by round -----------
+
+/// The DEM that kernel/build.rs put into the image (empty without KRUST_DEM),
+/// and its file name.
+static DEM_TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/dem.txt"));
+pub const DEM_NAME: &str = env!("KRUST_DEM_NAME");
+
+/// Something that core 0 fills in before a run, and that every decoder core
+/// only reads during one.
+struct Table<T>(UnsafeCell<T>);
+
+// Safety: `load` is the only place that writes, on core 0, between runs, when
+// the decoder cores are idle. They are told about the run afterwards, through
+// the job queue (core 1) or RUN.generation (cores 2 and 3), both of which are
+// Release/Acquire, so they see everything that was written before.
+unsafe impl<T: Sync> Sync for Table<T> {}
+
+static DEM: Table<Dem> = Table(UnsafeCell::new(Dem::new()));
+static WINDOWS: Table<Windows> = Table(UnsafeCell::new(Windows::new()));
+
+/// One logical qubit's rounds for each decoder core, and the clock they share.
+static FEEDS: [Feed; 3] = [const { Feed::new() }; 3];
+static CLOCK: Clock = Clock::new();
+
+/// What each decoder core found, for core 0 to add up.
+static WINDOW_LATENCY: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
+static WINDOW_DECODE: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
+static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
+    SpinLock::new(Tally {
+        fails: 0,
+        windows: 0,
+        waited: 0,
+    })
+}; 3];
+
+/// Get the tables ready for a `wstream` run: parse the DEM, the first time, and
+/// cut it into windows. Prints what is wrong if it can't. Core 0 only, with no
+/// run going on.
+pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Windows)> {
+    if DEM_TEXT.is_empty() {
+        crate::println!("this kernel has no DEM: build it with KRUST_DEM=<file> make ...");
+        return None;
+    }
+    // Safety: see `Table`. The references made here end before the shared ones
+    // returned below begin.
+    unsafe {
+        let dem = &mut *DEM.0.get();
+        if dem.n_detectors() == 0 {
+            if let Err(e) = dem.parse(DEM_TEXT) {
+                crate::println!("{}: {}", DEM_NAME, e);
+                return None;
+            }
+        }
+        if let Err(e) = (*WINDOWS.0.get()).build(dem, commit, buffer) {
+            crate::println!("windows of {} + {} rounds: {}", commit, buffer, e);
+            return None;
+        }
+        Some((&*DEM.0.get(), &*WINDOWS.0.get()))
+    }
+}
+
+/// Before a `wstream` run, and before its decoder cores start.
+pub fn prepare_windows() {
+    CLOCK.prepare();
+}
+
+/// The decoder side of a `wstream` run on `core` (1..=3): decode the windows of
+/// this core's logical qubit until core 0 says stop.
+pub fn decode_windows(core: usize) {
+    // Safety: see `Table`; a run is on.
+    let (dem, windows) = unsafe { (&*DEM.0.get(), &*WINDOWS.0.get()) };
+    let mut latency = WINDOW_LATENCY[core - 1].lock();
+    let mut decode_time = WINDOW_DECODE[core - 1].lock();
+    latency.reset();
+    decode_time.reset();
+    let tally = with_scratch(core, |scratch| {
+        rounds::decode_feed(
+            dem,
+            windows,
+            &FEEDS[core - 1],
+            &CLOCK,
+            scratch,
+            &mut latency,
+            &mut decode_time,
+            crate::timer::now,
+            core::hint::spin_loop,
+        )
+    });
+    *WINDOW_TALLY[core - 1].lock() = tally;
+}
+
+/// The hardware side of a `wstream` run (core 0), for `cores` logical qubits.
+#[allow(clippy::too_many_arguments)]
+pub fn produce_rounds(
+    dem: &Dem,
+    windows: &Windows,
+    cores: usize,
+    n: u64,
+    seed: u64,
+    warmup: u64,
+    period: u64,
+) -> Punctuality {
+    let mut scratch = SCRATCH.lock();
+    rounds::produce(
+        dem,
+        windows,
+        &FEEDS[..cores],
+        &CLOCK,
+        n,
+        seed,
+        warmup,
+        period,
+        &mut scratch,
+        crate::timer::now,
+    )
+}
+
+/// After a `wstream` run on `cores` decoder cores: add up what they counted,
+/// and put their times together in `latency` and `decode_time`.
+pub fn collect_windows(
+    cores: usize,
+    latency: &mut Histogram,
+    decode_time: &mut Histogram,
+) -> Tally {
+    latency.reset();
+    decode_time.reset();
+    let mut tally = Tally::default();
+    for c in 0..cores {
+        latency.merge(&WINDOW_LATENCY[c].lock());
+        decode_time.merge(&WINDOW_DECODE[c].lock());
+        tally.add(*WINDOW_TALLY[c].lock());
+    }
+    tally
 }

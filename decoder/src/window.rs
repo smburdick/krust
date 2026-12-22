@@ -113,14 +113,19 @@
 use crate::dem::Dem;
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
+use crate::rounds::masks;
 use crate::sim::{warmup_seed, Scratch, MAX_QUBITS, MAX_VERTICES};
-use crate::{decode, flip, get, words, DecodingGraph, Workspace};
+use crate::{decode, flip, words, DecodingGraph, Workspace};
+use core::fmt;
+use core::ops::Range;
 
 /// Most windows one experiment may be cut into.
 pub const MAX_WINDOWS: usize = 256;
 /// Most edges, added up over all windows. Windows overlap, so an edge is
 /// stored about (commit + buffer) / commit times: twice for commit = buffer.
 pub const MAX_WINDOW_EDGES: usize = 4 * MAX_QUBITS;
+/// Most rounds one experiment may have.
+pub const MAX_ROUNDS: usize = 1024;
 /// The same for vertices (plus two per window, for its incidence lists).
 const MAX_WINDOW_STARTS: usize = 4 * MAX_VERTICES + 2 * MAX_WINDOWS;
 
@@ -129,6 +134,11 @@ const MAX_WINDOW_STARTS: usize = 4 * MAX_VERTICES + 2 * MAX_WINDOWS;
 /// bytes: build it in place (`init_at`), never on a stack.
 pub struct Windows {
     n_windows: usize,
+    commit: usize, // rounds each window commits, and how far beyond it looks
+    buffer: usize,
+    n_rounds: usize,
+    /// Round r's detectors are `round_start[r]..round_start[r + 1]`.
+    round_start: [u32; MAX_ROUNDS + 1],
     spans: [Span; MAX_WINDOWS],
     // Each window's graph, one after another; `Span` says where each starts.
     edges: [[u32; 2]; MAX_WINDOW_EDGES], // in local numbers
@@ -143,7 +153,8 @@ struct Span {
     first: usize,      // global detectors first..end are in the window...
     commit_end: usize, // ...and first..commit_end are in its commit rounds
     end: usize,
-    edges_at: usize, // its edges: edges[edges_at..edges_at + n_edges]
+    last_round: usize, // the last round it looks at
+    edges_at: usize,   // its edges: edges[edges_at..edges_at + n_edges]
     n_edges: usize,
     starts_at: usize, // its incidence lists: inc_start[starts_at..]
 }
@@ -216,12 +227,17 @@ impl Windows {
             first: 0,
             commit_end: 0,
             end: 0,
+            last_round: 0,
             edges_at: 0,
             n_edges: 0,
             starts_at: 0,
         };
         Self {
             n_windows: 0,
+            commit: 0,
+            buffer: 0,
+            n_rounds: 0,
+            round_start: [0; MAX_ROUNDS + 1],
             spans: [NOTHING; MAX_WINDOWS],
             edges: [[0; 2]; MAX_WINDOW_EDGES],
             ids: [0; MAX_WINDOW_EDGES],
@@ -243,6 +259,21 @@ impl Windows {
 
     pub fn n_windows(&self) -> usize {
         self.n_windows
+    }
+
+    pub fn n_rounds(&self) -> usize {
+        self.n_rounds
+    }
+
+    /// The (global) detectors of round `r`.
+    pub fn round(&self, r: usize) -> Range<usize> {
+        self.round_start[r] as usize..self.round_start[r + 1] as usize
+    }
+
+    /// The last round that window `k` looks at: once that has arrived, the
+    /// window can be decoded.
+    pub fn last_round(&self, k: usize) -> usize {
+        self.spans[k].last_round
     }
 
     /// Cut `dem` into windows of `commit` + `buffer` rounds, each starting
@@ -268,6 +299,14 @@ impl Windows {
         // detectors are in round order, it splits them into "before round r"
         // and "round r and after".
         let at_round = |r: usize| (0..n).find(|&v| dem.round(v) as usize >= r).unwrap_or(n);
+
+        if n_rounds > MAX_ROUNDS {
+            return Err("too many rounds");
+        }
+        for r in 0..=n_rounds {
+            self.round_start[r] = at_round(r) as u32;
+        }
+        (self.commit, self.buffer, self.n_rounds) = (commit, buffer, n_rounds);
 
         let (mut n_edges, mut n_starts) = (0, 0); // used so far, over all windows
         for k in 0.. {
@@ -326,6 +365,11 @@ impl Windows {
                 first,
                 commit_end,
                 end,
+                last_round: if last {
+                    n_rounds - 1
+                } else {
+                    start + commit + buffer - 1
+                },
                 edges_at,
                 n_edges: n_edges - edges_at,
                 starts_at: n_starts,
@@ -364,6 +408,17 @@ impl Windows {
     }
 }
 
+/// The line that describes the windows in every report.
+impl fmt::Display for Windows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "windows: {} per shot, each commits {} and looks {} further",
+            self.n_windows, self.commit, self.buffer
+        )
+    }
+}
+
 impl Default for Windows {
     fn default() -> Self {
         Self::new()
@@ -371,6 +426,11 @@ impl Default for Windows {
 }
 
 impl Window<'_> {
+    /// The first (global) detector that is too late for this window.
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
     /// The lit detectors in this window, as the list `decode` wants: local
     /// numbers, in increasing order. Returns how many were written.
     ///
@@ -379,12 +439,19 @@ impl Window<'_> {
     /// this one (see the top of the file). They look just like real ones, and
     /// that's the point: the decoder doesn't need to know about windows.
     ///
-    /// TUNING: this looks at one bit at a time, though most are 0. Going through
-    /// the words and skipping zeros (`trailing_zeros`) would be faster.
+    /// Most detectors are dark, so this doesn't look at them one by one. It
+    /// goes through the 64-bit words, and in each one jumps from lit bit to lit
+    /// bit: `trailing_zeros` is the position of the lowest one, and
+    /// `bits & (bits - 1)` turns that one off. A word without any lit bits
+    /// costs a single test. `masks` hides the detectors of other windows that
+    /// share the first and the last word.
     fn defects(&self, syndrome: &[u64], out: &mut [u32]) -> usize {
         let mut k = 0;
-        for v in self.first..self.end {
-            if get(syndrome, v) {
+        for (i, mask) in masks(self.first..self.end) {
+            let mut bits = syndrome[i] & mask;
+            while bits != 0 {
+                let v = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
                 out[k] = (v - self.first) as u32; // global to local
                 k += 1;
             }
@@ -404,47 +471,55 @@ impl Window<'_> {
     /// `correction` is in local edge numbers, and `syndrome` in global detector
     /// numbers. This is where one is turned into the other.
     ///
-    /// TUNING: this goes through every edge of the window, though a correction
-    /// has only a few. On d5.dem it takes about as long as the decoding itself.
-    /// Skipping the zero words of `correction` would help at once. Better still,
-    /// `decode` could return a list of edges instead of a bit per edge, and then
-    /// the loop would be as short as the correction.
+    /// A window has a thousand edges or so, and a correction only a few of
+    /// them, so this jumps from one to the next as `defects` does. The time it
+    /// takes follows the size of the correction, not of the window.
+    ///
+    /// TUNING: `decode` could return a list of edges instead of a bit per edge.
+    /// Then there would be no words to go through, and none to clear either.
     fn commit(&self, dem: &Dem, correction: &[u64], syndrome: &mut [u64]) -> bool {
         let mut parity = false;
-        for (i, &[u, v]) in self.g.edges.iter().enumerate() {
-            if !get(correction, i) {
-                continue; // not part of the correction
-            }
-            // The commit rounds are local detectors 0..n_commit. The boundary
-            // is numbered end - first, which is never below n_commit, so it
-            // doesn't count as one. In the last window n_commit is end - first,
-            // so every edge has an end below it, and nothing is dropped.
-            if u as usize >= self.n_commit && v as usize >= self.n_commit {
-                continue; // all in the buffer: the next window decides
-            }
-            let e = self.ids[i] as usize; // its number in the DEM
+        for (at, &word) in correction[..words(self.ids.len())].iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let i = at * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1; // done with this one
 
-            // The logical flips once for each committed edge that crosses it.
-            // Parities add up (mod 2), so the windows' answers can be XORed.
-            parity ^= dem.edge_logical(e);
+                // The commit rounds are local detectors 0..n_commit. The
+                // boundary is numbered end - first, which is never below
+                // n_commit, so it doesn't count as one. In the last window
+                // n_commit is end - first, so every edge has an end below it,
+                // and nothing is dropped.
+                let [u, v] = self.g.edges[i];
+                if u as usize >= self.n_commit && v as usize >= self.n_commit {
+                    continue; // all in the buffer: the next window decides
+                }
+                let e = self.ids[i] as usize; // its number in the DEM
 
-            // Undo the error: toggle the detectors at both ends. For an edge
-            // between two commit rounds, this turns off what it explains. For
-            // one that crosses the seam, the far end is what the next window
-            // needs to know: lit if it was dark, dark if it was lit.
-            //
-            // These must be the *global* ends, from the DEM. Locally, an edge
-            // that leaves the window ends in "the boundary", which doesn't say
-            // which detector to toggle.
-            for x in dem.edge(e) {
-                if (x as usize) < dem.n_detectors() {
-                    flip(syndrome, x as usize); // else: the DEM's boundary
+                // The logical flips once for each committed edge that crosses
+                // it. Parities add up (mod 2), so the windows' answers can be
+                // XORed.
+                parity ^= dem.edge_logical(e);
+
+                // Undo the error: toggle the detectors at both ends. For an
+                // edge between two commit rounds, this turns off what it
+                // explains. For one that crosses the seam, the far end is what
+                // the next window needs to know: lit if it was dark, dark if it
+                // was lit.
+                //
+                // These must be the *global* ends, from the DEM. Locally, an
+                // edge that leaves the window ends in "the boundary", which
+                // doesn't say which detector to toggle.
+                for x in dem.edge(e) {
+                    if (x as usize) < dem.n_detectors() {
+                        flip(syndrome, x as usize); // else: the DEM's boundary
+                    }
                 }
             }
         }
         // The invariant from the top of the file.
         debug_assert!(
-            (self.first..self.first + self.n_commit).all(|v| !get(syndrome, v)),
+            masks(self.first..self.first + self.n_commit).all(|(i, m)| syndrome[i] & m == 0),
             "a committed detector is still lit"
         );
         parity
@@ -462,7 +537,8 @@ impl Window<'_> {
 /// the gaps between them.)
 ///
 /// `dl` and `correction` are scratch space: the defect list and the window's
-/// correction, both in local numbers. They can be longer than the window needs.
+/// correction, both in local numbers. They can be longer than the window needs,
+/// and whatever is in them doesn't matter.
 ///
 /// This is one unit of work for a decoder core, so it's what `run` times.
 pub fn decode_window(
@@ -473,6 +549,10 @@ pub fn decode_window(
     dl: &mut [u32],
     correction: &mut [u64],
 ) -> bool {
+    // `decode` clears all of the correction it is given, so give it no more
+    // than this window's edges need: 18 words for d = 5 and 10 rounds, where
+    // the whole of `Scratch::correction` is 256.
+    let correction = &mut correction[..words(w.g.n_qubits())];
     let k = w.defects(syndrome, dl);
     decode(&w.g, ws, &dl[..k], correction);
     w.commit(dem, correction, syndrome)
@@ -565,11 +645,12 @@ pub fn run<F: FnMut() -> u64>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::get;
     use std::fmt::Write;
 
-    fn boxed<T>(init_at: impl FnOnce(*mut T)) -> Box<T> {
+    pub(crate) fn boxed<T>(init_at: impl FnOnce(*mut T)) -> Box<T> {
         let layout = std::alloc::Layout::new::<T>();
         // Safety: every caller below initializes the fresh allocation.
         unsafe {
@@ -597,7 +678,7 @@ mod tests {
     ///                      |        |
     ///   layer 0:  B --e0-- 0 --e1-- 1 --e2-- B
     /// ```
-    fn repetition(d: usize, rounds: usize, p: f64) -> Box<Dem> {
+    pub(crate) fn repetition(d: usize, rounds: usize, p: f64) -> Box<Dem> {
         let checks = d - 1;
         let mut s = format!("detectors {}\n", checks * (rounds + 1));
         for t in 0..=rounds {
@@ -629,7 +710,7 @@ mod tests {
         dem
     }
 
-    fn windows(dem: &Dem, commit: usize, buffer: usize) -> Box<Windows> {
+    pub(crate) fn windows(dem: &Dem, commit: usize, buffer: usize) -> Box<Windows> {
         let mut w = boxed(|p| unsafe {
             Windows::init_at(p);
         });
@@ -638,7 +719,7 @@ mod tests {
     }
 
     /// Failures in n shots decoded window by window (seed 1).
-    fn windowed(dem: &Dem, commit: usize, buffer: usize, n: u64, warmup: u64) -> u64 {
+    pub(crate) fn windowed(dem: &Dem, commit: usize, buffer: usize, n: u64, warmup: u64) -> u64 {
         let ws = windows(dem, commit, buffer);
         let (mut s, mut h, mut t) = (Scratch::boxed(), Histogram::new(), 0u64);
         let fails = run(dem, &ws, n, 1, warmup, &mut s, &mut h, || {
@@ -686,6 +767,11 @@ mod tests {
         assert_eq!(shape(0), (0, 6, 12)); // commits rounds 0-2, sees 0-5
         assert_eq!(shape(1), (6, 12, 18));
         assert_eq!(shape(2), (12, 24, 24)); // the last commits all it sees
+        assert_eq!([0, 1, 2].map(|k| ws.last_round(k)), [5, 8, 11]);
+        assert_eq!(
+            (ws.n_rounds(), ws.round(0), ws.round(11)),
+            (12, 0..2, 22..24)
+        );
 
         // 6 layers of 3 data errors, and 6 of 2 measurement errors: the top
         // layer's lead out of the window, except in the last window, where
@@ -723,6 +809,95 @@ mod tests {
         let k = w.defects(&syndrome, &mut dl);
         assert_eq!(&dl[..k], &[0, 3, 11]); // 6, 9 and 17
         assert_eq!(w.defects(&[0], &mut dl), 0);
+    }
+
+    /// `defects` and `commit` jump over zeros. On random bits they must agree
+    /// with looking at every detector and every edge in turn, in windows that
+    /// don't begin or end with a word (window 1 is detectors 20..60, window 2 is
+    /// 40..80) and whose edges take more than one.
+    #[test]
+    fn skipping_zeros_changes_nothing() {
+        let dem = repetition(5, 29, 0.01); // 4 detectors a layer, 9 edges
+        let ws = windows(&dem, 5, 5);
+        let mut rng = XorShift64::new(7);
+        for round in 0..2000 {
+            for k in 0..ws.n_windows() {
+                let w = ws.window(k);
+                assert!(w.ids.len() > 64 || k == ws.n_windows() - 1);
+                // From about half the bits set to only a few.
+                let mut random = || (0..round % 6).fold(rng.next_u64(), |b, _| b & rng.next_u64());
+
+                let syndrome = [random(), random()]; // 120 detectors
+                let mut dl = [0; 120];
+                let n = w.defects(&syndrome, &mut dl);
+                let lit = (w.first..w.end).filter(|&v| get(&syndrome, v));
+                assert!(lit
+                    .map(|v| (v - w.first) as u32)
+                    .eq(dl[..n].iter().copied()));
+
+                // `commit` takes any set of edges, if every detector it commits
+                // ends up dark: so light the ones that these edges touch.
+                let mut correction = [random(), random(), 0];
+                for i in w.ids.len()..192 {
+                    if get(&correction, i) {
+                        flip(&mut correction, i); // `decode` never sets these
+                    }
+                }
+                let (mut start, mut end, mut parity) = ([0u64; 2], [0u64; 2], false);
+                for (i, &[u, v]) in w.g.edges.iter().enumerate() {
+                    if get(&correction, i) && (u.min(v) as usize) < w.n_commit {
+                        let e = w.ids[i] as usize;
+                        parity ^= dem.edge_logical(e);
+                        for x in dem.edge(e).map(|x| x as usize) {
+                            if x < w.first + w.n_commit {
+                                flip(&mut start, x); // lit now, dark afterwards
+                            } else if x < dem.n_detectors() {
+                                flip(&mut end, x); // dark now, lit afterwards
+                            }
+                        }
+                    }
+                }
+                assert_eq!(w.commit(&dem, &correction, &mut start), parity);
+                assert_eq!(start, end);
+            }
+        }
+    }
+
+    /// `decode_window` clears only the part of its scratch space that it uses,
+    /// so what an earlier, larger window left there must not matter.
+    #[test]
+    fn scratch_can_be_dirty() {
+        let dem = repetition(5, 29, 0.03);
+        let ws = windows(&dem, 5, 5);
+        let g_edges = dem.n_edges();
+        let (mut clean, mut dirty) = (Scratch::boxed(), Scratch::boxed());
+        let mut rng = XorShift64::new(3);
+        for _ in 0..500 {
+            let mut errors = vec![0u64; words(g_edges)];
+            dem.sample(&mut rng, &mut errors);
+            let mut syndrome = [0u64; 2];
+            for e in (0..g_edges).filter(|&e| get(&errors, e)) {
+                for x in dem.edge(e) {
+                    if (x as usize) < dem.n_detectors() {
+                        flip(&mut syndrome, x as usize);
+                    }
+                }
+            }
+            let mut other = syndrome;
+            for k in 0..ws.n_windows() {
+                clean.correction.fill(0);
+                dirty.correction.fill(u64::MAX);
+                dirty.defects.fill(u32::MAX);
+                let go = |s: &mut Scratch, syndrome: &mut [u64]| {
+                    let w = ws.window(k);
+                    let (dl, c) = (&mut s.defects, &mut s.correction);
+                    decode_window(&w, &dem, &mut s.ws, syndrome, dl, c)
+                };
+                assert_eq!(go(&mut clean, &mut syndrome), go(&mut dirty, &mut other));
+                assert_eq!(syndrome, other);
+            }
+            assert_eq!(syndrome, [0; 2]);
+        }
     }
 
     /// Three edges of window 0 of a d = 3 code (commit 3, buffer 3; layer t's

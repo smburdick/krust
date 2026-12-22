@@ -30,6 +30,12 @@ impl Print for Histogram {
     }
 }
 
+/// Print what `write` writes, on the UART, in one piece.
+pub fn print_with(write: impl FnOnce(&mut dyn Write) -> fmt::Result) {
+    let _guard = UART_LOCK.lock_irqsave();
+    let _ = write(&mut Crlf);
+}
+
 /// UART writer that turns "\n" into "\r\n" (the report uses plain "\n").
 struct Crlf;
 
@@ -49,10 +55,12 @@ impl Write for Crlf {
 // the stack, so they live here, behind locks.
 pub static RTT: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 pub static ON_CORE1: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// Per-decode times for the `decode`, `decode1` and `stream` shell commands.
+// Per-decode times for the `decode`, `decode1` and `stream` shell commands, and
+// per window for `wstream`.
 pub static DECODE: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // Due-to-correction times for `stream`, and for `mstream` from when a
-// syndrome was due to its correction being available in order.
+// syndrome was due to its correction being available in order. For `wstream`,
+// from when a window's last round was due to its correction being committed.
 pub static LATENCY: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // `mstream`: from when a syndrome was due to its own decode finishing.
 pub static DECODED: SpinLock<Histogram> = SpinLock::new(Histogram::new());

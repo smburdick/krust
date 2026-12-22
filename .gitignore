@@ -4,6 +4,7 @@ bin
 *.map
 .DS_Store
 *.dem
+__pycache__
 
 # Added by cargo
 

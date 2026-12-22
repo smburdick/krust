@@ -75,6 +75,50 @@ pub fn mstream_args<'a>(
         .then_some((code, d, p, n, seed, period_ns, cores, warmup))
 }
 
+/// The arguments of `wstream`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowArgs {
+    pub n: u64,
+    pub seed: u64,
+    /// Between rounds.
+    pub period_ns: u64,
+    /// Rounds each window commits, and how many more it looks at.
+    pub commit: usize,
+    pub buffer: usize,
+    /// Decoder cores.
+    pub cores: usize,
+    pub warmup: u64,
+}
+
+/// `<n> <seed> <period_ns> <commit> <buffer> <cores> [warmup]`, with
+/// 1..=`max_cores` decoder cores. No code, distance or error rate: they are in
+/// the DEM. The rounds need a clock, so the period can't be 0.
+pub fn wstream_args<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+    max_cores: usize,
+) -> Option<WindowArgs> {
+    let (n, seed) = (number(tokens)?, number(tokens)?);
+    let period_ns = period(tokens)?;
+    let mut size = || usize::try_from(number(tokens)?).ok();
+    let (commit, buffer, cores) = (size()?, size()?, size()?);
+    let ok = (1..=u32::MAX as u64).contains(&n)
+        && seed != 0
+        && period_ns > 0
+        && (1..=1024).contains(&commit)
+        && buffer <= 1024
+        && (1..=max_cores).contains(&cores);
+    let warmup = warmup(tokens)?;
+    ok.then_some(WindowArgs {
+        n,
+        seed,
+        period_ns,
+        commit,
+        buffer,
+        cores,
+        warmup,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +202,42 @@ mod tests {
         assert_eq!(mstream("surf 5 20000 2000 1 10000 4", 3), None);
         assert_eq!(mstream("surf 5 20000 2000 1 10000 2", 1), None); // -smp 2
         assert_eq!(mstream("surf 5 20000 2000 1 10000 1", 0), None); // one core
+    }
+
+    #[test]
+    fn wstream_command() {
+        let wstream = |s: &str| wstream_args(&mut s.split_whitespace(), 3);
+        let args = WindowArgs {
+            n: 1000,
+            seed: 7,
+            period_ns: 2000,
+            commit: 5,
+            buffer: 3,
+            cores: 2,
+            warmup: DEFAULT_WARMUP,
+        };
+        assert_eq!(wstream("1000 7 2000 5 3 2"), Some(args));
+        assert_eq!(
+            wstream("1000 7 2000 5 3 2 0"),
+            Some(WindowArgs { warmup: 0, ..args })
+        );
+        assert!(wstream("1 1 1 1 0 1").is_some(), "no buffer is allowed");
+        for bad in [
+            "",
+            "1000 7 2000 5 3", // no cores
+            "0 7 2000 5 3 2",  // no shots
+            "4294967296 7 2000 5 3 2",
+            "1000 0 2000 5 3 2", // xorshift can't start from 0
+            "1000 7 0 5 3 2",    // rounds need a clock
+            "1000 7 2000 0 3 2", // would never advance
+            "1000 7 2000 1025 3 2",
+            "1000 7 2000 5 1025 2",
+            "1000 7 2000 5 -1 2",
+            "1000 7 2000 5 3 0",
+            "1000 7 2000 5 3 4",     // more cores than there are
+            "1000 7 2000 5 3 2 0 0", // one too many
+        ] {
+            assert_eq!(wstream(bad), None, "{bad:?}");
+        }
     }
 }

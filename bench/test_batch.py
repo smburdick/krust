@@ -57,6 +57,13 @@ DMESG = """#!/bin/sh
 echo 'Booting Linux'
 echo 'Unknown kernel command line parameters "rcu_nocbs=1-3 splash", will be passed to user space.'
 """
+# commands that only root would run: noted down, not done
+ROOT = """#!/bin/sh
+echo "${0##*/} $*" >> FAKE/root
+"""
+FAILS = """#!/bin/sh
+exit 1
+"""
 # macOS doesn't always have sha256sum; the Pi does
 SHA256SUM = """#!PYTHON
 import hashlib, sys
@@ -81,6 +88,20 @@ def run_log(n, seed, period, slow, last):
     return text + last
 
 
+def window_log(name, n, seed, period, slow, last):
+    """The same for a sliding-window run: 10 windows a shot, 2 qubits."""
+    text = (f"{name}: 6 detectors, 9 edges, 9 mechanisms n={n} seed={seed} warmup=1000\n"
+            "windows: 10 per shot, each commits 5 and looks 5 further\n"
+            f"wstream: one round every {period} ns (54 ticks), core 0 -> 2 decoder cores, "
+            "a logical qubit each\n"
+            f"logical failures: {40 + seed} (2 ppm)\n")
+    for label in ("latency", "decode"):
+        text += (f"{label}: {20 * n} samples, 0 >= 1024 ticks\n"
+                 f"  p50          30 ticks  555 ns\n  p99.99       30 ticks  555 ns\n"
+                 f"  max    {slow:>7} ticks  {slow * 1000 // 54} ns\n")
+    return text + f"waited: {n} of {20 * n} windows were complete\n" + last
+
+
 def hist_log(label, n, slow):
     return (f"histogram {label}: {n} samples, counter 54000000 Hz\nlo_ticks,hi_ticks,count\n"
             f"30,30,{n - 1}\n{slow},{slow},1\nend histogram\n")
@@ -92,6 +113,7 @@ class Krust(threading.Thread):
     def __init__(self, fake):
         super().__init__(daemon=True)
         self.fake, self.stop, self.commands, self.hang = fake, False, [], False
+        self.dem = "small.dem"  # what this krust was built with
         self.fd, far = os.openpty()
         tty.setraw(far)
         self.path = os.ttyname(far)
@@ -128,6 +150,10 @@ class Krust(threading.Thread):
                     self.n = int(words[4])
                     self.say(run_log(self.n, int(words[5]), words[6], 279,
                                      "ran with interrupts masked on every core\n"))
+                elif words[0] == "wstream":
+                    self.n = 20 * int(words[1])
+                    self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
+                                        "ran with interrupts masked on every core\n"))
                 elif words[0] == "hist":
                     self.say(hist_log((words + ["decode"])[1], self.n, 279))
                 self.say("krust> ")
@@ -146,6 +172,8 @@ class Batch(unittest.TestCase):
         for path, text in (("stubs/ssh", SSH), ("stubs/scp", SCP), ("stubs/sudo", SUDO),
                            ("stubs/reboot", REBOOT), ("stubs/vcgencmd", VCGENCMD),
                            ("stubs/sha256sum", SHA256SUM), ("stubs/dmesg", DMESG),
+                           ("stubs/sysctl", ROOT), ("stubs/systemctl", ROOT),
+                           ("stubs/swapoff", FAILS),
                            ("repo/" + batch.BENCH, BENCH), ("repo/" + batch.KRUST, "krust"),
                            ("boot/firmware/config.txt", "[pi4]\narm_boost=1\n"),
                            ("boot/firmware/cmdline.txt", CMDLINE + "\n"),
@@ -157,6 +185,13 @@ class Batch(unittest.TestCase):
 import sys
 sys.path[:0] = [{os.path.dirname(os.path.abspath(__file__))!r}]
 from test_batch import *
+if sys.argv[1] == "--dem":
+    _, dem, n, seed, _, _, _, _, period = sys.argv[1:10]
+    n, seed = int(n), int(seed)
+    print("bench: config: cpu=1 mlock fifo")
+    print(window_log(os.path.basename(dem), n, seed, period, 600, ""), end="")
+    print(hist_log("latency", 20 * n, 600) + hist_log("decode", 20 * n, 600), end="")
+    sys.exit(0 if os.path.exists(dem) else 1)
 _, _, _, n, seed, _, period = sys.argv[1:8]
 n, seed = int(n), int(seed)
 print("bench: config: " + ("cpu=1 mlock fifo" if "--fifo" in sys.argv else "untuned"))
@@ -221,7 +256,7 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
     def test_whole_batch(self):
         out, error = self.batch()
         self.assertIsNone(error, out)
-        self.assertIn("this kernel ignores rcu_nocbs=1-3", out)
+        self.assertIn("had no effect here: rcu_nocbs=1-3", out)
         self.assertEqual(self.logs(), sorted(
             f"{s}-surf-d5-p20000-{t}ns-boot{b}.txt"
             for s in ("krust", "stock", "tuned") for t in (1000, 2000) for b in (1, 2)))
@@ -281,6 +316,57 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertIn("| 2 µs | tuned | 2 | 0.56 (0.56–0.56) | 0.56 (0.56–0.56) | – | "
                       "11.11 (11.11–11.11) |", out)
 
+    def test_windows(self):
+        dem = os.path.join(self.fake, "small.dem")
+        self.write("small.dem", "detectors 6\n" + "".join(f"D {r}\n" for r in range(6))
+                   + "E 0 1 0.1 0\n" + "M 0.1 0\n" * 9)
+        args = ("--dem", dem, "--window", "5,5", "--n", "5000", "--boots", "1")
+        out, error = self.batch(*args, "--systems", "krust,tuned,quiet,bare")
+        self.assertIsNone(error, out)
+        self.assertEqual(self.logs(), sorted(
+            f"{s}-small-w5-5-{t}ns-boot1.txt"
+            for s in ("krust", "tuned", "quiet", "bare") for t in (1000, 2000)))
+        self.assertIn("wstream 5000 1 1000 5 5 2 1000", self.krust.commands)
+        self.assertNotIn("hist decoded", self.krust.commands)  # windows have none
+        self.assertIn(f"--dem {self.fake}/home/small.dem 5000 1 --window 5 5 --stream 1000 "
+                      "--decoders 2 --warmup 1000 --dump --cpu 1 --fifo --mlock\n",
+                      self.read("bench-args"))
+        run, = plot.parse(os.path.join(self.dir, "krust-small-w5-5-1000ns-boot1.txt"))
+        self.assertEqual((run["platform"], run["code"], run["window"], run["period_ns"],
+                          run["decoders"], run["waited"]),
+                         ("krust", "small.dem", (5, 5), 1000, 2, 0.05))
+
+        # what each Linux setup did as root; `swapoff` isn't there, and it says so
+        did = self.read("root")
+        self.assertEqual(did.count("sysctl -w vm.stat_interval=3600"), 2)  # quiet and bare
+        self.assertEqual(did.count("systemctl isolate multi-user.target"), 1)
+        self.assertIn("systemctl stop bluetooth", did)
+        self.assertIn("swapoff -a", out)
+        boots = {b["system"]: b for b in map(json.loads,
+                                             self.read("results/boots.jsonl").splitlines())}
+        self.assertNotIn("mitigations=off", boots["quiet"]["cmdline"])
+        self.assertIn("mitigations=off", boots["bare"]["cmdline"])
+        self.assertIn("swapoff -a", boots["quiet"]["ignored"])
+        self.assertEqual(boots["tuned"]["ignored"], ["rcu_nocbs=1-3"])
+
+        out, error = self.batch(what="summary")
+        self.assertIsNone(error)
+        self.assertIn("small.dem, windows of 5 + 5 rounds, 2 logical qubits, 5,000 shots", out)
+        self.assertIn("| 1 µs | krust | 1 | 0.56 | 0.56 | – | 5.17 | 5.00% |", out)
+
+        # continuing uses the batch's own copy of the DEM; another DEM can't join
+        os.remove(os.path.join(self.dir, "krust-small-w5-5-1000ns-boot1.txt"))
+        self.write("small.dem", "changed since")
+        self.assertIsNone(self.batch(*args, "--systems", "krust")[1])
+        self.assertEqual(len(self.logs()), 8)
+        self.assertIn("different --dem (small.dem)", self.batch(
+            "--dem", self.fake + "/other.dem", "--window", "5,5", "--n", "5000")[1])
+
+        # a krust that was built with something else is noticed
+        os.remove(os.path.join(self.dir, "krust-small-w5-5-1000ns-boot1.txt"))
+        self.krust.dem = "old.dem"
+        self.assertIn("krust ran old.dem", self.batch(*args, "--systems", "krust")[1])
+
     def test_different_failure_counts(self):
         self.assertIsNone(self.batch("--systems", "krust", "--boots", "1")[1])
         self.write("bench-wrong", "")
@@ -298,6 +384,67 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
             _, error = self.batch("--systems", system, "--boots", "1")
             self.assertIn("wrong command line", error)
         self.assertEqual(self.logs(), [])
+
+    def test_other_kernels(self):
+        args = ("--boots", "1", "--periods", "1000", "--systems")
+        _, error = self.batch(*args, "rt,nohz")
+        self.assertIn("rt needs /boot/firmware/kernel8_rt.img", error)
+        self.assertIn("sudo apt install linux-image-rpi-v8-rt", error)
+        self.assertIn("nohz needs", error)
+        for name in ("rt", "nohz", "nohz_rt"):
+            self.write(f"boot/firmware/kernel8_{name}.img", "")
+        # This Pi boots its usual kernel all the same, and that is noticed.
+        for system in ("rt", "nohz-off", "nohz", "nohz-rt"):
+            self.assertIn("not this setup", self.batch(*args, system)[1])
+            self.assertIn("kernel=kernel8_", self.read("boot/firmware/tryboot.txt"))
+        self.assertEqual(self.logs(), [])
+
+        def uname(release, version):
+            self.write("stubs/uname", "#!/bin/sh\ncase $1 in -r) echo '" + release + "';; "
+                       "*) echo '" + version + "';; esac\n")
+            os.chmod(os.path.join(self.fake, "stubs/uname"), 0o755)
+
+        def runs(system):
+            return self.batch(*args, system)[1] is None
+        no_tick = "sys/devices/system/cpu/nohz_full"
+        uname("6.18.65-v8-nohz", "#1 SMP PREEMPT")
+        self.write(no_tick, "(null)\n")
+        self.assertTrue(runs("nohz-off"))
+        self.assertFalse(runs("nohz") or runs("nohz-rt") or runs("rt"))
+        self.write(no_tick, "1-3\n")
+        self.assertTrue(runs("nohz"))
+        self.assertFalse(runs("nohz-rt"))
+        uname("6.18.65-v8-nohz-rt", "#1 SMP PREEMPT_RT")
+        self.assertTrue(runs("nohz-rt"))
+        self.assertEqual(len(self.logs()), 3)
+
+    def test_krust_config(self):
+        args = ("--boots", "1", "--periods", "1000", "--systems", "krust")
+        extra = ("--krust-config", "core_freq_min=500")
+        self.assertIsNone(self.batch(*args, *extra)[1])
+        log, = self.logs()
+        self.assertIn("# config.txt: core_freq_min=500", self.read("results/" + log))
+        self.assertIn("different --krust-config", self.batch(*args)[1])
+        self.assertIsNone(self.batch(*args, *extra)[1])
+
+    def test_figures(self):
+        try:
+            import matplotlib  # noqa: F401
+        except ImportError:
+            self.skipTest("no matplotlib")
+        import compare
+        self.assertEqual(set(compare.STYLE), set(batch.SYSTEMS))
+        self.assertEqual(list(plot.SYSTEMS), batch.SYSTEMS)
+        _, error = self.batch("--boots", "2", "--periods", "2000,1000", "--systems",
+                              "krust,stock")
+        self.assertIsNone(error)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sys.argv = ["compare.py", self.dir]
+            compare.main()
+        self.assertEqual(sorted(os.path.basename(f) for f in glob.glob(self.dir + "/*.png")),
+                         ["latency-1000ns.png", "latency-2000ns.png", "overview.png"])
+        with self.assertRaisesRegex(SystemExit, "no finished runs of those systems"):
+            compare.load(self.dir, "latency", ["tuned"])
 
     def test_krust_hangs(self):
         self.krust.hang = True

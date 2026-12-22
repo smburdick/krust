@@ -60,9 +60,25 @@ and Linux, several boots of each in random order, every histogram saved.
 
 ```sh
 python3 bench/batch.py check                      # is everything set up?
-python3 bench/batch.py run results/pi4/first      # krust, stock, tuned; 1M shots, 5 boots
+python3 bench/batch.py run results/pi4/first      # krust, stock, tuned; 1M shots, a boot each
+python3 bench/batch.py run results/pi4/first --boots 5   # four more of each
 python3 bench/batch.py summary results/pi4/first  # a table, any time
+python3 bench/compare.py results/pi4/first        # figures, any time
 ```
+
+For sliding windows, give it a detector error model (made by
+`tools/dem_export.py`) and the window's size:
+
+```sh
+python3 bench/batch.py run results/pi4/windows --dem d5r50.dem --window 5,5
+```
+
+That builds the DEM into krust and runs its `wstream` command, against
+`bench --dem d5r50.dem --window 5 5 --stream NS` on Linux. A round arrives every
+`NS` nanoseconds, each decoder core looks after a logical qubit of its own, and
+the latency is from a window's last round being due until its correction is
+committed. By hand, krust needs the file when it's built:
+`KRUST_DEM=d5r50.dem make pi4`.
 
 It drives Linux over SSH and krust over the serial line, starting each through
 `tryboot.txt`, so the Pi's own `config.txt` and `cmdline.txt` stay as they are
@@ -70,6 +86,10 @@ and a power cycle always brings its usual Linux back. If it stops, the same
 command continues. `python3 bench/batch.py run --help` lists the options;
 `LINUX` at the top of the script is the list of Linux setups. Keep the Mac
 plugged in with its lid open. `bench/test_batch.py` tests it without a Pi.
+
+`bench/compare.py` draws, into the same directory, `overview.png` (median, p99,
+p99.99 and slowest sample of every system) and, for each period,
+`latency-<period>ns.png`: a histogram per system and all their tails.
 
 ## Warm-up
 

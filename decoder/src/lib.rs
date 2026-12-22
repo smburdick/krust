@@ -7,6 +7,7 @@ pub mod pool;
 pub mod queue;
 mod repetition;
 pub mod rng;
+pub mod rounds;
 pub mod sim;
 pub mod stream;
 mod surface;

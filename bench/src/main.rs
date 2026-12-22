@@ -12,7 +12,9 @@
 //! With `--dem`, the shots come from a detector error model instead of a
 //! built-in code: a file written by `tools/dem_export.py`, sampled and
 //! decoded whole by `decoder::dem::run`, or with `--window`, a few rounds at
-//! a time by `decoder::window::run`.
+//! a time by `decoder::window::run`. With `--window` and `--stream` it runs
+//! krust's `wstream`: rounds arrive on a clock, and each decoder thread decodes
+//! the windows of its own logical qubit (`decoder::rounds`).
 //!
 //! As PID 1 (inside the initramfs `run.sh` builds) it also mounts /proc
 //! and powers the machine off when it is done.
@@ -22,6 +24,7 @@ mod sys;
 use decoder::dem::{self, Dem};
 use decoder::hist::Histogram;
 use decoder::pool::{self, Pool, Times};
+use decoder::rounds::{self, Clock, Feed};
 use decoder::sim::{self, Code, Scratch};
 use decoder::window::{self, Windows};
 
@@ -31,7 +34,7 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   rep: d in 2..=1024   surf: odd d in 3..=31
   p_ppm in 0..=1000000, n >= 1, seed != 0
   --dem FILE  decode shots of a detector error model, a file written by
-              tools/dem_export.py (not with --stream yet)
+              tools/dem_export.py
   --window C B  with --dem: decode in windows that each commit C rounds and
               look B rounds further; times are then per window, not per shot
   --warmup N  N untimed shots first (default 1000)
@@ -41,6 +44,8 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   --mlock     lock all memory          (Linux, root)
   --stream NS krust's mstream: a syndrome every NS ns (0: as fast as
               they're taken), decoded by --decoders threads as they arrive
+              With --dem and --window, krust's wstream: a round every NS ns
+              (at least 1), and a logical qubit for each decoder thread
   --decoders K decoder threads for --stream, 1..=8 (default 1); with --cpu N
               the producer is pinned to CPU N and the decoders to N+1..N+K";
 
@@ -107,8 +112,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     }
     let num = |s: &str| s.parse::<u64>().map_err(|_| format!("not a number: {s}"));
     let (code, d, p_ppm, n, seed) = if dem.is_some() {
-        if stream.is_some() {
-            return Err("--dem doesn't work with --stream yet".into());
+        if stream.is_some() && window.is_none() {
+            return Err("--dem with --stream needs --window".into());
+        }
+        if stream == Some(0) {
+            return Err("--stream with --window needs a period: rounds come on a clock".into());
         }
         let [n, seed] = pos[..] else {
             return Err("--dem takes 2 arguments: <n> <seed>".into());
@@ -236,6 +244,13 @@ fn load(o: &Opts) -> Result<Loaded, String> {
         (Some(dem), Some((commit, buffer))) => Some(cut(dem, commit, buffer)?),
         _ => None,
     };
+    if let Some(w) = &windows {
+        // the histograms count in a u32
+        let k = if o.stream.is_some() { o.decoders } else { 1 };
+        if o.n.saturating_mul((w.n_windows() * k) as u64) > u32::MAX as u64 {
+            return Err("too many windows to count: at most 4294967295".into());
+        }
+    }
     Ok((dem, windows))
 }
 
@@ -311,7 +326,10 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
     println!("bench: config: {}", config.join(" "));
 
     if let Some(period_ns) = o.stream {
-        run_stream(o, period_ns, freq);
+        match (dem, windows) {
+            (Some(dem), Some(windows)) => run_windows(o, dem, windows, period_ns, freq),
+            _ => run_stream(o, period_ns, freq),
+        }
         return;
     }
 
@@ -380,12 +398,8 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
             o.warmup
         ),
     }
-    if let (Some(windows), Some((commit, buffer))) = (windows, o.window) {
-        println!(
-            "windows: {} per shot, each commits {commit} and looks {buffer} further; \
-             decode times are per window",
-            windows.n_windows()
-        );
+    if let Some(windows) = windows {
+        println!("{windows}; decode times are per window");
     }
     println!(
         "logical failures: {} ({} ppm)",
@@ -441,17 +455,7 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
             let (code, d, cpu, fifo) = (o.code, o.d, o.cpu.map(|c| c + 1 + w), o.fifo);
             let ready = ready.clone();
             std::thread::spawn(move || {
-                let mut notes = Vec::new();
-                if let Some(cpu) = cpu {
-                    if let Err(e) = sys::pin_to_cpu(cpu) {
-                        notes.push(format!("pin to CPU {cpu} FAILED ({e})"));
-                    }
-                }
-                if fifo {
-                    if let Err(e) = sys::set_fifo(50) {
-                        notes.push(format!("SCHED_FIFO FAILED ({e})"));
-                    }
-                }
+                let notes = settle(cpu, fifo);
                 let mut scratch = boxed_scratch();
                 ready.wait();
                 let before = sys::current_cpu();
@@ -575,6 +579,147 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
         dt.dump(&mut text, "decode", freq).unwrap();
         print!("{text}");
     }
+}
+
+/// Put this decoder thread on its own CPU and make it SCHED_FIFO, if asked.
+/// Returns what went wrong.
+fn settle(cpu: Option<usize>, fifo: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(cpu) = cpu {
+        if let Err(e) = sys::pin_to_cpu(cpu) {
+            notes.push(format!("pin to CPU {cpu} FAILED ({e})"));
+        }
+    }
+    if fifo {
+        if let Err(e) = sys::set_fifo(50) {
+            notes.push(format!("SCHED_FIFO FAILED ({e})"));
+        }
+    }
+    notes
+}
+
+/// `--dem`, `--window` and `--stream` together: krust's `wstream`. This thread
+/// publishes the rounds; `o.decoders` threads, each on the next CPU, decode the
+/// windows of a logical qubit each.
+fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64) {
+    let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
+    if period == 0 {
+        println!("bench: the period is shorter than a tick of the {freq} Hz counter");
+        return;
+    }
+    let feeds: Vec<Feed> = (0..o.decoders).map(|_| Feed::new()).collect();
+    let clock = Clock::new();
+    clock.prepare(); // before any decoder starts
+
+    // Why a barrier: see `run_stream`.
+    let ready = std::sync::Barrier::new(o.decoders + 1);
+    std::thread::scope(|scope| {
+        let decoders: Vec<_> = feeds
+            .iter()
+            .enumerate()
+            .map(|(w, feed)| {
+                let (cpu, fifo) = (o.cpu.map(|c| c + 1 + w), o.fifo);
+                let (clock, ready) = (&clock, &ready);
+                scope.spawn(move || {
+                    let notes = settle(cpu, fifo);
+                    let mut scratch = boxed_scratch();
+                    let mut latency = Box::new(Histogram::new());
+                    let mut decode_time = Box::new(Histogram::new());
+                    ready.wait();
+                    let before = sys::current_cpu();
+                    let tally = rounds::decode_feed(
+                        dem,
+                        windows,
+                        feed,
+                        clock,
+                        &mut scratch,
+                        &mut latency,
+                        &mut decode_time,
+                        clock::now,
+                        std::hint::spin_loop,
+                    );
+                    let cpus = (before, sys::current_cpu());
+                    (tally, latency, decode_time, cpus, notes)
+                })
+            })
+            .collect();
+
+        let mut scratch = boxed_scratch();
+        ready.wait(); // every decoder on its own CPU
+        let irq_before = sys::interrupts();
+        let producer_cpu = sys::current_cpu();
+        let punctuality = rounds::produce(
+            dem,
+            windows,
+            &feeds,
+            &clock,
+            o.n,
+            o.seed,
+            o.warmup,
+            period,
+            &mut scratch,
+            clock::now,
+        );
+        let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
+        let irq_after = sys::interrupts();
+
+        // -- results, as krust prints them --------------------------------
+        let mut tally = rounds::Tally::default();
+        let mut latency = Box::new(Histogram::new());
+        let mut decode_time = Box::new(Histogram::new());
+        for (t, l, d, ..) in &results {
+            tally.add(*t);
+            latency.merge(l);
+            decode_time.merge(d);
+        }
+        let path = std::path::Path::new(o.dem.as_deref().unwrap_or(""));
+        let mut text = String::new();
+        rounds::Report {
+            name: &path.file_name().unwrap_or_default().to_string_lossy(),
+            dem,
+            windows,
+            n: o.n,
+            seed: o.seed,
+            warmup: o.warmup,
+            period_ns,
+            period,
+            decoders: o.decoders,
+            producer: "producer",
+            decoder: "thread",
+            punctuality,
+            tally,
+            latency: &latency,
+            decode_time: &decode_time,
+            freq,
+        }
+        .write(&mut text)
+        .expect("formatting to a String");
+        print!("{text}");
+
+        // -- where everything ran, and what the OS did meanwhile ----------
+        let cpu = |c: Option<usize>| c.map_or("?".to_string(), |c| c.to_string());
+        println!("bench: producer on CPU {}", cpu(producer_cpu));
+        for (w, (_, _, _, (a, b), notes)) in results.iter().enumerate() {
+            println!(
+                "bench: decoder {} on CPU {} (start) / {} (end)",
+                w + 1,
+                cpu(*a),
+                cpu(*b)
+            );
+            for n in notes {
+                println!("bench: decoder {}: {}", w + 1, n);
+            }
+        }
+        if let (Some(before), Some(after)) = (irq_before, irq_after) {
+            print_interrupt_deltas(&before, &after);
+        }
+        if o.dump {
+            let mut text = String::new();
+            latency.dump(&mut text, "latency", freq).unwrap();
+            decode_time.dump(&mut text, "decode", freq).unwrap();
+            print!("{text}");
+        }
+    });
 }
 
 fn report(what: &str, r: std::io::Result<()>) {

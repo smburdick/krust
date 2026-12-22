@@ -11,12 +11,15 @@ log doesn't record.
     python3 bench/plot.py results/krust.txt results/tuned-sparse*.txt \\
         -o results/d13_sparse_decode_latency.png
 
-Streaming runs (krust's `stream` and `mstream`, `bench --stream`) have more
-than one histogram each. --metric says which to plot:
+Streaming runs (krust's `stream`, `mstream` and `wstream`, `bench --stream`)
+have more than one histogram each. --metric says which to plot:
 
     decode   the decode alone (the default, and all that other runs have)
     decoded  from when a shot was due until its own decode finished
     latency  from when it was due until its correction was available in order
+
+In sliding-window runs, each sample is a window, not a shot, and latency counts
+from when the window's last round was due. They have no `decoded`.
 
     python3 bench/plot.py --metric latency krust.txt "fair server off=iso2.txt" \\
         -o latency.png
@@ -75,6 +78,20 @@ def nuttx_label(config, text):
         return "NuttX pinned (CPU 1, SCHED_FIFO, 1 kHz tick)"
     return f"NuttX default ({config})"
 
+# bench/batch.py names each log's system in its first line; here for people
+SYSTEMS = {
+    "krust": "krust",
+    "stock": "stock Linux",
+    "isolated": "isolated Linux",
+    "tuned": "tuned Linux",
+    "quiet": "quiet Linux",
+    "bare": "bare Linux",
+    "rt": "RT Linux",
+    "nohz-off": "our build, tick on",
+    "nohz": "no-tick Linux",
+    "nohz-rt": "no-tick RT Linux",
+}
+
 METRICS = {  # histogram label -> how the figure names it
     "decode": "decode time",
     "decoded": "time until decoded",
@@ -108,6 +125,8 @@ def platform_of(before, after):
 def label_of(run, text):
     """A run's legend label, for its platform and how it was set up."""
     platform, config, stream = run["platform"], run["config"], run["period_ns"] is not None
+    if run["system"]:
+        return SYSTEMS.get(run["system"], run["system"])
     if platform == "freertos":
         return freertos_label(config)
     if platform == "nuttx":
@@ -131,6 +150,7 @@ def parse(path):
     every histogram label (METRICS) its summary, in ticks, and its buckets."""
     with open(path, errors="replace") as f:
         text = f.read().replace("\r", "")
+    system = re.match(r"# system: (\S+)", text)
     runs, cur = [], None
     starts = []  # where in the text each run's header is
     at = 0
@@ -142,8 +162,8 @@ def parse(path):
         if m or dem:
             if hist:
                 break  # cut short: reported below
-            cur = dict(file=path, core=None, period_ns=None, decoders=None, hists={},
-                       summaries={})
+            cur = dict(file=path, system=system[1] if system else None, core=None, period_ns=None, decoders=None, window=None,
+                       waited=None, hists={}, summaries={})
             starts.append(start)
             if m:
                 cur.update(code=m[1], d=int(m[2]), p=int(m[3]), n=int(m[4]),
@@ -159,7 +179,12 @@ def parse(path):
             cur["fails"] = int(m[1])
         elif m := re.match(r"ran on core (\d)", line):
             cur["core"] = int(m[1])
-        elif m := re.match(r"m?stream: one syndrome every (\d+) ns", line):
+        elif m := re.match(r"windows: \d+ per shot, each commits (\d+) and looks (\d+) further",
+                           line):
+            cur["window"] = (int(m[1]), int(m[2]))
+        elif m := re.match(r"waited: (\d+) of (\d+) windows", line):
+            cur["waited"] = int(m[1]) / int(m[2])
+        elif m := re.match(r"(?:m?stream: one syndrome|wstream: one round) every (\d+) ns", line):
             cur["period_ns"] = int(m[1])
             k = re.search(r"-> (\d+) decoder", line)
             cur["decoders"] = int(k[1]) if k else 1
@@ -242,7 +267,9 @@ def main():
     if a.metric == "decode" and any("latency" in r["hists"] for r in runs):
         print("note: these are streaming runs, and this plots only their decode times; "
               "for the whole delay use --metric latency", file=sys.stderr)
-    name, unit = METRICS[a.metric], "decodes" if a.metric == "decode" else "shots"
+    name = METRICS[a.metric]
+    unit = ("windows" if all(r["window"] for r in runs) else
+            "decodes" if a.metric == "decode" else "shots")
 
     import matplotlib
     matplotlib.use("Agg")
@@ -253,7 +280,7 @@ def main():
     for r in runs:
         groups.setdefault(r["label"], []).append(r)
     keys = {(r["code"], r["d"], r["p"], r["n"], r["warmup"], r["period_ns"],
-             r["decoders"]) for r in runs}
+             r["decoders"], r["window"]) for r in runs}
     if len(keys) != 1:
         print("warning: the runs are not all the same experiment:", keys, file=sys.stderr)
     # runs with the same seed decoded the same shots (bench/batch.py gives each
@@ -363,22 +390,31 @@ def main():
         a2.spines[s].set_visible(False)
     a2.legend(frameon=False, loc="upper right", fontsize=9.5, handlelength=2.6)
 
-    code = "Rotated surface code" if r0["code"].startswith("rotated") else r0["code"].capitalize()
+    code = ("Rotated surface code" if r0["code"].startswith("rotated") else
+            r0["code"] if r0["d"] is None else  # a DEM's file name
+            r0["code"].capitalize())
     per = sorted({len(rs) for rs in groups.values()})
     per = f"{per[0]} run{'s' if per[0] > 1 else ''}" if len(per) == 1 else "runs"
     fig.text(0.065, 0.962, " vs ".join(l.split(" (")[0] for l in groups) + f": {name}, same input",
              fontsize=14.5, fontweight="bold")
     what = (code if r0["d"] is None
             else f"{code} d = {r0['d']}, code-capacity noise p = {r0['p'] / 1e4:g}%")
-    if r0["period_ns"] is not None:
+    if r0["window"]:
+        what += ", windows of {} + {} rounds".format(*r0["window"])
+        if r0["period_ns"] is not None:
+            k = r0["decoders"]
+            what += (f", a round every {r0['period_ns'] / 1000:g} µs, "
+                     f"{k} logical qubit{'s' if k > 1 else ''}")
+    elif r0["period_ns"] is not None:
         k = r0["decoders"]
         what += f", one every {r0['period_ns'] / 1000:g} µs, {k} decoder core{'s' if k > 1 else ''}"
     same = (f"{fails[0][1]} logical failures in every run" if len(seeds) == 1
             else "The same logical failures on every platform, seed by seed")
     fig.text(0.065, 0.93,
              f"{what}, seed{'s' if len(seeds) > 1 else ''} {', '.join(map(str, seeds))}  ·  "
-             f"{per} × {r0['n']:,} {unit} per platform\n"
-             f"{same}  ·  {r0['warmup']:,} untimed warm-up decodes before each run",
+             f"{per} × {r0['n']:,} {'shots' if r0['window'] else unit} per platform\n"
+             f"{same}  ·  {r0['warmup']:,} untimed warm-up "
+             f"{'shots' if r0['window'] else 'decodes'} before each run",
              fontsize=10.5, color=ink2, va="top", linespacing=1.45)
     note = a.note if a.note is not None else default_note(
         {r["platform"] for r in runs}, {r["freq"] for r in runs})

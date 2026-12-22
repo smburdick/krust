@@ -87,6 +87,18 @@ impl Histogram {
         self.buckets[bucket(ticks)] += 1;
     }
 
+    /// Add all of another histogram's samples, as if they had been recorded
+    /// here: decoder cores each keep their own and put them together at the end.
+    pub fn merge(&mut self, other: &Histogram) {
+        for (a, b) in self.buckets.iter_mut().zip(&other.buckets) {
+            *a += b;
+        }
+        self.count += other.count;
+        self.above_exact += other.above_exact;
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+    }
+
     pub fn count(&self) -> u32 {
         self.count
     }
@@ -293,6 +305,31 @@ mod tests {
         }
         let p = h.percentile(50_000).unwrap();
         assert!((30_000..=30_000 * 65 / 64).contains(&p) || p == 30_000);
+    }
+
+    /// Merging two halves gives the same histogram as recording everything in
+    /// one, and an empty one changes nothing.
+    #[test]
+    fn merge() {
+        let dump = |h: &Histogram| {
+            let mut s = String::new();
+            h.report(&mut s, "x", 1).unwrap();
+            h.dump(&mut s, "x", 1).unwrap();
+            s
+        };
+        let (mut a, mut b, mut all) = (Histogram::new(), Histogram::new(), Histogram::new());
+        for i in 0..5_000u64 {
+            let t = i * i % 7_919; // some above EXACT, some below
+            if i % 3 == 0 { &mut a } else { &mut b }.record(t);
+            all.record(t);
+        }
+        a.merge(&b);
+        assert_eq!(dump(&a), dump(&all));
+        a.merge(&Histogram::new());
+        assert_eq!(dump(&a), dump(&all));
+        let mut empty = Histogram::new();
+        empty.merge(&all);
+        assert_eq!(dump(&empty), dump(&all));
     }
 
     #[test]

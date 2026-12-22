@@ -2,9 +2,17 @@
 """Run streaming experiments on the Raspberry Pi 4, unattended.
 
     python3 bench/batch.py check                         # is everything set up?
-    python3 bench/batch.py run results/pi4/first         # 1M shots, 5 boots
+    python3 bench/batch.py run results/pi4/first         # 1M shots, a boot of each system
+    python3 bench/batch.py run results/pi4/first --boots 5     # four more of each
     python3 bench/batch.py run results/pi4/long --n 100000000 --periods 1000
     python3 bench/batch.py summary results/pi4/first     # a table, any time
+    python3 bench/compare.py results/pi4/first           # figures, any time
+
+    # sliding windows: rounds of a detector error model, 5 to commit + 5 of buffer
+    python3 bench/batch.py run results/pi4/windows --dem d5r50.dem --window 5,5
+
+With --dem, every decoder core looks after a logical qubit of its own (krust's
+`wstream`), and --periods is the time between rounds, not shots.
 
 `run` builds krust and the bench, copies both to the Pi, then, `--boots` times
 over, boots each system once (in a random order, so that drift such as heating
@@ -51,6 +59,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = "target/aarch64-unknown-linux-musl/release/bench"
 KRUST = "bin/kernel8.img"
 BOOT = "/boot/firmware"
+DRAW = 10e-9  # rough time for the Pi to draw one error mechanism of a DEM, in s
 CLOCK_KHZ = 1_500_000  # every system runs at this, or they can't be compared
 WARMUP = 1000
 
@@ -70,20 +79,72 @@ kernel_address=0x80000
 # reports what a kernel ignores, and records it in boots.jsonl.
 ISOLATE = ("isolcpus=domain,managed_irq,1-3 rcu_nocbs=1-3 irqaffinity=0 "
            "nowatchdog nosoftlockup")
+# The same, and no tick on cores 1 to 3 (needs CONFIG_NO_HZ_FULL).
+NO_TICK = ISOLATE.replace("isolcpus=", "isolcpus=nohz,") + " nohz_full=1-3"
 TUNED = "--cpu 1 --fifo --mlock"
-# The Linux setups. cmdline: added to the kernel's command line. bench: the
-# bench's own options. fair_server: False turns off the scheduler's reserve of
-# 5% of every core for ordinary tasks. config: extra lines for config.txt, for
-# instance kernel=... to boot another kernel.
+# Settings that each remove a rare visit from the kernel to a decoder core.
+QUIET = [
+    "sysctl -w vm.stat_interval=3600",  # memory statistics hourly, not every second
+    "sysctl -w kernel.timer_migration=0",  # timers stay where they were set
+    "sysctl -w vm.compact_unevictable_allowed=0",  # leave locked memory where it is
+    "swapoff -a",
+]
+# Things that run now and then, and share the L2 cache and memory with us. Each
+# may not be installed, so failing to stop one is fine.
+SERVICES = ("apt-daily.timer apt-daily-upgrade.timer man-db.timer fstrim.timer "
+            "e2scrub_all.timer logrotate.timer dpkg-db-backup.timer cron bluetooth "
+            "avahi-daemon ModemManager udisks2 packagekit cups systemd-timesyncd")
+BARE = [
+    "systemctl isolate multi-user.target",  # no desktop
+    f"for s in {SERVICES}; do systemctl stop $s 2>/dev/null; done; true",
+]
+
+
+def linux(cmdline="", bench="", fair_server=True, root=(), kernel=None, proof="true", get=""):
+    """A way to set up Linux.
+
+    cmdline      added to the kernel's command line
+    bench        the bench's own options
+    fair_server  False turns off the scheduler's reserve of 5% of every core for
+                 ordinary tasks
+    root         commands to run as root after booting
+    kernel       another kernel image in /boot/firmware, instead of the usual one
+    proof        a command that succeeds only if this setup really came up
+    get          how to get the kernel, if it isn't there
+    """
+    return dict(cmdline=cmdline, bench=bench, fair_server=fair_server, root=root, kernel=kernel,
+                proof=proof, get=get)
+
+
+OURS = "see bench/linux/README.md: a kernel of our own"
+# From stock to bare, each setup is the one before plus something, so that the
+# difference between two neighbours is what that something does. The others are
+# `tuned` on another kernel. nohz-off is there to tell the two apart: the same
+# kernel as nohz, with its tick left on.
 LINUX = {
-    "stock": dict(cmdline="", bench="", fair_server=True, config=""),
-    "isolated": dict(cmdline=ISOLATE, bench=TUNED, fair_server=True, config=""),
-    "tuned": dict(cmdline=ISOLATE, bench=TUNED, fair_server=False, config=""),
+    "stock": linux(),
+    "isolated": linux(ISOLATE, TUNED),
+    "tuned": linux(ISOLATE, TUNED, fair_server=False),
+    "quiet": linux(ISOLATE + " rcupdate.rcu_normal_after_boot=1", TUNED, fair_server=False,
+                   root=QUIET),
+    "bare": linux(ISOLATE + " rcupdate.rcu_normal_after_boot=1 mitigations=off nokaslr", TUNED,
+                  fair_server=False, root=QUIET + BARE),
+    "rt": linux(ISOLATE, TUNED, fair_server=False, kernel="kernel8_rt.img",
+                proof="uname -v | grep -q PREEMPT_RT",
+                get="on the Pi: sudo apt install linux-image-rpi-v8-rt"),
+    "nohz-off": linux(ISOLATE, TUNED, fair_server=False, kernel="kernel8_nohz.img",
+                      proof="uname -r | grep -q nohz && ! grep -q 1 "
+                            "/sys/devices/system/cpu/nohz_full", get=OURS),
+    "nohz": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz.img",
+                  proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS),
+    "nohz-rt": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz_rt.img",
+                     proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full && "
+                           "uname -v | grep -q PREEMPT_RT", get=OURS),
 }
 SYSTEMS = ["krust", *LINUX]
 # Removed from the Pi's cmdline.txt first, so that stock means stock
 ISOLATION_ARGS = ("isolcpus", "nohz_full", "rcu_nocbs", "irqaffinity", "nowatchdog",
-                  "nosoftlockup")
+                  "nosoftlockup", "rcupdate.rcu_normal_after_boot", "mitigations", "nokaslr")
 
 
 class Failed(Exception):
@@ -158,7 +219,8 @@ class Pi:
         self.write(f"{BOOT}/cmdline-batch.txt", " ".join(words + setup["cmdline"].split()))
         config = self.sh(f"cat {BOOT}/config.txt")
         self.write(f"{BOOT}/tryboot.txt",
-                   f"{config}\n[all]\ncmdline=cmdline-batch.txt\n{setup['config']}")
+                   f"{config}\n[all]\ncmdline=cmdline-batch.txt\n"
+                   + (f"kernel={setup['kernel']}\n" if setup["kernel"] else ""))
         old = self.boot_id()
         self.restart(tryboot=True)
         self.wait_for_linux(old)
@@ -170,12 +232,18 @@ class Pi:
         if missing or extra:
             raise Failed(f"Linux booted with the wrong command line (missing {missing}, "
                          f"unexpected {extra}): did tryboot.txt take effect?")
+        if self.try_sh(setup["proof"])[0]:
+            raise Failed(f"Linux booted, but not this setup: `{setup['proof']}` fails. It runs "
+                         + self.sh("uname -a").strip())
         # a kernel built without a feature shows its setting in /proc/cmdline
         # all the same, and says so only in the boot log
         unknown = self.sh("sudo -n dmesg | grep -m1 'Unknown kernel command line' || true")
         ignored = [w for w in setup["cmdline"].split() if w in unknown]
+        for command in setup["root"]:
+            if self.try_sh(f"sudo -n sh -c '{command}'")[0]:
+                ignored.append(command)
         if ignored:
-            say(f"  NOTE: this kernel ignores {' '.join(ignored)}")
+            say(f"  NOTE: these had no effect here: {', '.join(ignored)}")
         self.sh(f"""
             cd /sys/devices/system/cpu/cpufreq/policy0
             echo performance | sudo -n tee scaling_governor >/dev/null
@@ -193,6 +261,10 @@ class Pi:
                                 "cpu*/runtime' 2>/dev/null || true").split(),
             clock_khz=self.sh("cat /sys/devices/system/cpu/cpufreq/policy0/"
                               "scaling_cur_freq").strip(),
+            # the rest of the chip has clocks of its own, which the firmware
+            # raises together with the cores'; krust doesn't ask for that
+            other_clocks=self.sh("vcgencmd measure_clock core || true; "
+                                 "vcgencmd get_config sdram_freq || true").split(),
             kernel_config=self.sh("grep -hE '^CONFIG_(HZ|NO_HZ|PREEMPT|RCU_NOCB|CPU_ISOL)"
                                   "[A-Z_]*=' /boot/config-$(uname -r) || true").split())
 
@@ -264,12 +336,38 @@ class Console:
 
 # -- the batch ------------------------------------------------------------
 
-def experiment(a, period, seed):
-    return f"{a.code} {a.d} {a.p} {a.n} {seed}", (a.n + WARMUP) * period / 1e9
+def krust_command(a, period, seed):
+    if a.dem:
+        return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {a.decoders} "
+                f"{WARMUP}")
+    return f"mstream {a.code} {a.d} {a.p} {a.n} {seed} {period} {a.decoders} {WARMUP}"
+
+
+def bench_command(a, period, seed):
+    if a.dem:
+        what = (f"--dem $HOME/{os.path.basename(a.dem)} {a.n} {seed} "
+                f"--window {a.window[0]} {a.window[1]}")
+    else:
+        what = f"{a.code} {a.d} {a.p} {a.n} {seed}"
+    return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
+            f"--warmup {WARMUP} --dump")
+
+
+def seconds_for(a, period):
+    """Roughly how long a run takes on the Pi."""
+    if not a.dem:
+        return (a.n + WARMUP) * period / 1e9
+    with open(a.dem) as f:
+        lines = f.read().splitlines()
+    rounds = 1 + max(int(x.split()[1]) for x in lines if x.startswith("D "))
+    draws = sum(x.startswith("M ") for x in lines) * a.decoders
+    return (a.n + WARMUP) * (rounds * period / 1e9 + draws * DRAW)
 
 
 def run_name(a, system, period, boot):
-    return f"{system}-{a.code}-d{a.d}-p{a.p}-{period}ns-boot{boot}.txt"
+    what = (f"{os.path.basename(a.dem).removesuffix('.dem')}-w{a.window[0]}-{a.window[1]}"
+            if a.dem else f"{a.code}-d{a.d}-p{a.p}")
+    return f"{system}-{what}-{period}ns-boot{boot}.txt"
 
 
 def save(a, system, period, boot, command, text, extra=()):
@@ -283,9 +381,12 @@ def save(a, system, period, boot, command, text, extra=()):
         runs = plot.parse(path + ".part")
     except SystemExit as e:  # how plot.py reports a damaged log
         raise Failed(str(e)) from e
-    if len(runs) != 1 or set(runs[0]["hists"]) != set(plot.METRICS):
+    expected = {"latency", "decode"} if a.dem else set(plot.METRICS)
+    if len(runs) != 1 or set(runs[0]["hists"]) != expected:
         raise Failed(f"{path}.part doesn't hold one complete run")
     r = runs[0]
+    if a.dem and r["code"] != os.path.basename(a.dem):
+        raise Failed(f"{system} ran {r['code']}, not {a.dem}")
     for other in SYSTEMS:
         theirs = os.path.join(a.dir, run_name(a, other, period, boot))
         if os.path.exists(theirs) and (f := plot.parse(theirs)[0]["fails"]) != r["fails"]:
@@ -295,11 +396,16 @@ def save(a, system, period, boot, command, text, extra=()):
     os.rename(path + ".part", path)
     us = {k: v / r["freq"] * 1e6 for k, v in r["summaries"]["latency"].items()}
     say(f"  {period / 1000:g} µs: p50 {us['p50']:.2f}, p99.99 {us['p99.99']:.2f}, "
-        f"max {us['max']:.2f} µs, {r['fails']} failures")
+        f"max {us['max']:.2f} µs, {r['fails']} failures"
+        + (f", {r['waited']:.1%} of windows waited" if a.dem else ""))
+
+
+def krust_config(a):
+    return KRUST_CONFIG + "".join(line + "\n" for line in a.krust_config)
 
 
 def run_krust(a, pi, boot, periods):
-    pi.write(f"{BOOT}/tryboot.txt", KRUST_CONFIG)
+    pi.write(f"{BOOT}/tryboot.txt", krust_config(a))
     old = pi.boot_id()
     console = Console(a.serial)
     try:
@@ -307,13 +413,13 @@ def run_krust(a, pi, boot, periods):
         log = console.read_until(Console.PROMPT, 120, "waiting for it to boot")
         banner = re.search(r"^krust .*\(.*\).*$", log, re.M)
         for period in periods:
-            what, seconds = experiment(a, period, boot)
-            command = f"mstream {what} {period} {a.decoders} {WARMUP}"
-            text = console.run(command, 3 * seconds + 120)
-            for hist in ("hist latency", "hist decoded", "hist"):
-                text += console.run(hist, 60)
+            command = krust_command(a, period, boot)
+            text = console.run(command, 3 * seconds_for(a, period) + 120)
+            for hist in ("latency", "decode") if a.dem else plot.METRICS:
+                text += console.run("hist" + ("" if hist == "decode" else " " + hist), 60)
             save(a, "krust", period, boot, command, text,
-                 [f"kernel: {banner[0] if banner else 'unknown'}"])
+                 [f"kernel: {banner[0] if banner else 'unknown'}",
+                  *(f"config.txt: {line}" for line in a.krust_config)])
         for c in "reboot":
             os.write(console.fd, c.encode())
             console.read_until(c, 5, "typing 'reboot'")
@@ -322,18 +428,16 @@ def run_krust(a, pi, boot, periods):
     finally:
         console.close()
     pi.wait_for_linux(old)
-    return dict(banner=banner[0] if banner else None, config=KRUST_CONFIG)
+    return dict(banner=banner[0] if banner else None, config=krust_config(a))
 
 
 def run_linux(a, pi, system, boot, periods):
     setup = LINUX[system]
     about = pi.boot_linux(setup, a.settle)
     for period in periods:
-        what, seconds = experiment(a, period, boot)
         root = "sudo -n " if "--fifo" in setup["bench"] else ""
-        command = (f"{root}$HOME/bench {what} --stream {period} --decoders {a.decoders} "
-                   f"--warmup {WARMUP} --dump {setup['bench']}").strip()
-        text = pi.bench(command, seconds)
+        command = f"{root}{bench_command(a, period, boot)} {setup['bench']}".strip()
+        text = pi.bench(command, seconds_for(a, period))
         h = pi.health()
         save(a, system, period, boot, command, text,
              [f"temperature after: {h['temp_c']} C", f"throttled: {h['throttled']}"])
@@ -364,9 +468,9 @@ def git_version():
     return r.stdout.strip() or "unknown"
 
 
-def build():
-    say("building krust and the bench")
-    env = dict(os.environ)
+def build(dem):
+    say("building krust and the bench" + (f", with {dem} in krust" if dem else ""))
+    env = dict(os.environ, KRUST_DEM=os.path.abspath(dem) if dem else "")
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
     for command in (["make", "-s", "BOARD=pi4", "all"],
                     ["aarch64-elf-objcopy", "-O", "binary", "bin/kernel.elf", KRUST],
@@ -378,25 +482,33 @@ def build():
 
 def prepare(a):
     """Start the results directory, or check that this batch can continue the
-    one in it. Returns the paths of the two binaries."""
+    one in it. Returns the paths of the two binaries, and points `a.dem` at the
+    batch's own copy."""
     path, bins = os.path.join(a.dir, "batch.json"), os.path.join(a.dir, "bin")
     krust, bench = os.path.join(bins, "krust.img"), os.path.join(bins, "bench")
-    same = dict(n=a.n, decoders=a.decoders)  # the settings no file name shows
+    dem = os.path.join(bins, os.path.basename(a.dem)) if a.dem else None
+    # the settings no file name shows, or that krust.img depends on
+    same = dict(n=a.n, decoders=a.decoders, dem=os.path.basename(a.dem) if a.dem else None)
+    if a.krust_config:
+        same["krust_config"] = a.krust_config
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
-        if changed := [k for k in same if before[k] != same[k]]:
-            raise Failed(f"{a.dir} holds a batch with a different --{changed[0]} "
-                         f"({before[changed[0]]}): use another directory")
-        for binary, key in ((krust, "krust_sha256"), (bench, "bench_sha256")):
-            if not os.path.exists(binary) or sha256(binary) != before[key]:
+        same.setdefault("krust_config", None)  # left out where there is none
+        if changed := [k for k in same if before.get(k) != same[k]]:
+            raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
+                         f"({before.get(changed[0])}): use another directory")
+        for binary, key in ((krust, "krust_sha256"), (bench, "bench_sha256"),
+                            (dem, "dem_sha256")):
+            if binary and (not os.path.exists(binary) or sha256(binary) != before[key]):
                 raise Failed(f"{binary} is missing or not the one this batch started with: "
                              "use another directory")
         say(f"continuing the batch in {a.dir}, with its own binaries ({before['git']})")
+        a.dem = dem
         return krust, bench
 
     if not a.no_build:
-        build()
+        build(a.dem)
     git = git_version()
     if git.endswith("-dirty") or git == "unknown":
         say("WARNING: there are uncommitted changes, so these results can't be traced to a "
@@ -404,9 +516,13 @@ def prepare(a):
     os.makedirs(bins, exist_ok=True)
     shutil.copy(os.path.join(ROOT, KRUST), krust)
     shutil.copy(os.path.join(ROOT, BENCH), bench)
+    if dem:
+        shutil.copy(a.dem, dem)
+        a.dem = dem
     with open(path, "w") as f:
         json.dump(dict(**same, git=git, krust_sha256=sha256(krust),
-                       bench_sha256=sha256(bench)), f, indent=1)
+                       bench_sha256=sha256(bench),
+                       dem_sha256=sha256(dem) if dem else None), f, indent=1)
     return krust, bench
 
 
@@ -422,6 +538,10 @@ def check(a, pi, systems):
         problems.append("sudo on the Pi asks for a password.\n    Once, on the Pi:\n"
                         "    echo \"$USER ALL=(ALL) NOPASSWD: ALL\" | "
                         "sudo tee /etc/sudoers.d/010-batch")
+    else:
+        for s in set(systems) & set(LINUX):
+            if (image := LINUX[s]["kernel"]) and pi.try_sh(f"[ -e {BOOT}/{image} ]")[0]:
+                problems.append(f"{s} needs {BOOT}/{image}.\n    {LINUX[s]['get']}")
     if "krust" in systems:
         if not a.serial:
             problems.append("no serial adapter found (/dev/cu.usbserial-*): plug it in, or "
@@ -459,7 +579,7 @@ def run_batch(a):
         say("nothing left to run")
         return
     seconds = sum(90 + (a.settle if s != "krust" else 0)
-                  + sum(experiment(a, t, b)[1] + 10 for t in left) for b, s, left in plan)
+                  + sum(seconds_for(a, t) + 10 for t in left) for _, s, left in plan)
     say(f"{sum(len(left) for *_, left in plan)} runs in {len(plan)} boots: about "
         f"{seconds / 60:.0f} minutes" + (f" ({seconds / 3600:.1f} hours)" if seconds > 5400 else ""))
 
@@ -475,6 +595,8 @@ def run_batch(a):
     if set(systems) & set(LINUX):
         pi.copy(bench, "bench")
         pi.sh("chmod +x bench")
+        if a.dem:
+            pi.copy(a.dem, os.path.basename(a.dem))
 
     for i, (boot, system, periods) in enumerate(plan, 1):
         say(f"[{i}/{len(plan)}] boot {boot}: {system}")
@@ -500,7 +622,8 @@ def run_batch(a):
                 say(f"  {e}\n  trying this boot once more")
     pi.write(f"{BOOT}/tryboot.txt", KRUST_CONFIG)
     pi.restart(tryboot=False)  # back to the Pi's own Linux
-    say(f"done. python3 bench/batch.py summary {a.dir}")
+    say("done. For a table and figures:\n"
+        f"    python3 bench/batch.py summary {a.dir}\n    python3 bench/compare.py {a.dir}")
 
 
 # -- the summary ----------------------------------------------------------
@@ -526,7 +649,11 @@ def summary(a):
         with open(path) as f:
             system = re.search(r"^# system: (\S+)", f.read(), re.M)
         for r in plot.parse(path):
-            key = (r["code"], r["d"], r["p"], r["n"], r["period_ns"],
+            what = (f"{r['code']}, windows of {r['window'][0]} + {r['window'][1]} rounds, "
+                    f"{r['decoders']} logical qubit{'s' if r['decoders'] > 1 else ''}"
+                    if r["window"] else
+                    f"{r['code']}, d = {r['d']}, p = {(r['p'] or 0) / 1e4:g}%")
+            key = (f"{what}, {r['n']:,} shots per run", r["period_ns"],
                    system[1] if system else r["label"])
             groups.setdefault(key, []).append(r)
     if not groups:
@@ -541,19 +668,26 @@ def summary(a):
 
     order = {s: i for i, s in enumerate(SYSTEMS)}
     last = None
-    for key in sorted(groups, key=lambda k: (k[:4], -k[4], order.get(k[5], 99))):
-        code, d, p, n, period, system = key
-        if key[:4] != last:
-            last = key[:4]
-            print(f"\n{code}, d = {d}, p = {p / 1e4:g}%, {n:,} shots per run. {a.metric} in µs: "
-                  "median over boots (lowest–highest)\n")
-            print("| Period | System | Boots | p50 | p99.99 | p99.9999 | Max |")
-            print("| --- | --- | --- | --- | --- | --- | --- |")
+    for key in sorted(groups, key=lambda k: (k[0], -k[1], order.get(k[2], 99))):
+        what, period, system = key
         runs = groups[key]
+        windows = runs[0]["window"]
+        if what != last:
+            last = what
+            print(f"\n{what}. {a.metric} in µs: median over boots (lowest–highest)\n")
+            print("| Period | System | Boots | p50 | p99.99 | p99.9999 | Max |"
+                  + (" Waited |" if windows else ""))
+            print("| --- " * (8 if windows else 7) + "|")
         cells = [cell([percentile(r, a.metric, q) for r in runs])
                  for q in (0.5, 0.9999, 0.999999)]
         cells.append(cell([r["summaries"][a.metric]["max"] / r["freq"] * 1e6 for r in runs]))
+        if windows:
+            cells.append(f"{statistics.median(r['waited'] for r in runs):.2%}")
         print(f"| {period / 1000:g} µs | {system} | {len(runs)} | " + " | ".join(cells) + " |")
+    if windows:
+        print("\nWaited: windows whose rounds had all arrived before their decoder was free. Near "
+              "100%,\nthe decoder can't keep up, and its latency only measures how long the "
+              "run was.")
     print()
 
 
@@ -582,15 +716,25 @@ def main():
         p.add_argument("--systems", type=system_list, default=["krust", "stock", "tuned"],
                        help=f"which of {','.join(SYSTEMS)} (default: krust,stock,tuned)")
     p = sub.choices["run"]
-    p.add_argument("--boots", type=int, default=5, help="boots of each system (default: 5)")
+    p.add_argument("--boots", type=int, default=1,
+                   help="boots of each system (default: 1, for a first look; continue with more)")
     p.add_argument("--code", choices=["surf", "rep"], default="surf")
     p.add_argument("--d", type=int, default=5, help="code distance (default: 5)")
     p.add_argument("--p", type=int, default=20_000, help="error rate, ppm (default: 20000)")
-    p.add_argument("--n", type=int, default=1_000_000, help="shots per run (default: 1000000)")
+    p.add_argument("--dem", metavar="FILE",
+                   help="run sliding windows on this detector error model, not --code")
+    p.add_argument("--window", type=numbers, metavar="COMMIT,BUFFER",
+                   help="with --dem: the rounds each window commits, and looks beyond")
+    p.add_argument("--n", type=int,
+                   help="shots per run (default: 1000000, or 100000 with --dem)")
     p.add_argument("--periods", type=numbers, default=[10_000, 2_000, 1_000],
-                   help="ns between syndromes (default: 10000,2000,1000)")
+                   help="ns between syndromes, or with --dem between rounds "
+                        "(default: 10000,2000,1000)")
     p.add_argument("--decoders", type=int, choices=[1, 2], default=2,
                    help="decoder cores (default: 2, the most Linux has room for)")
+    p.add_argument("--krust-config", action="append", default=[], metavar="LINE",
+                   help="another line for krust's config.txt, such as core_freq_min=500, to "
+                        "see what it changes; may be repeated")
     p.add_argument("--settle", type=int, default=60,
                    help="seconds to leave Linux alone after it boots (default: 60)")
     p.add_argument("--cool", type=float, default=60,
@@ -600,6 +744,10 @@ def main():
     p.add_argument("dir")
     p.add_argument("--metric", choices=plot.METRICS, default="latency")
     a = ap.parse_args()
+    if a.what == "run":
+        if bool(a.dem) != bool(a.window) or (a.window and len(a.window) != 2):
+            ap.error("--dem and --window COMMIT,BUFFER go together")
+        a.n = a.n or (100_000 if a.dem else 1_000_000)
     try:
         if a.what == "run":
             run_batch(a)
