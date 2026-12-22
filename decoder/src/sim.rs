@@ -31,7 +31,7 @@ pub(crate) const VERTEX_WORDS: usize = MAX_VERTICES.div_ceil(64);
 /// sentinel) needs its own line there.
 pub struct Scratch {
     pub(crate) edges: [[u32; 2]; MAX_QUBITS],
-    pub(crate) logical: [u32; 32],
+    pub(crate) logical: [u32; MAX_QUBITS],
     pub(crate) inc_start: [u32; MAX_VERTICES + 1], // incidence lists, see
     pub(crate) inc: [u32; 2 * MAX_QUBITS],         // DecodingGraph::with_incidence
     pub(crate) ws: Workspace<MAX_VERTICES, MAX_QUBITS>,
@@ -45,7 +45,7 @@ impl Scratch {
     pub const fn new() -> Self {
         Self {
             edges: [[0; 2]; MAX_QUBITS],
-            logical: [0; 32],
+            logical: [0; MAX_QUBITS],
             inc_start: [0; MAX_VERTICES + 1],
             inc: [0; 2 * MAX_QUBITS],
             ws: Workspace::new(),
@@ -226,7 +226,7 @@ pub(crate) fn graph<'a>(
     code: Code,
     d: usize,
     edges: &'a mut [[u32; 2]; MAX_QUBITS],
-    logical: &'a mut [u32; 32],
+    logical: &'a mut [u32; MAX_QUBITS],
     inc_start: &'a mut [u32; MAX_VERTICES + 1],
     inc: &'a mut [u32; 2 * MAX_QUBITS],
 ) -> DecodingGraph<'a> {

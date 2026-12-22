@@ -13,25 +13,6 @@
 //! into a `Dem`, builds a `DecodingGraph` from it, samples shots from it
 //! (each mechanism fires independently), and runs the experiment, so krust,
 //! Linux and FreeRTOS decode identical shots without Stim.
-//!
-//! STATUS: OUTLINE. The types, constants, small helpers and the parser are
-//! written; the functions still marked `todo!()` are for you, in this order:
-//!
-//!   0. (sim.rs) `Scratch::logical` holds 32 edge ids, enough for a
-//!      code-capacity logical but not for a DEM's (one logical edge per
-//!      round per qubit on its support, or more). Grow it to MAX_QUBITS and
-//!      check the golden counts don't move.
-//!   1. `Dem::parse`        text -> Dem (written; and `threshold`, yours)
-//!   2. `Dem::graph`        Dem -> DecodingGraph in a Scratch's arrays
-//!   3. `Dem::sample`       Dem + rng -> one shot's errors (an edge bitset)
-//!   4. `run`               n shots: sample, decode, count failures, time
-//!   5. the ignored tests at the bottom: fill each in and remove its #[ignore]
-//!   6. (bench/src/main.rs) a `--dem FILE` option that reads the file with
-//!      std::fs, parses it into a heap-allocated Dem (see `Dem::init_at`) and
-//!      calls `run`; compare its failure rate with dem_export.py --reference.
-//!
-//! Remove the `allow` below once the outline is filled in.
-#![allow(dead_code, unused_variables, unused_mut, unused_imports)]
 
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
@@ -304,23 +285,6 @@ impl Dem {
 
     /// The decoding graph, built in `scratch`'s arrays (as `sim::graph` does
     /// for the built-in codes), with its incidence lists.
-    ///
-    /// OUTLINE
-    /// 1. Copy self.edges[..n_edges] into the `edges` parameter (which is
-    ///    the caller's scratch.edges; see the note at the end).
-    /// 2. Write the ids of the logical edges (edge_logical[e]) into the
-    ///    `logical` parameter; count them as n_logical. (Needs step 0: a
-    ///    Scratch::logical big enough.)
-    /// 3. Build the graph: n_vertices = n_detectors + 1 (the boundary),
-    ///    n_checks = n_detectors (vertices >= n_checks are boundaries),
-    ///    edges = &edges[..n_edges], logical = &logical[..n_logical], no
-    ///    incidence yet. DecodingGraph's
-    ///    fields are private to the crate root, but this module is inside
-    ///    the crate, so construct it directly with `DecodingGraph { .. }`, as
-    ///    surface.rs does.
-    /// 4. `.with_incidence(&mut inc_start[..nv + 1], &mut inc[..2 * n_edges])`,
-    ///    as sim::graph does.
-    ///
     /// The borrow checker will want the Scratch split into its fields first
     /// (`let Scratch { edges, logical, inc_start, inc, .. } = scratch;`), as
     /// sim::run does, because the graph borrows some fields while the caller
@@ -334,18 +298,28 @@ impl Dem {
         inc: &'a mut [u32; 2 * MAX_QUBITS],
     ) -> DecodingGraph<'a> {
         edges[..self.n_edges].copy_from_slice(&self.edges[..self.n_edges]);
-        todo!()
+        let mut n_logical: usize = 0;
+        for e in 0..self.n_edges {
+            if self.edge_logical[e] {
+                logical[n_logical] = e as u32;
+                n_logical += 1;
+            }
+        }
+        let g = DecodingGraph {
+            n_vertices: self.n_detectors + 1,
+            n_checks: self.n_detectors,
+            edges: &edges[..self.n_edges],
+            logical: &logical[..n_logical],
+            inc_start: &[],
+            inc: &[],
+        };
+        let (nv, ne) = (g.n_vertices(), g.n_qubits());
+        g.with_incidence(&mut inc_start[..nv + 1], &mut inc[..2 * ne])
     }
 
     /// One shot's errors: each mechanism fires independently with its
     /// probability; `errors` (a bitset over edges) gets every fired
     /// mechanism's edges flipped. Edges flipped twice cancel, as they should.
-    ///
-    /// OUTLINE
-    /// 1. Clear errors[..words(n_edges)].
-    /// 2. For each mechanism m: draw r = (rng.next_u64() >> 32) as u32 (the
-    ///    high bits are the better half of xorshift's output); if r <
-    ///    threshold[m], `flip` each edge in mech_edges[start[m]..start[m+1]].
     ///
     /// The detection events and the logical's true parity then follow from
     /// `errors`, exactly as for code capacity: g.syndrome(errors, ..) and
@@ -356,7 +330,18 @@ impl Dem {
     /// straight to the next mechanism that fires (geometric skipping), if
     /// the producer ever can't keep up.
     pub fn sample(&self, rng: &mut XorShift64, errors: &mut [u64]) {
-        todo!()
+        errors[..words(self.n_edges())].fill(0);
+        for m in 0..self.n_mechanisms {
+            let r = (rng.next_u64() >> 32) as u32;
+            if r < self.threshold[m] {
+                let a = self.start[m] as usize;
+                let b = self.start[m + 1] as usize;
+                let my_edges = &self.mech_edges[a..b]; // this mechanism's edge numbers
+                for &e in my_edges {
+                    flip(errors, e as usize);
+                }
+            }
+        }
     }
 }
 
@@ -364,15 +349,6 @@ impl Dem {
 /// the logical, time each decode into `hist`. Returns the number of logical
 /// failures. The DEM counterpart of `sim::run`: same warm-up and seeding
 /// rules (read its comment), so the two behave the same way.
-///
-/// OUTLINE: copy sim::run's structure, with three changes:
-/// 1. the graph comes from `dem.graph(..)` instead of `sim::graph(code, d, ..)`;
-/// 2. step "1. sample" calls `dem.sample(rng, errors)`;
-/// 3. there's no code or distance to check; instead assert the graph fits
-///    (it does if parse succeeded).
-///
-/// Steps 2-4 of the shot (syndrome -> defects, timed decode, logical check)
-/// are unchanged: copy them.
 pub fn run<F: FnMut() -> u64>(
     dem: &Dem,
     n: u64,
@@ -382,7 +358,53 @@ pub fn run<F: FnMut() -> u64>(
     hist: &mut Histogram,
     mut now: F,
 ) -> u64 {
-    todo!()
+    let Scratch {
+        edges,
+        logical,
+        inc_start,
+        inc,
+        ws,
+        errors,
+        syndrome,
+        correction,
+        defects: dl,
+    } = scratch;
+    let g = dem.graph(edges, logical, inc_start, inc);
+    let errors = &mut errors[..words(g.n_qubits())];
+    let correction = &mut correction[..words(g.n_qubits())];
+    let syndrome = &mut syndrome[..words(g.n_vertices())];
+
+    // One shot: returns (logical failure?, decode time in ticks).
+    let mut shot = |rng: &mut XorShift64| -> (bool, u64) {
+        // 1. sample
+        dem.sample(rng, errors);
+        // 2. syndrome bitset -> defect list
+        g.syndrome(errors, syndrome);
+        let k = defects(syndrome, g.n_checks(), dl);
+
+        // 3. decode, timed
+        let t0 = now();
+        decode(&g, ws, &dl[..k], correction);
+        let t1 = now();
+
+        // 4. did error + correction flip the logical?
+        (g.logical_flipped(errors, correction), t1 - t0)
+    };
+
+    let mut warm_rng = XorShift64::new(warmup_seed(seed));
+    for _ in 0..warmup {
+        shot(&mut warm_rng);
+    }
+
+    let mut rng = XorShift64::new(seed);
+    let mut fails = 0;
+    for _ in 0..n {
+        let (failed, ticks) = shot(&mut rng);
+        hist.record(ticks);
+        fails += failed as u64;
+    }
+    assert!(fails > 0);
+    fails
 }
 
 #[cfg(test)]
@@ -429,13 +451,13 @@ M 0.01 7
         }
     }
 
-    /// OUTLINE: threshold(0.0) == 0, threshold(1.0) == u32::MAX,
-    /// threshold(0.5) == 1 << 31, threshold(-1.0) == 0, threshold(2.0) ==
-    /// u32::MAX.
     #[test]
-    #[ignore = "outline: implement threshold, then remove this"]
     fn thresholds() {
-        todo!()
+        assert_eq!(threshold(0.0), 0);
+        assert_eq!(threshold(1.0), u32::MAX);
+        assert_eq!(threshold(0.5), 1 << 31);
+        assert_eq!(threshold(-1.0), 0);
+        assert_eq!(threshold(2.0), u32::MAX);
     }
 
     /// TINY parses into what it says, mechanism by mechanism.
@@ -509,35 +531,91 @@ M 0.01 7
         assert_eq!((dem.n_edges(), dem.n_mechanisms()), (1, 1));
     }
 
-    /// OUTLINE: build the graph from TINY in a Scratch::boxed(); check
-    /// n_vertices = 5, n_checks = 4, 8 edges, and that the logical is edges
-    /// 0 and 3. Then: an error on edge 6 alone (a measurement error) lights
-    /// detectors 0 and 2, decodes to a correction that doesn't flip the
-    /// logical; an error on edge 0 alone lights detector 0 and is corrected
-    /// without a logical failure.
     #[test]
-    #[ignore = "outline: implement graph, then remove this"]
     fn graph_tiny() {
-        todo!()
+        let mut dem = boxed_dem();
+        dem.parse(TINY).unwrap();
+        let mut s = Scratch::boxed();
+        let Scratch {
+            edges,
+            logical,
+            inc_start,
+            inc,
+            ws,
+            errors,
+            syndrome,
+            correction,
+            defects: dl,
+        } = &mut *s;
+        let g = dem.graph(edges, logical, inc_start, inc);
+        assert_eq!(g.n_vertices, 5);
+        assert_eq!(g.n_checks, 4);
+        assert_eq!(g.n_qubits(), 8);
+        assert_eq!(g.logical, [0, 3]);
+        let errors = &mut errors[..words(g.n_qubits())];
+        let correction = &mut correction[..words(g.n_qubits())];
+        let syndrome = &mut syndrome[..words(g.n_vertices())];
+        /*
+           round 1:  B --e3-- 2 --e4-- 3 --e5-- B
+                  |        |
+                 e6       e7
+                  |        |
+           round 0:  B --e0-- 0 --e1-- 1 --e2-- B
+        */
+        // A measurement error: edge 6 lights detectors 0 and 2.
+        errors.fill(0);
+        flip(errors, 6); // the error happens
+        g.syndrome(errors, syndrome); // which detectors light?
+        let k = defects(syndrome, g.n_checks(), dl); // as a list, k long
+        assert_eq!(&dl[..k], &[0, 2]);
+        decode(&g, ws, &dl[..k], correction); // the decoder's guess
+        assert!(!g.logical_flipped(errors, correction));
+
+        // Data error: edge 0 lights detector
+        errors.fill(0);
+        flip(errors, 0); // the error happens
+        g.syndrome(errors, syndrome); // which detectors light?
+        let k = defects(syndrome, g.n_checks(), dl); // as a list, k long
+        assert_eq!(&dl[..k], &[0]);
+        decode(&g, ws, &dl[..k], correction); // the decoder's guess
+        assert!(!g.logical_flipped(errors, correction));
     }
 
-    /// OUTLINE: a DEM where one mechanism has threshold u32::MAX (p = 1) and
-    /// flips edges 1 and 2, and the rest have p = 0: every sample has
-    /// exactly edges 1 and 2 set. A mechanism flipping the same edge twice
-    /// leaves it clear.
     #[test]
-    #[ignore = "outline: implement sample, then remove this"]
     fn sample_certain_and_impossible() {
-        todo!()
+        let mut dem = boxed_dem();
+        dem.parse(
+            "detectors 2\nD 0\nD 0\nE 0 B 0.1 1\nE 0 1 0.1 0\nE 1 B 0.1 0\nM 0.0 0\nM 1.0 1 2\n",
+        )
+        .unwrap();
+        let mut rng = XorShift64::new(1);
+        let mut errors = [u64::MAX; 1]; // start dirty, to check sample clears it
+        for _ in 0..1000 {
+            dem.sample(&mut rng, &mut errors);
+            assert_eq!(errors[0], 0b110); // edges 1 and 2, never edge 0
+        }
     }
 
-    /// OUTLINE: run TINY for 10,000 shots at its p = 1%: a handful of
-    /// failures at most (a d = 3 code needs two faults to fail), and the
-    /// same count for the same seed twice (determinism), whatever the
-    /// warm-up.
     #[test]
-    #[ignore = "outline: implement run, then remove this"]
     fn run_tiny() {
-        todo!()
+        let mut dem = boxed_dem();
+        dem.parse(TINY).unwrap();
+
+        // One experiment: 10,000 shots, seed 1. Returns the failure count.
+        let count = |warmup: u64| {
+            let mut s = Scratch::boxed();
+            let mut h = Histogram::new();
+            let mut t = 0u64; // a fake clock: goes up by 1 each time it's read
+            let fails = run(&dem, 10_000, 1, warmup, &mut s, &mut h, || {
+                t += 1;
+                t
+            });
+            assert_eq!(h.count(), 10_000); // every shot was timed
+            fails
+        };
+
+        let fails = count(0);
+        assert!(fails > 0 && fails < 100, "{fails} failures");
+        assert_eq!(count(1000), fails); // warm-up doesn't change the result
     }
 }
