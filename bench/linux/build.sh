@@ -7,7 +7,7 @@
 #   nohz     Raspberry Pi's usual options + nohz.config
 #   nohz_rt  the options of their real-time kernel + nohz_rt.config
 #
-# Makes <name>.tar in the work directory (default: target/linux-kernels), to
+# Makes <name>.tar.xz in the work directory (default: target/linux-kernels), to
 # copy to the Pi and install there; see README.md next to this file. The source
 # is the release that Pauli's own kernel was built from, so that the comparison
 # is between options and not between versions. For another, set TAG.
@@ -48,7 +48,7 @@ make_ -j"$JOBS" Image.gz modules
 
 VERSION=$(make_ kernelrelease)
 PACK=$WORK/$NAME
-rm -rf "$PACK" "$PACK.tar"
+rm -rf "$PACK" "$PACK.tar.xz"
 mkdir -p "$PACK"
 make_ INSTALL_MOD_PATH="$PACK" INSTALL_MOD_STRIP=1 DEPMOD=true modules_install
 mv "$PACK/lib/modules" "$PACK/modules"
@@ -57,5 +57,5 @@ rm -f "$PACK/modules/$VERSION/build" # a link into this machine's disk
 cp "$OUT/arch/arm64/boot/Image.gz" "$OUT/.config" "$HERE/install.sh" "$PACK"
 mv "$PACK/.config" "$PACK/config"
 echo "$VERSION" > "$PACK/version"
-tar -C "$WORK" --owner=0 --group=0 -cf "$PACK.tar" "$NAME"
-echo "build.sh: $VERSION is in $PACK.tar"
+tar -C "$WORK" --owner=0 --group=0 -cJf "$PACK.tar.xz" "$NAME"
+echo "build.sh: $VERSION is in $PACK.tar.xz"

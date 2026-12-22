@@ -17,8 +17,8 @@ The tracers (osnoise, timerlat, hwlat) do nothing until they're switched on.
 `build.sh` builds one, on a Linux machine; it says what it needs. Then:
 
 ```sh
-scp target/linux-kernels/nohz.tar sam@pauli.lan:
-ssh -t sam@pauli.lan 'tar xf nohz.tar && sudo nohz/install.sh'
+scp target/linux-kernels/nohz.tar.xz sam@pauli.lan:
+ssh -t sam@pauli.lan 'tar xf nohz.tar.xz && sudo nohz/install.sh'
 ```
 
 That puts it next to the Pi's own kernel, which stays the default.

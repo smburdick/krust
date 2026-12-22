@@ -60,7 +60,13 @@ BENCH = "target/aarch64-unknown-linux-musl/release/bench"
 KRUST = "bin/kernel8.img"
 BOOT = "/boot/firmware"
 DRAW = 10e-9  # rough time for the Pi to draw one error mechanism of a DEM, in s
-CLOCK_KHZ = 1_500_000  # every system runs at this, or they can't be compared
+# Every system runs at these clocks, or they can't be compared. The second is the
+# rest of the chip's, which the path to memory depends on. It drops when nobody
+# asks the firmware for more, and krust doesn't ask: left alone, it cost krust 4
+# to 6% of its decode time (measured on Dec 22, 2026). 500 MHz is the Pi 4's
+# normal maximum, not overclocking.
+CLOCK_KHZ = 1_500_000
+CORE_MHZ = 500
 WARMUP = 1000
 
 KRUST_CONFIG = f"""enable_uart=1
@@ -68,6 +74,7 @@ dtoverlay=disable-bt
 uart_2ndstage=1
 arm_freq={CLOCK_KHZ // 1000}
 arm_freq_min={CLOCK_KHZ // 1000}
+core_freq_min={CORE_MHZ}
 kernel=krust.img
 arm_64bit=1
 kernel_address=0x80000
@@ -219,7 +226,7 @@ class Pi:
         self.write(f"{BOOT}/cmdline-batch.txt", " ".join(words + setup["cmdline"].split()))
         config = self.sh(f"cat {BOOT}/config.txt")
         self.write(f"{BOOT}/tryboot.txt",
-                   f"{config}\n[all]\ncmdline=cmdline-batch.txt\n"
+                   f"{config}\n[all]\ncore_freq_min={CORE_MHZ}\ncmdline=cmdline-batch.txt\n"
                    + (f"kernel={setup['kernel']}\n" if setup["kernel"] else ""))
         old = self.boot_id()
         self.restart(tryboot=True)
@@ -253,6 +260,12 @@ class Pi:
                        do echo 0 > "$f"; done'""")
         say(f"  Linux is up; letting it settle for {settle} s")
         time.sleep(settle)
+        other_clocks = self.sh("vcgencmd measure_clock core || true; "
+                               "vcgencmd get_config sdram_freq || true").split()
+        core = re.search(r"frequency\(\d+\)=(\d+)", " ".join(other_clocks))
+        if core and abs(int(core[1]) / 1e6 - CORE_MHZ) > CORE_MHZ / 20:
+            say(f"  WARNING: the core clock is at {int(core[1]) / 1e6:.0f} MHz, not {CORE_MHZ}: "
+                "krust and Linux may not be comparable")
         return dict(
             uname=self.sh("uname -a").strip(),
             cmdline=" ".join(running),
@@ -261,10 +274,7 @@ class Pi:
                                 "cpu*/runtime' 2>/dev/null || true").split(),
             clock_khz=self.sh("cat /sys/devices/system/cpu/cpufreq/policy0/"
                               "scaling_cur_freq").strip(),
-            # the rest of the chip has clocks of its own, which the firmware
-            # raises together with the cores'; krust doesn't ask for that
-            other_clocks=self.sh("vcgencmd measure_clock core || true; "
-                                 "vcgencmd get_config sdram_freq || true").split(),
+            other_clocks=other_clocks,
             kernel_config=self.sh("grep -hE '^CONFIG_(HZ|NO_HZ|PREEMPT|RCU_NOCB|CPU_ISOL)"
                                   "[A-Z_]*=' /boot/config-$(uname -r) || true").split())
 
@@ -494,6 +504,9 @@ def prepare(a):
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
+        if before.get("core_mhz") != CORE_MHZ:  # not noted before Dec 22, 2026
+            raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
+                         "use another directory")
         same.setdefault("krust_config", None)  # left out where there is none
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -520,7 +533,7 @@ def prepare(a):
         shutil.copy(a.dem, dem)
         a.dem = dem
     with open(path, "w") as f:
-        json.dump(dict(**same, git=git, krust_sha256=sha256(krust),
+        json.dump(dict(**same, core_mhz=CORE_MHZ, git=git, krust_sha256=sha256(krust),
                        bench_sha256=sha256(bench),
                        dem_sha256=sha256(dem) if dem else None), f, indent=1)
     return krust, bench
@@ -733,7 +746,7 @@ def main():
     p.add_argument("--decoders", type=int, choices=[1, 2], default=2,
                    help="decoder cores (default: 2, the most Linux has room for)")
     p.add_argument("--krust-config", action="append", default=[], metavar="LINE",
-                   help="another line for krust's config.txt, such as core_freq_min=500, to "
+                   help="another line for krust's config.txt, such as core_freq_min=200, to "
                         "see what it changes; may be repeated")
     p.add_argument("--settle", type=int, default=60,
                    help="seconds to leave Linux alone after it boots (default: 60)")

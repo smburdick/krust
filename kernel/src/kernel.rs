@@ -48,7 +48,11 @@ pub extern "C" fn kernel_main() {
     println!("PMM initialized.");
 
     let pages = core::mem::size_of::<decoder::sim::Scratch>().div_ceil(4096);
-    for (core, colors) in [(1, 0x00F0), (2, 0x0F00), (3, 0xF000)] {
+    // EXPERIMENT (Dec 22, 2026): cache coloring is off, to see what it costs.
+    // 0xFFFF allows all 16 page colors, so the decoder cores compete for the
+    // whole L2, as they do on Linux. To turn it back on, use 0x00F0, 0x0F00 and
+    // 0xF000, which give each core's scratch memory a quarter of the L2.
+    for (core, colors) in [(1, 0xFFFF), (2, 0xFFFF), (3, 0xFFFF)] {
         match mmu::map_arena(core, colors, pages) {
             Some(va) => {
                 qec::use_arena(core, va);

@@ -420,12 +420,44 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
 
     def test_krust_config(self):
         args = ("--boots", "1", "--periods", "1000", "--systems", "krust")
-        extra = ("--krust-config", "core_freq_min=500")
+        extra = ("--krust-config", "core_freq_min=200")
         self.assertIsNone(self.batch(*args, *extra)[1])
         log, = self.logs()
-        self.assertIn("# config.txt: core_freq_min=500", self.read("results/" + log))
+        self.assertIn("# config.txt: core_freq_min=200", self.read("results/" + log))
         self.assertIn("different --krust-config", self.batch(*args)[1])
         self.assertIsNone(self.batch(*args, *extra)[1])
+
+    def test_core_clock(self):
+        """Both systems ask for the same one, and Linux is checked for it."""
+        self.assertIn("\ncore_freq_min=500\n", batch.KRUST_CONFIG)
+        args = ("--boots", "1", "--periods", "1000", "--systems", "tuned")
+        asked = []
+        restart = batch.Pi.restart
+
+        def spy(pi, tryboot):
+            if tryboot:
+                asked.append(self.read("boot/firmware/tryboot.txt"))
+            restart(pi, tryboot)
+        batch.Pi.restart = spy
+        self.addCleanup(setattr, batch.Pi, "restart", restart)
+        for hz, warned in ((500_000_000, False), (423_852_544, True)):
+            self.write("stubs/vcgencmd", VCGENCMD.replace(
+                "*) echo", f"measure_clock) echo 'frequency(1)={hz}';; *) echo", 1))
+            os.chmod(os.path.join(self.fake, "stubs/vcgencmd"), 0o755)
+            shutil.rmtree(self.dir, ignore_errors=True)
+            out, error = self.batch(*args)
+            self.assertIsNone(error, out)
+            self.assertEqual("the core clock is at 424 MHz, not 500" in out, warned)
+        for text in asked:  # after the Pi's own settings, and for every model
+            self.assertIn("[pi4]\narm_boost=1\n\n[all]\ncore_freq_min=500\n", text)
+        self.assertEqual(len(asked), 2)
+
+        # a batch from before this was set can't be added to
+        with open(os.path.join(self.dir, "batch.json")) as f:
+            old = json.load(f)
+        self.assertEqual(old.pop("core_mhz"), 500)
+        self.write("results/batch.json", json.dumps(old))
+        self.assertIn("ran without core_freq_min=500", self.batch(*args)[1])
 
     def test_figures(self):
         try:
