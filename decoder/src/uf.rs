@@ -1,4 +1,5 @@
 use crate::{flip, DecodingGraph};
+use core::ops::Range;
 
 // Unchecked indexing, for the few accesses in the innermost loops where
 // Rust's bounds checks are a large share of the work (about 15% of a
@@ -25,11 +26,12 @@ fn at_mut<T>(s: &mut [T], i: usize) -> &mut T {
 
 /// All scratch memory for one decode. V = max vertices, E = max edges.
 ///
-/// Between decodes the workspace is kept *clean* for the graph it was last
-/// used with: every vertex a singleton cluster, every edge ungrown, nothing
-/// visited. A decode then only touches the vertices and edges near its
-/// defects, and afterwards puts back exactly those (see `decode`), so its
-/// cost follows the number of defects rather than the size of the graph.
+/// Between decodes the workspace is kept *clean*: every vertex a singleton
+/// cluster, every edge ungrown, nothing visited. A decode then only touches
+/// the vertices and edges near its defects, and afterwards puts back exactly
+/// those (see `decode`), so its cost follows the number of defects rather
+/// than the size of the graph. That holds when the graph changes, too, as it
+/// does from one window to another: see `Clean`.
 /// `decode` handles graphs of up to 64 * MAX_VERTEX_WORDS vertices.
 const MAX_VERTEX_WORDS: usize = crate::sim::MAX_VERTICES.div_ceil(64);
 
@@ -42,9 +44,31 @@ pub struct Workspace<const V: usize, const E: usize> {
     peel: [PeelNode; V],
     order: [u32; V],
     touched: [u64; MAX_VERTEX_WORDS], // checks peeling must start from, see `peel`
-    // (vertices, checks, edges) of the graph the arrays are clean for;
-    // None if they aren't clean for any (new, or a decode was cut short)
-    clean: Option<(usize, usize, usize)>,
+    clean: Clean,
+}
+
+/// How much of a workspace is clean, and for which boundary.
+///
+/// A clean vertex looks the same in every graph, except that it remembers
+/// whether it is a boundary. So to go from one graph to another there's no
+/// need to clean everything again: the boundary vertices of the old graph
+/// become ordinary ones, those of the new graph become boundaries, and only
+/// what no graph has used yet needs cleaning. A window has one boundary vertex,
+/// so changing windows is two writes. (Cleaning everything took more than a
+/// third as long as the decode itself, for d = 5 and 10 rounds.)
+struct Clean {
+    vertices: usize,        // vertices 0..vertices are clean,
+    edges: usize,           // and so are edges 0..edges
+    boundary: Range<usize>, // the vertices marked as boundaries
+}
+
+impl Clean {
+    /// Nothing is: the workspace is new, or a decode was cut short.
+    const NOTHING: Clean = Clean {
+        vertices: 0,
+        edges: 0,
+        boundary: 0..0,
+    };
 }
 
 impl<const V: usize, const E: usize> Workspace<V, E> {
@@ -59,7 +83,7 @@ impl<const V: usize, const E: usize> Workspace<V, E> {
             peel: [PeelNode::ZERO; V],
             order: [0; V],
             touched: [0; MAX_VERTEX_WORDS],
-            clean: None,
+            clean: Clean::NOTHING,
         }
     }
 
@@ -71,22 +95,47 @@ impl<const V: usize, const E: usize> Workspace<V, E> {
     /// aligned.
     pub(crate) unsafe fn init_at(p: *mut Self) {
         // Every field is a plain array of integers, bools or structs of them,
-        // all valid as zero bytes, except `clean`: Rust doesn't promise what
-        // bytes `None` is stored as, so write it properly.
+        // all valid as zero bytes. `clean` is too, but it holds a `Range`, whose
+        // insides are Rust's business, so write it properly.
         core::ptr::write_bytes(p, 0, 1);
-        core::ptr::addr_of_mut!((*p).clean).write(None);
+        core::ptr::addr_of_mut!((*p).clean).write(Clean::NOTHING);
     }
 
-    /// Make the arrays clean for a graph of this shape, from any state.
-    /// O(V + E); `decode` only needs it when the graph changes.
-    fn reset(&mut self, (nv, nc, ne): (usize, usize, usize)) {
-        for (v, n) in self.nodes[..nv].iter_mut().enumerate() {
-            *n = Node::singleton(v, nc);
+    /// Get the arrays ready for a graph with `nv` vertices, of which the first
+    /// `nc` are checks, and `ne` edges. Returns what will be clean once the
+    /// decode has put everything back. Until then `self.clean` says that nothing
+    /// is, so that a decode that panics can't leave a mess for the next one.
+    fn prepare(&mut self, nv: usize, nc: usize, ne: usize) -> Clean {
+        let was = core::mem::replace(&mut self.clean, Clean::NOTHING);
+
+        // 1. What no graph has used yet. That's everything the first time, and
+        //    nothing from then on, unless a larger graph comes along.
+        if was.vertices == 0 {
+            self.touched.fill(0);
         }
-        self.support[..ne].fill(0);
-        self.peel[..nv].fill(PeelNode::CLEAN);
-        self.touched.fill(0);
-        self.clean = Some((nv, nc, ne));
+        for v in was.vertices..nv {
+            self.nodes[v] = Node::singleton(v, usize::MAX); // not a boundary yet
+            self.peel[v] = PeelNode::CLEAN;
+        }
+        if was.edges < ne {
+            self.support[was.edges..ne].fill(0);
+        }
+
+        // 2. The boundary. Nothing to do if it's the same vertices as before.
+        if was.boundary != (nc..nv) {
+            for v in was.boundary {
+                self.nodes[v].boundary = false;
+            }
+            for v in nc..nv {
+                self.nodes[v].boundary = true;
+            }
+        }
+
+        Clean {
+            vertices: was.vertices.max(nv),
+            edges: was.edges.max(ne),
+            boundary: nc..nv,
+        }
     }
 }
 
@@ -511,11 +560,7 @@ pub fn decode<const V: usize, const E: usize>(
         g.has_incidence(),
         "decode: call with_incidence on the graph first"
     );
-    let shape = (nv, g.n_checks(), ne);
-    if ws.clean != Some(shape) {
-        ws.reset(shape); // first decode on this graph
-    }
-    ws.clean = None; // until everything is put back below
+    let clean = ws.prepare(nv, g.n_checks(), ne);
 
     let mut c = Clusters::from_clean(&mut ws.nodes[..nv], defects);
     let (n_fused, n_grown) = grow(
@@ -549,7 +594,7 @@ pub fn decode<const V: usize, const E: usize>(
     for &q in &ws.grown[..n_grown] {
         ws.support[q as usize] = 0;
     }
-    ws.clean = Some(shape);
+    ws.clean = clean;
 }
 
 #[cfg(test)]
@@ -920,13 +965,18 @@ mod tests {
         }
     }
 
-    /// Whether the workspace is clean for g: what `decode` must leave.
+    /// Whether the workspace is clean, and ready for g: what `decode` must
+    /// leave. Everything it claims is clean must be, also past the end of g.
     fn is_clean<const V: usize, const E: usize>(ws: &Workspace<V, E>, g: &DecodingGraph) -> bool {
         let (nv, nc, ne) = (g.n_vertices(), g.n_checks(), g.n_qubits());
-        ws.clean == Some((nv, nc, ne))
-            && (0..nv).all(|v| ws.nodes[v] == Node::singleton(v, nc))
-            && ws.support[..ne].iter().all(|&x| x == 0)
-            && ws.peel[..nv].iter().all(|p| *p == PeelNode::CLEAN)
+        let c = &ws.clean;
+        (c.vertices >= nv && c.edges >= ne && c.boundary == (nc..nv))
+            && (0..c.vertices).all(|v| {
+                let boundary = c.boundary.contains(&v);
+                ws.nodes[v] == Node::singleton(v, if boundary { v } else { usize::MAX })
+            })
+            && ws.support[..c.edges].iter().all(|&x| x == 0)
+            && ws.peel[..c.vertices].iter().all(|p| *p == PeelNode::CLEAN)
             && ws.touched.iter().all(|&w| w == 0)
     }
 
@@ -934,7 +984,8 @@ mod tests {
     /// touches, gives exactly the correction of the full-graph method
     /// (fresh clusters, full-scan growth, full peel), shot for shot, and
     /// leaves the workspace clean. Codes and distances alternate on one
-    /// workspace, so the reset on a change of graph is exercised too.
+    /// workspace, so going from one graph to another is exercised too, in both
+    /// directions: larger and smaller.
     #[test]
     fn decode_matches_full_method() {
         use crate::sim::Code::*;
@@ -945,7 +996,7 @@ mod tests {
             (Surface, 13, 500),
             (Surface, 3, 1000),
             (Surface, 31, 50),
-            (Surface, 13, 200), // same shape as before: no reset
+            (Surface, 13, 200), // smaller again: only the boundary moves
         ];
         let mut ws = Box::new(Workspace::<1026, 1024>::new());
         let mut rng = crate::rng::XorShift64::new(11);
@@ -985,6 +1036,44 @@ mod tests {
 
     /// The worked example: errors on q1, q2 of d=5 fire checks 0 and 2;
     /// UF must return exactly {q1, q2}.
+    /// A workspace can go from any graph to any other, shot by shot, as it does
+    /// between the windows of an experiment, and gives what a new one would.
+    /// Now and then a decode is "cut short": the arrays hold garbage, and
+    /// `clean` says so.
+    #[test]
+    fn graphs_can_alternate() {
+        use crate::sim::Code::*;
+        let mut graphs = [
+            TestGraph::new(Surface, 5),
+            TestGraph::new(Repetition, 41),
+            TestGraph::new(Surface, 7),
+            TestGraph::new(Surface, 3),
+            TestGraph::new(Repetition, 3),
+        ];
+        let mut ws = Box::new(Workspace::<130, 128>::new());
+        let mut rng = crate::rng::XorShift64::new(5);
+        for shot in 0..5000 {
+            let g = graphs[(rng.next_u64() % 5) as usize].graph();
+            let dl: Vec<u32> = (0..g.n_checks() as u32)
+                .filter(|_| rng.next_u64() < u64::MAX / 8)
+                .collect();
+            if shot % 100 == 99 {
+                ws.nodes.fill(Node::singleton(3, 0));
+                ws.support.fill(1);
+                ws.peel.fill(PeelNode::ZERO);
+                ws.touched.fill(!0);
+                ws.clean = Clean::NOTHING;
+            }
+            let mut fresh = Box::new(Workspace::<130, 128>::new());
+            let (mut got, mut want) = ([!0u64; 2], [0u64; 2]);
+            let n = crate::words(g.n_qubits());
+            decode(&g, &mut ws, &dl, &mut got[..n]);
+            decode(&g, &mut fresh, &dl, &mut want[..n]);
+            assert_eq!(got[..n], want[..n], "shot {shot}");
+            assert!(is_clean(&ws, &g), "shot {shot}: workspace left dirty");
+        }
+    }
+
     #[test]
     fn decode_d5_worked_example() {
         let mut edges = [[0; 2]; 5];
