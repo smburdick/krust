@@ -14,7 +14,7 @@
 //! decoded whole by `decoder::dem::run`, or with `--window`, a few rounds at
 //! a time by `decoder::window::run`. With `--window` and `--stream` it runs
 //! krust's `wstream`: rounds arrive on a clock, and each decoder thread decodes
-//! the windows of its own logical qubit (`decoder::rounds`).
+//! the windows of its own logical qubits (`decoder::rounds`).
 //!
 //! As PID 1 (inside the initramfs `run.sh` builds) it also mounts /proc
 //! and powers the machine off when it is done.
@@ -46,9 +46,15 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   --stream NS krust's mstream: a syndrome every NS ns (0: as fast as
               they're taken), decoded by --decoders threads as they arrive
               With --dem and --window, krust's wstream: a round every NS ns
-              (at least 1), and a logical qubit for each decoder thread
+              (at least 1), and --qubits logical qubits for each decoder
+              thread
   --decoders K decoder threads for --stream, 1..=8 (default 1); with --cpu N
-              the producer is pinned to CPU N and the decoders to N+1..N+K
+              the producer is pinned to CPU N and the decoders to N+1..N+K.
+              On CPU 0 the producer doesn't get SCHED_FIFO, because it never
+              sleeps and Linux needs that CPU: its rounds may then be late,
+              which `ontime` makes up for
+  --qubits Q  with --window and --stream: logical qubits for each decoder
+              thread, 1..=4 (default 1)
   --count     with --window and --stream: count the decoder threads' cache
               misses and the like (Linux on ARM, root)";
 
@@ -67,6 +73,7 @@ struct Opts {
     mlock: bool,
     stream: Option<u64>, // period in ns
     decoders: usize,
+    qubits: usize, // for each decoder
     count: bool,
 }
 
@@ -74,6 +81,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
+    let mut qubits = 1;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -108,12 +116,26 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     return Err(format!("--decoders must be 1..={}", pool::MAX_WORKERS));
                 }
             }
+            "--qubits" => {
+                let v = it.next().ok_or("--qubits needs a number")?;
+                qubits = v.parse().map_err(|_| format!("bad qubit count: {v}"))?;
+                if !(1..=rounds::MAX_PER_CORE).contains(&qubits) {
+                    return Err(format!("--qubits must be 1..={}", rounds::MAX_PER_CORE));
+                }
+            }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
             s => pos.push(s),
         }
     }
     if count && (window.is_none() || stream.is_none()) {
         return Err("--count needs --window and --stream".into());
+    }
+    if qubits > 1 && (window.is_none() || stream.is_none()) {
+        return Err("--qubits needs --window and --stream".into());
+    }
+    if window.is_some() && decoders * qubits > rounds::MAX_FEEDS {
+        let most = rounds::MAX_FEEDS;
+        return Err(format!("at most {most} logical qubits over all decoders"));
     }
     if window.is_some() && dem.is_none() {
         return Err("--window needs --dem".into());
@@ -155,6 +177,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         mlock,
         stream,
         decoders,
+        qubits,
         count,
     })
 }
@@ -255,7 +278,10 @@ fn load(o: &Opts) -> Result<Loaded, String> {
     };
     if let Some(w) = &windows {
         // the histograms count in a u32
-        let k = if o.stream.is_some() { o.decoders } else { 1 };
+        let k = match o.stream {
+            Some(_) => o.decoders * o.qubits,
+            None => 1,
+        };
         if o.n.saturating_mul((w.n_windows() * k) as u64) > u32::MAX as u64 {
             return Err("too many windows to count: at most 4294967295".into());
         }
@@ -326,7 +352,13 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
     }
     if o.fifo {
         report("RT throttling off", sys::disable_rt_throttling());
-        report("SCHED_FIFO 50", sys::set_fifo(50));
+        // Decoder threads set their own priority (`settle`). This thread is the
+        // producer then, and on CPU 0 it must leave Linux some time to run.
+        if o.stream.is_some() && o.cpu == Some(0) {
+            println!("bench: the producer shares CPU 0 with Linux: no SCHED_FIFO for it");
+        } else {
+            report("SCHED_FIFO 50", sys::set_fifo(50));
+        }
         config.push("fifo".into());
     }
     if config.is_empty() {
@@ -609,26 +641,25 @@ fn settle(cpu: Option<usize>, fifo: bool) -> Vec<String> {
 
 /// `--dem`, `--window` and `--stream` together: krust's `wstream`. This thread
 /// publishes the rounds; `o.decoders` threads, each on the next CPU, decode the
-/// windows of a logical qubit each.
+/// windows of `o.qubits` logical qubits each.
 fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64) {
     let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
     if period == 0 {
         println!("bench: the period is shorter than a tick of the {freq} Hz counter");
         return;
     }
-    let feeds: Vec<Feed> = (0..o.decoders).map(|_| Feed::new()).collect();
+    let qubits = o.decoders * o.qubits;
+    let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
     let clock = Clock::new();
     clock.prepare(); // before any decoder starts
 
     // Why a barrier: see `run_stream`.
     let ready = std::sync::Barrier::new(o.decoders + 1);
     std::thread::scope(|scope| {
-        let decoders: Vec<_> = feeds
-            .iter()
-            .enumerate()
-            .map(|(w, feed)| {
+        let decoders: Vec<_> = (0..o.decoders)
+            .map(|w| {
                 let (cpu, fifo) = (o.cpu.map(|c| c + 1 + w), o.fifo);
-                let (clock, ready, count) = (&clock, &ready, o.count);
+                let (feeds, clock, ready, count) = (&feeds, &clock, &ready, o.count);
                 scope.spawn(move || {
                     let mut notes = settle(cpu, fifo);
                     // Only this thread's events, and only if asked: the timed
@@ -642,10 +673,12 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                     let mut decode_time = Box::new(Histogram::new());
                     ready.wait();
                     let before = sys::current_cpu();
-                    let tally = rounds::decode_feed(
+                    let tally = rounds::decode_feeds(
                         dem,
                         windows,
-                        feed,
+                        feeds,
+                        w,
+                        o.decoders,
                         clock,
                         &mut scratch,
                         &mut latency,
@@ -679,6 +712,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             dem,
             windows,
             &feeds,
+            o.decoders,
             &clock,
             o.n,
             o.seed,
@@ -713,6 +747,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             period_ns,
             period,
             decoders: o.decoders,
+            per_core: o.qubits,
             producer: "producer",
             decoder: "thread",
             punctuality,
@@ -789,9 +824,125 @@ fn print_interrupt_deltas(before: &sys::Interrupts, after: &sys::Interrupts) {
     }
 }
 
-// TODO(test, P2): the bench has no tests. `parse` is the place to start: every
-// option, a missing value after one, --dem with --stream, and each limit.
-//
-// TODO(test, P2): run the built program and check the known answers: 9874 for
-// `surf 5 80000 100000 1`, 1956 for `surf 5 80000 20000 1` with --stream and
-// 1, 2 and 3 decoders, and a count for --dem on a checked-in file.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(line: &str) -> Result<Opts, String> {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        parse(&args)
+    }
+
+    /// The error that `line` gives.
+    fn refused(line: &str) -> String {
+        opts(line)
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {line}"))
+    }
+
+    #[test]
+    fn a_built_in_code() {
+        let o = opts("surf 5 20000 1000 7").unwrap();
+        assert!(o.code == Code::Surface && o.dem.is_none() && o.window.is_none());
+        assert_eq!((o.d, o.p_ppm, o.n, o.seed), (5, 20_000, 1000, 7));
+        assert_eq!(
+            (o.warmup, o.decoders, o.qubits),
+            (sim::DEFAULT_WARMUP, 1, 1)
+        );
+        assert!(!(o.dump || o.fifo || o.mlock || o.count));
+        assert_eq!((o.cpu, o.stream), (None, None));
+    }
+
+    /// The command that bench/batch.py runs.
+    #[test]
+    fn everything_at_once() {
+        let o = opts(
+            "--dem x.dem 1000 7 --window 5 4 --stream 2000 --decoders 3 --qubits 2 \
+             --warmup 9 --dump --count --cpu 0 --fifo --mlock",
+        )
+        .unwrap();
+        assert_eq!(o.dem.as_deref(), Some("x.dem"));
+        assert_eq!((o.window, o.stream), (Some((5, 4)), Some(2000)));
+        assert_eq!((o.decoders, o.qubits, o.cpu), (3, 2, Some(0)));
+        assert_eq!((o.n, o.seed, o.warmup), (1000, 7, 9));
+        assert!(o.dump && o.fifo && o.mlock && o.count);
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        // an option at the end, without its value
+        for option in [
+            "--dem",
+            "--window",
+            "--window 5",
+            "--warmup",
+            "--cpu",
+            "--stream",
+            "--decoders",
+            "--qubits",
+        ] {
+            let error = refused(&format!("surf 5 20000 1000 7 {option}"));
+            assert!(error.contains(" needs "), "{option}: {error}");
+        }
+        // and with one that isn't a number
+        for option in [
+            "--window 5 x",
+            "--warmup x",
+            "--cpu -1",
+            "--stream x",
+            "--decoders x",
+        ] {
+            let error = refused(&format!("surf 5 20000 1000 7 {option}"));
+            assert!(error.starts_with("bad "), "{option}: {error}");
+        }
+        assert_eq!(
+            refused("surf 5 20000 1000 7 --fast"),
+            "unknown option: --fast"
+        );
+        for line in [
+            "",
+            "surf 5 20000 1000",
+            "surf 5 20000 1000 7 8",
+            "--dem x 1000",
+        ] {
+            assert!(refused(line).contains("argument"), "{line}");
+        }
+        for line in [
+            "surf 4 20000 1000 7",
+            "surf 5 1000001 1000 7",
+            "surf 5 20000 0 7",
+            "surf 5 20000 1000 0",
+        ] {
+            assert_eq!(refused(line), "argument out of range", "{line}");
+        }
+    }
+
+    /// Options that make no sense without another one, or together.
+    #[test]
+    fn combinations() {
+        let windows = "--dem x 1000 7 --window 5 5";
+        for (line, about) in [
+            ("surf 5 20000 1000 7 --window 5 5", "--window needs --dem"),
+            ("--dem x 1000 7 --stream 1000", "needs --window"),
+            (&format!("{windows} --stream 0"), "needs a period"),
+            (&format!("{windows} --count"), "--count needs"),
+            (&format!("{windows} --qubits 2"), "--qubits needs"),
+            (
+                &format!("{windows} --stream 9 --qubits 5"),
+                "--qubits must be 1..=4",
+            ),
+            (
+                &format!("{windows} --stream 9 --decoders 9"),
+                "--decoders must be 1..=8",
+            ),
+            (
+                &format!("{windows} --stream 9 --decoders 4 --qubits 4"),
+                "at most 12",
+            ),
+        ] {
+            let error = refused(line);
+            assert!(error.contains(about), "{line}: {error}");
+        }
+        assert!(opts(&format!("{windows} --stream 9 --decoders 3 --qubits 4")).is_ok());
+    }
+}

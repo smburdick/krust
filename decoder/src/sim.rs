@@ -9,6 +9,7 @@
 
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
+use crate::rounds::{Shot, MAX_PER_CORE};
 use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 
 /// Largest graph: 16384 edges (one per fault mechanism; in code-capacity
@@ -18,10 +19,12 @@ use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 pub const MAX_QUBITS: usize = 16384;
 /// Vertices: the repetition code has d + 1, the surface code (d^2 + 3) / 2.
 pub const MAX_VERTICES: usize = MAX_QUBITS + 2;
+/// Enough for any graph within those limits.
+pub type LargestWorkspace = Workspace<{ MAX_VERTICES }, { MAX_QUBITS + 1 }>;
 pub(crate) const QUBIT_WORDS: usize = MAX_QUBITS.div_ceil(64);
 pub(crate) const VERTEX_WORDS: usize = MAX_VERTICES.div_ceil(64);
 
-/// All memory one run needs (~76 KB): the graph, the decoder's workspace
+/// All memory one run needs (~1.6 MB): the graph, the decoder's workspace
 /// and the per-shot buffers. Too big for krust's 16 KB stacks, so the
 /// caller provides it: krust keeps one in a static, the bench on the heap.
 ///
@@ -34,11 +37,12 @@ pub struct Scratch {
     pub(crate) logical: [u32; MAX_QUBITS],
     pub(crate) inc_start: [u32; MAX_VERTICES + 1], // incidence lists, see
     pub(crate) inc: [u32; 2 * MAX_QUBITS],         // DecodingGraph::with_incidence
-    pub(crate) ws: Workspace<MAX_VERTICES, MAX_QUBITS>,
+    pub(crate) ws: LargestWorkspace,
     pub(crate) errors: [u64; QUBIT_WORDS],
     pub(crate) syndrome: [u64; VERTEX_WORDS],
     pub(crate) correction: [u64; QUBIT_WORDS],
     pub(crate) defects: [u32; MAX_VERTICES],
+    pub(crate) shots: [Shot; MAX_PER_CORE], // one for each qubit of a decoder core
 }
 
 impl Scratch {
@@ -53,6 +57,7 @@ impl Scratch {
             syndrome: [0; VERTEX_WORDS],
             correction: [0; QUBIT_WORDS],
             defects: [0; MAX_VERTICES],
+            shots: [const { Shot::EMPTY }; MAX_PER_CORE],
         }
     }
 }
@@ -181,6 +186,7 @@ pub fn run<F: FnMut() -> u64>(
         syndrome,
         correction,
         defects: dl,
+        ..
     } = scratch;
     let g = graph(code, d, edges, logical, inc_start, inc);
     let errors = &mut errors[..words(g.n_qubits())];

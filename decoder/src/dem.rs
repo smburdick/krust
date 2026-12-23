@@ -376,6 +376,7 @@ pub fn run<F: FnMut() -> u64>(
         syndrome,
         correction,
         defects: dl,
+        ..
     } = scratch;
     let g = dem.graph(edges, logical, inc_start, inc);
     let errors = &mut errors[..words(g.n_qubits())];
@@ -553,6 +554,7 @@ M 0.01 7
             syndrome,
             correction,
             defects: dl,
+            ..
         } = &mut *s;
         let g = dem.graph(edges, logical, inc_start, inc);
         assert_eq!(g.n_vertices, 5);

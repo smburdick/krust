@@ -2,6 +2,7 @@
 //! command and returns None if anything is missing, extra or out of range;
 //! the shell then prints the command's usage.
 
+use decoder::rounds::MAX_PER_CORE;
 use decoder::sim::{Code, DEFAULT_WARMUP};
 
 /// A number in hexadecimal, with or without `0x` in front.
@@ -85,15 +86,17 @@ pub struct WindowArgs {
     /// Rounds each window commits, and how many more it looks at.
     pub commit: usize,
     pub buffer: usize,
-    /// Decoder cores.
+    /// Decoder cores, and logical qubits for each of them.
     pub cores: usize,
+    pub per_core: usize,
     pub warmup: u64,
     /// Count cache misses and the like.
     pub count: bool,
 }
 
-/// `<n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]`, with
-/// 1..=`max_cores` decoder cores. No code, distance or error rate: they are in
+/// `<n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]`,
+/// with 1..=`max_cores` decoder cores that look after one logical qubit each, or
+/// after `qubits`: `3x2` is three cores with two each. No code, distance or error rate: they are in
 /// the DEM. The rounds need a clock, so the period can't be 0.
 pub fn wstream_args<'a>(
     tokens: &mut impl Iterator<Item = &'a str>,
@@ -102,13 +105,17 @@ pub fn wstream_args<'a>(
     let (n, seed) = (number(tokens)?, number(tokens)?);
     let period_ns = period(tokens)?;
     let mut size = || usize::try_from(number(tokens)?).ok();
-    let (commit, buffer, cores) = (size()?, size()?, size()?);
+    let (commit, buffer) = (size()?, size()?);
+    let token = tokens.next()?;
+    let (cores, per_core) = token.split_once('x').unwrap_or((token, "1"));
+    let (cores, per_core): (usize, usize) = (cores.parse().ok()?, per_core.parse().ok()?);
     let ok = (1..=u32::MAX as u64).contains(&n)
         && seed != 0
         && period_ns > 0
         && (1..=1024).contains(&commit)
         && buffer <= 1024
-        && (1..=max_cores).contains(&cores);
+        && (1..=max_cores).contains(&cores)
+        && (1..=MAX_PER_CORE).contains(&per_core);
     let (warmup, count) = match [tokens.next(), tokens.next(), tokens.next()] {
         [None, ..] => (DEFAULT_WARMUP, false),
         [Some(w), None, _] => (w.parse().ok()?, false),
@@ -122,6 +129,7 @@ pub fn wstream_args<'a>(
         commit,
         buffer,
         cores,
+        per_core,
         warmup,
         count,
     })
@@ -222,10 +230,27 @@ mod tests {
             commit: 5,
             buffer: 3,
             cores: 2,
+            per_core: 1,
             warmup: DEFAULT_WARMUP,
             count: false,
         };
         assert_eq!(wstream("1000 7 2000 5 3 2"), Some(args));
+        assert_eq!(wstream("1000 7 2000 5 3 2x1"), Some(args));
+        assert_eq!(
+            wstream("1000 7 2000 5 3 3x4 10"),
+            Some(WindowArgs {
+                cores: 3,
+                per_core: 4,
+                warmup: 10,
+                ..args
+            })
+        );
+        for wrong in [
+            "2x", "x2", "2x0", "0x2", "2x5", "4x1", "2x2x2", "2 x2", "2X2", "-1x2",
+        ] {
+            let line = format!("1000 7 2000 5 3 {wrong}");
+            assert_eq!(wstream(&line), None, "{line}");
+        }
         assert_eq!(
             wstream("1000 7 2000 5 3 2 10 count"),
             Some(WindowArgs {

@@ -6,8 +6,8 @@
 //! KRUST_DEM=d5r50.dem make pi4
 //! ```
 //!
-//! Without KRUST_DEM the kernel builds as usual, and `wstream` says that it has
-//! no DEM.
+//! Without KRUST_DEM it gets a small one that is made here, a repetition code, so
+//! that `wstream` always has something to run and kernel/smoke.py can test it.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -15,7 +15,8 @@ use std::{env, fs};
 fn main() {
     println!("cargo:rerun-if-env-changed=KRUST_DEM");
     println!("cargo:rerun-if-changed=build.rs");
-    let (mut name, mut text) = (String::new(), String::new());
+    println!("cargo:rerun-if-changed=../decoder/repetition_dem.rs");
+    let (mut name, mut text) = ("built-in".to_string(), repetition_dem(5, 29, 0.03));
     if let Some(file) = env::var("KRUST_DEM").ok().filter(|f| !f.is_empty()) {
         // Build scripts run in the package's directory (kernel/).
         let path = Path::new("..").join(&file);
@@ -27,3 +28,5 @@ fn main() {
     fs::write(out, text).unwrap();
     println!("cargo:rustc-env=KRUST_DEM_NAME={name}");
 }
+
+include!("../decoder/repetition_dem.rs");

@@ -166,7 +166,8 @@ def parse(path):
         if m or dem:
             if hist:
                 break  # cut short: reported below
-            cur = dict(file=path, system=system[1] if system else None, core=None, period_ns=None, decoders=None, window=None,
+            cur = dict(file=path, system=system[1] if system else None, core=None,
+                       period_ns=None, decoders=None, qubits=1, window=None,
                        waited=None, hists={}, summaries={}, counts={})
             counting = False
             starts.append(start)
@@ -197,6 +198,8 @@ def parse(path):
             cur["period_ns"] = int(m[1])
             k = re.search(r"-> (\d+) decoder", line)
             cur["decoders"] = int(k[1]) if k else 1
+            k = re.search(r", (\d+) logical qubits each", line)
+            cur["qubits"] = int(k[1]) if k else 1  # for each decoder
         elif m := re.match(r"(\w+): \d+ samples", line):
             summary = m[1]
         elif m := re.match(r"\s+(min|p50|p99|p99\.9|p99\.99|max)\s+~?\s*(\d+) ticks", line):
@@ -224,6 +227,14 @@ def parse(path):
             r["platform"], r["config"] = runs[i - 1]["platform"], runs[i - 1]["config"]
         r["label"] = label_of(r, before)
     return runs
+
+
+def qubits_of(run):
+    """How many logical qubits a sliding-window run had, in words."""
+    k, each = run["decoders"] or 1, run["qubits"]
+    if each == 1:
+        return f"{k} logical qubit{'s' if k > 1 else ''}"
+    return f"{k * each} logical qubits on {k} core{'s' if k > 1 else ''}"
 
 
 def select(runs, metric):
@@ -289,7 +300,7 @@ def main():
     for r in runs:
         groups.setdefault(r["label"], []).append(r)
     keys = {(r["code"], r["d"], r["p"], r["n"], r["warmup"], r["period_ns"],
-             r["decoders"], r["window"]) for r in runs}
+             r["decoders"], r["qubits"], r["window"]) for r in runs}
     if len(keys) != 1:
         print("warning: the runs are not all the same experiment:", keys, file=sys.stderr)
     # runs with the same seed decoded the same shots (bench/batch.py gives each
@@ -411,9 +422,7 @@ def main():
     if r0["window"]:
         what += ", windows of {} + {} rounds".format(*r0["window"])
         if r0["period_ns"] is not None:
-            k = r0["decoders"]
-            what += (f", a round every {r0['period_ns'] / 1000:g} µs, "
-                     f"{k} logical qubit{'s' if k > 1 else ''}")
+            what += f", a round every {r0['period_ns'] / 1000:g} µs, {qubits_of(r0)}"
     elif r0["period_ns"] is not None:
         k = r0["decoders"]
         what += f", one every {r0['period_ns'] / 1000:g} µs, {k} decoder core{'s' if k > 1 else ''}"

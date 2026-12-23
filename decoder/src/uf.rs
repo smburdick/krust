@@ -24,7 +24,9 @@ fn at_mut<T>(s: &mut [T], i: usize) -> &mut T {
     unsafe { s.get_unchecked_mut(i) }
 }
 
-/// All scratch memory for one decode. V = max vertices, E = max edges.
+/// All scratch memory for one decode, for graphs of up to V vertices and fewer
+/// than E edges. (Not exactly E: `grow` needs a place to write an edge down
+/// before it knows whether it counts.)
 ///
 /// Between decodes the workspace is kept *clean*: every vertex a singleton
 /// cluster, every edge ungrown, nothing visited. A decode then only touches
@@ -34,6 +36,8 @@ fn at_mut<T>(s: &mut [T], i: usize) -> &mut T {
 /// does from one window to another: see `Clean`.
 /// `decode` handles graphs of up to 64 * MAX_VERTEX_WORDS vertices.
 const MAX_VERTEX_WORDS: usize = crate::sim::MAX_VERTICES.div_ceil(64);
+/// And up to 64 times this many edges.
+const MAX_EDGE_WORDS: usize = crate::sim::MAX_QUBITS.div_ceil(64);
 
 pub struct Workspace<const V: usize, const E: usize> {
     nodes: [Node; V],
@@ -42,9 +46,56 @@ pub struct Workspace<const V: usize, const E: usize> {
     grown: [u32; E],  // edges with support > 0: what to put back
     active: [u32; V], // roots of the clusters growing this round
     peel: [PeelNode; V],
+    ends: [[End; 2]; E], // of the grown edges, see `peel`
     order: [u32; V],
+    taken: [u32; V],                  // the correction: at most one edge per vertex
     touched: [u64; MAX_VERTEX_WORDS], // checks peeling must start from, see `peel`
+    sorter: Sorter,
     clean: Clean,
+}
+
+/// Puts edges in order, in time that follows how many there are and nothing else:
+/// not how large the graph is, and not n log n either, which for the large
+/// clusters of a slow window would make it slower still.
+///
+/// A bit for each edge, and a bit for each word of those that isn't zero. Reading
+/// them back from the top gives the edges in decreasing order. All zero between
+/// uses.
+struct Sorter {
+    edges: [u64; MAX_EDGE_WORDS],
+    words: [u64; MAX_EDGE_WORDS.div_ceil(64)],
+}
+
+impl Sorter {
+    const EMPTY: Sorter = Sorter {
+        edges: [0; MAX_EDGE_WORDS],
+        words: [0; MAX_EDGE_WORDS.div_ceil(64)],
+    };
+
+    /// Sort `list`, the largest first. It must not have the same edge twice.
+    fn sort_down(&mut self, list: &mut [u32]) {
+        for &q in &*list {
+            let w = q as usize / 64;
+            self.edges[w] |= 1 << (q % 64);
+            self.words[w / 64] |= 1 << (w % 64);
+        }
+        let mut n = 0;
+        for i in (0..self.words.len()).rev() {
+            let mut words = core::mem::take(&mut self.words[i]);
+            while words != 0 {
+                let top = 63 - words.leading_zeros();
+                words ^= 1 << top;
+                let w = i * 64 + top as usize;
+                let mut edges = core::mem::take(&mut self.edges[w]);
+                while edges != 0 {
+                    let top = 63 - edges.leading_zeros();
+                    edges ^= 1 << top;
+                    list[n] = w as u32 * 64 + top;
+                    n += 1;
+                }
+            }
+        }
+    }
 }
 
 /// How much of a workspace is clean, and for which boundary.
@@ -81,8 +132,11 @@ impl<const V: usize, const E: usize> Workspace<V, E> {
             grown: [0; E],
             active: [0; V],
             peel: [PeelNode::ZERO; V],
+            ends: [[End::ZERO; 2]; E],
             order: [0; V],
+            taken: [0; V],
             touched: [0; MAX_VERTEX_WORDS],
+            sorter: Sorter::EMPTY,
             clean: Clean::NOTHING,
         }
     }
@@ -112,6 +166,7 @@ impl<const V: usize, const E: usize> Workspace<V, E> {
         //    nothing from then on, unless a larger graph comes along.
         if was.vertices == 0 {
             self.touched.fill(0);
+            self.sorter = Sorter::EMPTY;
         }
         for v in was.vertices..nv {
             self.nodes[v] = Node::singleton(v, usize::MAX); // not a boundary yet
@@ -212,14 +267,23 @@ impl<'a> Clusters<'a> {
         Self { nodes }
     }
 
+    /// The root of v's cluster. Every vertex passed on the way gets its
+    /// grandparent as its parent, so the next search is shorter.
+    ///
+    /// It goes one step up before it asks whether it is there yet. Nearly always
+    /// v is a root (its own parent) or a child of one, and which of the two is
+    /// anybody's guess; but after one step the answer is yes for both.
     pub fn find(&mut self, mut v: usize) -> usize {
         assert!(v < self.nodes.len());
-        while at(self.nodes, v).parent != v as u32 {
-            let gran = at(self.nodes, at(self.nodes, v).parent as usize).parent as usize;
-            at_mut(self.nodes, v).parent = gran as u32;
-            v = gran;
+        loop {
+            let parent = at(self.nodes, v).parent as usize;
+            let grandparent = at(self.nodes, parent).parent as usize;
+            at_mut(self.nodes, v).parent = grandparent as u32;
+            if grandparent == parent {
+                return parent;
+            }
+            v = grandparent;
         }
-        v
     }
 
     pub fn union(&mut self, a: usize, b: usize) -> usize {
@@ -299,6 +363,13 @@ impl<'a> Clusters<'a> {
 ///
 /// `support` must start all 0. Returns (f, k): `fused[..f]` lists every
 /// fully grown edge and `grown[..k]` every edge with support > 0.
+///
+/// What happens to an edge depends on how far it has grown, and a processor
+/// guesses that wrong a good part of the time. A wrong guess costs about 15
+/// cycles on a Cortex-A72, more than all the work there is to do. So the
+/// innermost loop has no branch: it writes each edge at the end of both lists,
+/// and then moves an end along only if the edge belongs there. If not, the next
+/// one overwrites it. That takes room for one edge more than the graph has.
 fn grow(
     g: &DecodingGraph,
     c: &mut Clusters,
@@ -325,34 +396,25 @@ fn grow(
 
         // grow stage (no unions yet, so every r is still a root)
         let round_start = n_fused;
-        let mut grew = false;
+        let grown_before = n_grown + n_fused;
         for &r in &active[..n_active] {
             let r = r as usize;
             let (mut prev, mut v) = (NONE, c.nodes[r].fhead);
             while v != NONE {
                 let next = c.nodes[v as usize].fnext;
-                let mut open = false; // does v still have an unfinished edge?
+                let first = n_grown;
                 for &q in g.incident(v as usize) {
-                    let q = q as usize;
-                    let sq = at_mut(support, q);
-                    if *sq == 2 {
-                        continue;
-                    }
-                    grew = true;
-                    if *sq == 0 {
-                        grown[n_grown] = q as u32;
-                        n_grown += 1;
-                    }
-                    *sq += 1;
-                    if *sq == 2 {
-                        fused[n_fused] = q as u32;
-                        n_fused += 1;
-                    } else {
-                        open = true;
-                    }
+                    let sq = at_mut(support, q as usize);
+                    let before = *sq;
+                    *sq = before + (before < 2) as u8;
+                    // Neither list can overflow: an edge joins each at most once.
+                    *at_mut(grown, n_grown) = q;
+                    n_grown += (before == 0) as usize;
+                    *at_mut(fused, n_fused) = q;
+                    n_fused += (before == 1) as usize;
                 }
-                if open {
-                    prev = v;
+                if n_grown > first {
+                    prev = v; // v has an edge that is only half grown now
                 } else {
                     // all of v's edges are fully grown, and support never
                     // goes down, so v can leave the frontier for good
@@ -361,7 +423,7 @@ fn grow(
                 v = next;
             }
         }
-        if !grew {
+        if n_grown + n_fused == grown_before {
             break; // active clusters left, but none can grow
         }
 
@@ -397,23 +459,40 @@ const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct PeelNode {
-    parent_edge: u32,
+    /// The first of this vertex's `End`s, and the End by which the search got here
+    /// from its parent (NONE for a root).
+    first: u32,
+    parent: u32,
     visited: bool,
     defect: bool,
 }
 
 impl PeelNode {
     const ZERO: PeelNode = PeelNode {
-        parent_edge: 0,
+        first: 0,
+        parent: 0,
         visited: false,
         defect: false,
     };
-    /// The clean state: no parent yet, not visited, no defect.
+    /// The clean state: no grown edges, no parent, not visited, no defect.
     const CLEAN: PeelNode = PeelNode {
-        parent_edge: NONE,
+        first: NONE,
+        parent: NONE,
         visited: false,
         defect: false,
     };
+}
+
+/// One end of a grown edge, as `peel` sees it. The i-th edge has two, numbered 2i
+/// and 2i + 1, so `end ^ 1` is the other end of the same edge.
+#[derive(Clone, Copy)]
+struct End {
+    to: u32,   // the vertex at the other end
+    next: u32, // the next End at this vertex, or NONE
+}
+
+impl End {
+    const ZERO: End = End { to: 0, next: 0 };
 }
 
 /// Turn the grown edges into a correction: build a spanning forest of them,
@@ -422,112 +501,116 @@ impl PeelNode {
 /// The forest is the one a breadth-first search over the whole graph would
 /// build when it tries the boundaries as roots first and then the checks
 /// in increasing order, and takes each vertex's grown edges in increasing
-/// order (`g.incident` lists them in that order). Checks without a grown
-/// edge or a defect would be trees of their own, which change nothing, so
-/// the search here tries every boundary but only checks that can be roots
-/// of trees this decode made, still in increasing order: a bitset of them
-/// (`touched`, all zero on entry and on return) yields them in order
-/// without sorting.
-/// Every tree gets the same root and the same edges.
+/// order. Every tree gets the same root and the same edges.
 ///
-/// `nodes` must be clean. Returns n, with `order[..n]` every vertex the
-/// search visited, each once: exactly the vertices whose state this
-/// decode changed (the members of every cluster with a defect or a grown
-/// edge, and the boundaries).
+/// But nothing here looks at the whole graph, or even at all the edges of the
+/// vertices involved. A window of the d = 5 memory experiment typically has two
+/// or three grown edges, while 190 edges touch its boundary. So the grown edges
+/// get lists of their own, one for each vertex (of `End`s), and the search
+/// follows only those.
+///
+/// As roots, it tries every boundary, but only checks that can be one: the
+/// smaller end of a grown edge, or a defect. The other checks would be trees of
+/// their own, which change nothing. A bitset (`touched`, all zero on entry and
+/// on return) yields them in order without sorting.
+///
+/// `nodes` must be clean. Leaves `fused` sorted, the largest first. Returns
+/// (n, m): `taken[..m]` is the correction, a list of edges, each once, and
+/// `order[..n]` every vertex the search visited, each once: exactly the vertices
+/// whose state this decode changed (the members of every cluster with a defect
+/// or a grown edge, and the boundaries).
 #[allow(clippy::too_many_arguments)]
 fn peel(
     g: &DecodingGraph,
     touched: &mut [u64],
-    support: &[u8],
-    fused: &[u32],
+    sorter: &mut Sorter,
+    fused: &mut [u32],
+    ends: &mut [[End; 2]],
     defects: &[u32],
     nodes: &mut [PeelNode],
     order: &mut [u32],
-    correction: &mut [u64],
-) -> usize {
-    correction.fill(0);
+    taken: &mut [u32],
+) -> (usize, usize) {
+    let mut mark = |v: u32| touched[v as usize / 64] |= 1 << (v % 64);
     for &d in defects {
         nodes[d as usize].defect = true; // mark the fired checks
+        mark(d);
     }
 
-    // The checks to try as roots. A tree's root is its first vertex in
-    // root order; if that's a check, it is the smaller end of one of the
-    // tree's edges (or a lone defect), so those are all it takes.
-    let nc = g.n_checks();
-    let fused_low = fused.iter().map(|&q| {
-        let [u, v] = g.edges[q as usize];
-        u.min(v)
-    });
-    for v in defects.iter().copied().chain(fused_low) {
-        touched[v as usize / 64] |= 1 << (v % 64);
-    }
-
-    // BFS spanning forest over the fully grown edges. order[head..tail] is
-    // the queue; afterwards order[..tail] is the visit order. Boundaries are
-    // tried as roots first, so a cluster touching a boundary is rooted there.
-    let (mut head, mut tail) = (0, 0);
-    let mut word = 0; // next word of `touched` to read
-    let mut bits = 0u64; // unread checks in the current word
-    let mut boundaries = nc..g.n_vertices();
-    loop {
-        let s = if let Some(b) = boundaries.next() {
-            b
-        } else {
-            while bits == 0 && word < nc.div_ceil(64) {
-                bits = core::mem::take(&mut touched[word]); // read and clear
-                word += 1;
-            }
-            if bits == 0 {
-                break;
-            }
-            let v = (word - 1) * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if v >= nc {
-                continue; // a boundary: tried already
-            }
-            v
+    // 1. The lists. Each edge goes to the front of two of them, so taking the
+    //    edges in decreasing order leaves the lists in increasing order.
+    sorter.sort_down(fused);
+    let ends = &mut ends[..fused.len()];
+    for (i, (pair, &q)) in ends.iter_mut().zip(&*fused).enumerate() {
+        let [u, v] = *at(g.edges, q as usize);
+        mark(u.min(v));
+        let mut push = |x: u32, to: u32, end: usize| End {
+            to,
+            next: core::mem::replace(&mut at_mut(nodes, x as usize).first, end as u32),
         };
+        *pair = [push(u, v, 2 * i), push(v, u, 2 * i + 1)];
+    }
+    let ends = ends.as_flattened();
+
+    // 2. The search. order[head..tail] is the queue; afterwards order[..tail] is
+    //    the visit order. Boundaries are tried as roots first, so a cluster
+    //    touching a boundary is rooted there.
+    let nc = g.n_checks();
+    let (mut head, mut tail) = (0, 0);
+    let mut tree = |s: usize| {
         if nodes[s].visited {
-            continue; // in a tree already
+            return; // in a tree already
         }
         nodes[s].visited = true;
         order[tail] = s as u32;
         tail += 1;
         while head < tail {
-            let x = order[head] as usize;
+            let mut i = at(nodes, *at(order, head) as usize).first;
             head += 1;
-            for &q in g.incident(x) {
-                if *at(support, q as usize) != 2 {
-                    continue;
-                }
-                let [u, v] = *at(g.edges, q as usize);
-                let (u, v) = (u as usize, v as usize);
-                let y = if u == x { v } else { u }; // the other end
-                let ny = at_mut(nodes, y);
-                if !ny.visited {
-                    ny.parent_edge = q;
-                    ny.visited = true;
-                    order[tail] = y as u32;
+            while i != NONE {
+                let End { to, next } = *at(ends, i as usize);
+                let node = at_mut(nodes, to as usize);
+                if !node.visited {
+                    node.visited = true;
+                    node.parent = i;
+                    *at_mut(order, tail) = to; // each vertex once: there's room
                     tail += 1;
                 }
+                i = next;
             }
         }
+    };
+    for b in nc..g.n_vertices() {
+        tree(b);
     }
-    for i in (0..tail).rev() {
-        let v = order[i] as usize;
-        let q = nodes[v].parent_edge;
-
-        // roots have no edge to pass along; boundaries absorb;
-        // no defect means nothing to pass
-        if q == NONE || g.is_boundary(v) || !nodes[v].defect {
-            continue;
+    for (w, word) in touched[..nc.div_ceil(64)].iter_mut().enumerate() {
+        let mut bits = core::mem::take(word); // read and clear
+        while bits != 0 {
+            let v = w * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            tree(v); // if that's a boundary, it has been visited
         }
+    }
 
-        flip(correction, q as usize); // take the edge to the parent
-        nodes[v].defect = false; // v is now satisfied
-        let [a, b] = g.edges[q as usize];
-        let p = (if a as usize == v { b } else { a }) as usize; // the parent
-        nodes[p].defect ^= true; // the defect moves up to the parent
+    // 3. From the leaves up, each defect takes the edge to its parent and moves
+    //    there. Roots have no edge to pass it along, and boundaries absorb it.
+    //
+    //    About half the vertices do nothing, in no pattern a processor could
+    //    guess, so this doesn't branch on it: a vertex that does nothing "takes"
+    //    an edge that the next one overwrites, and "moves" no defect to itself.
+    let mut m = 0;
+    for &v in order[..tail].iter().rev() {
+        let node = *at(nodes, v as usize);
+        let takes = node.defect & (node.parent != NONE) & !g.is_boundary(v as usize);
+        // `parent` is the End at the parent; the one here is its other half, and
+        // leads there. (Which End doesn't matter if v takes nothing.)
+        let i = if takes { node.parent as usize } else { 0 };
+        let up = ends.get(i ^ 1).map_or(v, |end| end.to);
+        let p = if takes { up } else { v };
+        taken[m] = fused.get(i / 2).copied().unwrap_or(NONE);
+        m += takes as usize;
+        at_mut(nodes, v as usize).defect ^= takes; // v is now satisfied
+        at_mut(nodes, p as usize).defect ^= takes; // the defect moves up
     }
 
     // boundary bits past the checks' words weren't read: clear them too
@@ -539,7 +622,7 @@ fn peel(
             .all(|&v| g.is_boundary(v as usize) || !nodes[v as usize].defect),
         "peel: unmatched defect at a check"
     );
-    tail
+    (tail, m)
 }
 
 /// Union-find decoder (Delfosse & Nickerson 2021).
@@ -553,9 +636,29 @@ pub fn decode<const V: usize, const E: usize>(
     defects: &[u32],
     correction: &mut [u64],
 ) {
+    correction.fill(0);
+    for &q in decode_list(g, ws, defects) {
+        flip(correction, q as usize);
+    }
+}
+
+/// The same, with the correction as a list of edges, in no particular order. It
+/// is usually a handful, so a list is less to clear and to go through than a bit
+/// for every edge there is.
+pub fn decode_list<'a, const V: usize, const E: usize>(
+    g: &DecodingGraph,
+    ws: &'a mut Workspace<V, E>,
+    defects: &[u32],
+) -> &'a [u32] {
     let (nv, ne) = (g.n_vertices(), g.n_qubits());
-    assert!(nv <= V && ne <= E, "decode: graph larger than workspace");
-    assert!(nv <= 64 * MAX_VERTEX_WORDS, "decode: graph too large");
+    assert!(
+        nv <= V && ne < E,
+        "decode: graph too large for the workspace"
+    );
+    assert!(
+        nv <= 64 * MAX_VERTEX_WORDS && ne <= 64 * MAX_EDGE_WORDS,
+        "decode: graph too large"
+    );
     assert!(
         g.has_incidence(),
         "decode: call with_incidence on the graph first"
@@ -568,19 +671,20 @@ pub fn decode<const V: usize, const E: usize>(
         &mut c,
         defects,
         &mut ws.support[..ne],
-        &mut ws.fused[..ne],
-        &mut ws.grown[..ne],
+        &mut ws.fused[..ne + 1],
+        &mut ws.grown[..ne + 1],
         &mut ws.active[..nv],
     );
-    let n_touched = peel(
+    let (n_touched, n_taken) = peel(
         g,
         &mut ws.touched,
-        &ws.support[..ne],
-        &ws.fused[..n_fused],
+        &mut ws.sorter,
+        &mut ws.fused[..n_fused],
+        &mut ws.ends[..ne],
         defects,
         &mut ws.peel[..nv],
         &mut ws.order[..nv],
-        correction,
+        &mut ws.taken[..nv],
     );
 
     // Put back what this decode changed. Cluster and peel state changed
@@ -595,10 +699,11 @@ pub fn decode<const V: usize, const E: usize>(
         ws.support[q as usize] = 0;
     }
     ws.clean = clean;
+    &ws.taken[..n_taken]
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The original grow: a full scan of the edges every round. Kept as
@@ -707,7 +812,7 @@ mod tests {
         let mut nodes = [Node::default(); 6];
         let mut c = Clusters::new(&mut nodes, g.n_checks(), &[0, 2]);
         let mut support = [0u8; 5];
-        let (mut fused, mut grown) = ([0u32; 5], [0u32; 5]);
+        let (mut fused, mut grown) = ([0u32; 6], [0u32; 6]);
         let mut active = [0u32; 6];
         let (nf, ng) = grow(
             &g,
@@ -883,8 +988,8 @@ mod tests {
 
                     let mut nodes_b = vec![Node::default(); nv];
                     let mut cb = Clusters::new(&mut nodes_b, g.n_checks(), dl);
-                    let (mut sb, mut fb) = (vec![0u8; ne], vec![0u32; ne]);
-                    let (mut gb, mut active) = (vec![0u32; ne], vec![0u32; nv]);
+                    let (mut sb, mut fb) = (vec![0u8; ne], vec![0u32; ne + 1]);
+                    let (mut gb, mut active) = (vec![0u32; ne + 1], vec![0u32; nv]);
                     let (nf, ng) = grow(&g, &mut cb, dl, &mut sb, &mut fb, &mut gb, &mut active);
 
                     assert_eq!(sa, sb, "{code:?} d={d} p={p_ppm} ppm defects {dl:?}");
@@ -915,6 +1020,7 @@ mod tests {
     fn peel_full(g: &DecodingGraph, support: &[u8], defects: &[u32], correction: &mut [u64]) {
         let nv = g.n_vertices();
         let mut nodes = vec![PeelNode::CLEAN; nv];
+        let mut parent_edge = vec![NONE; nv];
         for &d in defects {
             nodes[d as usize].defect = true;
         }
@@ -945,7 +1051,7 @@ mod tests {
                         u as usize
                     };
                     if !nodes[y].visited {
-                        nodes[y].parent_edge = q as u32;
+                        parent_edge[y] = q as u32;
                         nodes[y].visited = true;
                         order.push(y);
                     }
@@ -953,7 +1059,7 @@ mod tests {
             }
         }
         for &v in order.iter().rev() {
-            let q = nodes[v].parent_edge;
+            let q = parent_edge[v];
             if q == NONE || g.is_boundary(v) || !nodes[v].defect {
                 continue;
             }
@@ -963,6 +1069,29 @@ mod tests {
             let p = if a as usize == v { b } else { a } as usize;
             nodes[p].defect ^= true;
         }
+    }
+
+    /// The correction by the full-graph method, all of it the obvious way: fresh
+    /// clusters, full-scan growth, full peel. What `decode` must give.
+    pub(crate) fn decode_full(g: &DecodingGraph, defects: &[u32]) -> Vec<u64> {
+        let (nv, ne) = (g.n_vertices(), g.n_qubits());
+        let mut correction = vec![0u64; crate::words(ne)];
+        let mut nodes = vec![Node::default(); nv];
+        let mut c = Clusters::new(&mut nodes, g.n_checks(), defects);
+        let (mut support, mut fused) = (vec![0u8; ne], vec![0u32; ne]);
+        grow_dense(g, &mut c, &mut support, &mut fused);
+        peel_full(g, &support, defects, &mut correction);
+        correction
+    }
+
+    /// `decode_list` as a bitset. No edge may be in the list twice.
+    pub(crate) fn as_bits(list: &[u32], n_edges: usize) -> Vec<u64> {
+        let mut bits = vec![0u64; crate::words(n_edges)];
+        for &q in list {
+            assert!(!crate::get(&bits, q as usize), "edge {q} is listed twice");
+            flip(&mut bits, q as usize);
+        }
+        bits
     }
 
     /// Whether the workspace is clean, and ready for g: what `decode` must
@@ -978,6 +1107,12 @@ mod tests {
             && ws.support[..c.edges].iter().all(|&x| x == 0)
             && ws.peel[..c.vertices].iter().all(|p| *p == PeelNode::CLEAN)
             && ws.touched.iter().all(|&w| w == 0)
+            && ws
+                .sorter
+                .edges
+                .iter()
+                .chain(&ws.sorter.words)
+                .all(|&w| w == 0)
     }
 
     /// `decode`, which reuses its workspace and only visits what each shot
@@ -1018,13 +1153,7 @@ mod tests {
                     let k = crate::defects(&syndrome, g.n_checks(), &mut dl);
                     let dl = &dl[..k];
 
-                    let mut want = vec![0u64; crate::words(ne)];
-                    let mut nodes = vec![Node::default(); nv];
-                    let mut c = Clusters::new(&mut nodes, g.n_checks(), dl);
-                    let (mut sup, mut fu) = (vec![0u8; ne], vec![0u32; ne]);
-                    grow_dense(&g, &mut c, &mut sup, &mut fu);
-                    peel_full(&g, &sup, dl, &mut want);
-
+                    let want = decode_full(&g, dl);
                     let mut got = vec![!0u64; crate::words(ne)]; // garbage in
                     decode(&g, &mut ws, dl, &mut got);
                     assert_eq!(got, want, "{code:?} d={d} p={p_ppm} ppm defects {dl:?}");
@@ -1062,6 +1191,8 @@ mod tests {
                 ws.support.fill(1);
                 ws.peel.fill(PeelNode::ZERO);
                 ws.touched.fill(!0);
+                ws.sorter.edges.fill(!0);
+                ws.sorter.words.fill(!0);
                 ws.clean = Clean::NOTHING;
             }
             let mut fresh = Box::new(Workspace::<130, 128>::new());
@@ -1082,18 +1213,98 @@ mod tests {
         let g = DecodingGraph::repetition(5, &mut edges, &mut logical)
             .with_incidence(&mut start, &mut inc);
 
-        let mut ws = Workspace::<6, 5>::new();
+        let mut ws = Workspace::<6, 6>::new();
         let mut correction = [0u64; 1];
         decode(&g, &mut ws, &[0, 2], &mut correction);
         assert_eq!(correction, [0b00110]);
     }
 
-    // TODO(test, P1): sparse_grow_matches_dense and decode_matches_full_method
-    // only see repetition and surface graphs. Run both on a DEM's graph and on a
-    // window's too. Those have things the others don't: one boundary touched by
-    // a great many edges, pairs of edges between the same two vertices, and
-    // checks with far more than 4 edges. (Let TestGraph hold a Dem as well.)
-    //
+    /// `Sorter` against the standard library, for lists from none to every edge.
+    #[test]
+    fn sorter_sorts() {
+        let mut rng = crate::rng::XorShift64::new(9);
+        let mut sorter = Box::new(Sorter::EMPTY);
+        for n_edges in [1usize, 63, 64, 65, 1111, 4097, crate::sim::MAX_QUBITS] {
+            for sparse in [1, 2, 10, 1000] {
+                let mut list: Vec<u32> = (0..n_edges as u32)
+                    .filter(|_| rng.next_u64().is_multiple_of(sparse))
+                    .collect();
+                for i in (1..list.len()).rev() {
+                    list.swap(i, rng.next_u64() as usize % (i + 1));
+                }
+                let mut want = list.clone();
+                want.sort_by(|a, b| b.cmp(a));
+                sorter.sort_down(&mut list);
+                assert_eq!(list, want, "{n_edges} edges, 1 in {sparse}");
+                assert!(sorter.edges.iter().chain(&sorter.words).all(|&w| w == 0));
+            }
+        }
+    }
+
+    /// `decode` against the full-graph method on graphs that no code would have.
+    /// Repetition and surface codes never show it some things that windows do:
+    /// a boundary that a great many edges touch, checks with far more than 4
+    /// edges, two edges between the same two vertices. These graphs have them
+    /// all, in every combination, and also checks with no edges and up to three
+    /// boundaries. One workspace serves for all of them.
+    #[test]
+    fn decode_matches_full_method_on_any_graph() {
+        let mut rng = crate::rng::XorShift64::new(21);
+        let mut below = |n: usize| (rng.next_u64() % n as u64) as usize;
+        let mut ws = Box::new(Workspace::<128, 700>::new());
+        let (mut parallel, mut busiest, mut largest) = (0, 0, 0);
+        for round in 0..400 {
+            let nc = 2 + below(120);
+            let nv = nc + 1 + below(3);
+            let ne = 1 + below(if round % 4 == 0 { 40 } else { 600 });
+            let to_boundary = [0, 5, 30, 80][below(4)]; // percent of the edges
+            let edges: Vec<[u32; 2]> = (0..ne)
+                .map(|_| {
+                    let u = below(nc);
+                    let v = if below(100) < to_boundary {
+                        nc + below(nv - nc)
+                    } else {
+                        (u + 1 + below(nc - 1)) % nc // any check but u
+                    };
+                    if below(2) == 0 { [u, v] } else { [v, u] }.map(|x| x as u32)
+                })
+                .collect();
+            let (mut start, mut inc) = (vec![0; nv + 1], vec![0; 2 * ne]);
+            let g = DecodingGraph {
+                n_vertices: nv,
+                n_checks: nc,
+                edges: &edges,
+                logical: &[],
+                inc_start: &[],
+                inc: &[],
+            }
+            .with_incidence(&mut start, &mut inc);
+            let distinct: std::collections::HashSet<_> =
+                edges.iter().map(|&[u, v]| (u.min(v), u.max(v))).collect();
+            parallel += ne - distinct.len();
+            busiest = busiest.max((nc..nv).map(|b| g.incident(b).len()).max().unwrap());
+
+            for one_in in [2, 5, 20, 100] {
+                for _ in 0..5 {
+                    let mut errors = vec![0u64; crate::words(ne)];
+                    (0..ne)
+                        .filter(|_| below(one_in) == 0)
+                        .for_each(|q| flip(&mut errors, q));
+                    let mut syndrome = vec![0u64; crate::words(nv)];
+                    g.syndrome(&errors, &mut syndrome);
+                    let mut dl = vec![0u32; nc];
+                    let k = crate::defects(&syndrome, nc, &mut dl);
+                    let got = as_bits(decode_list(&g, &mut ws, &dl[..k]), ne);
+                    assert_eq!(got, decode_full(&g, &dl[..k]), "round {round}");
+                    assert!(is_clean(&ws, &g), "round {round}: workspace left dirty");
+                    largest = largest.max(got.iter().map(|w| w.count_ones()).sum());
+                }
+            }
+        }
+        // That the graphs were as advertised, and the corrections not trivial.
+        assert!(parallel > 1000 && busiest > 200 && largest > 30);
+    }
+
     // TODO(test, P3): the same comparison at one large distance (surface 63,
     // say), so `touched` spans many words.
 }

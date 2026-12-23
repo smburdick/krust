@@ -6,18 +6,18 @@ use crate::pmu::Pmu;
 use crate::stats::Histogram;
 use crate::sync::SpinLock;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use decoder::counters::Counts;
 use decoder::dem::Dem;
 use decoder::pool::{self, Pool, Times};
-use decoder::rounds::{self, Clock, Feed, Punctuality, Tally};
+use decoder::rounds::{self, Clock, Feed, Punctuality, Tally, MAX_FEEDS};
 use decoder::sim::Scratch;
 use decoder::stream::{self, Channel, ProducerReport};
 use decoder::window::Windows;
 
 pub use decoder::sim::Code;
 
-/// The experiment's working memory (~76 KB: graph, decoder workspace,
+/// The experiment's working memory (~1.6 MB: graph, decoder workspace,
 /// per-shot buffers). Far too big for a 16 KB kernel stack, so it lives
 /// here. One run at a time; a run on core 1 would get its own.
 static SCRATCH: SpinLock<Scratch> = SpinLock::new(Scratch::new());
@@ -281,7 +281,7 @@ pub fn produce_pool(
 
 // -- wstream: windows of a detector error model, round by round -----------
 
-/// The DEM that kernel/build.rs put into the image (empty without KRUST_DEM),
+/// The DEM that kernel/build.rs put into the image (a small repetition code without KRUST_DEM),
 /// and its file name.
 static DEM_TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/dem.txt"));
 pub const DEM_NAME: &str = env!("KRUST_DEM_NAME");
@@ -299,8 +299,8 @@ unsafe impl<T: Sync> Sync for Table<T> {}
 static DEM: Table<Dem> = Table(UnsafeCell::new(Dem::new()));
 static WINDOWS: Table<Windows> = Table(UnsafeCell::new(Windows::new()));
 
-/// One logical qubit's rounds for each decoder core, and the clock they share.
-static FEEDS: [Feed; 3] = [const { Feed::new() }; 3];
+/// Each logical qubit's rounds, and the clock they share.
+static FEEDS: [Feed; MAX_FEEDS] = [const { Feed::new() }; MAX_FEEDS];
 static CLOCK: Clock = Clock::new();
 
 /// What each decoder core found, for core 0 to add up.
@@ -317,15 +317,14 @@ static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
 }; 3];
 /// Whether the run's decoder cores should count events (see pmu.rs).
 static COUNT: AtomicBool = AtomicBool::new(false);
+/// The run's decoder cores, and logical qubits: qubit q is core q % CORES's.
+static CORES: AtomicUsize = AtomicUsize::new(0);
+static QUBITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Get the tables ready for a `wstream` run: parse the DEM, the first time, and
 /// cut it into windows. Prints what is wrong if it can't. Core 0 only, with no
 /// run going on.
 pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Windows)> {
-    if DEM_TEXT.is_empty() {
-        crate::println!("this kernel has no DEM: build it with KRUST_DEM=<file> make ...");
-        return None;
-    }
     // Safety: see `Table`. The references made here end before the shared ones
     // returned below begin.
     unsafe {
@@ -344,14 +343,18 @@ pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Wind
     }
 }
 
-/// Before a `wstream` run, and before its decoder cores start.
-pub fn prepare_windows(count: bool) {
-    COUNT.store(count, Ordering::Relaxed); // published with the run, like DEM
+/// Before a `wstream` run, and before any of its `cores` decoder cores starts.
+/// Each will look after `per_core` logical qubits.
+pub fn prepare_windows(cores: usize, per_core: usize, count: bool) {
+    // published with the run, like DEM
+    COUNT.store(count, Ordering::Relaxed);
+    CORES.store(cores, Ordering::Relaxed);
+    QUBITS.store(cores * per_core, Ordering::Relaxed);
     CLOCK.prepare();
 }
 
 /// The decoder side of a `wstream` run on `core` (1..=3): decode the windows of
-/// this core's logical qubit until core 0 says stop.
+/// this core's logical qubits until core 0 says stop.
 pub fn decode_windows(core: usize) {
     // Safety: see `Table`; a run is on.
     let (dem, windows) = unsafe { (&*DEM.0.get(), &*WINDOWS.0.get()) };
@@ -363,10 +366,12 @@ pub fn decode_windows(core: usize) {
     decode_time.reset();
     let mut pmu = COUNT.load(Ordering::Relaxed).then(Pmu::start);
     let tally = with_scratch(core, |scratch| {
-        rounds::decode_feed(
+        rounds::decode_feeds(
             dem,
             windows,
-            &FEEDS[core - 1],
+            &FEEDS[..QUBITS.load(Ordering::Relaxed)],
+            core - 1,
+            CORES.load(Ordering::Relaxed),
             &CLOCK,
             scratch,
             &mut latency,
@@ -380,12 +385,10 @@ pub fn decode_windows(core: usize) {
     *WINDOW_TALLY[core - 1].lock() = tally;
 }
 
-/// The hardware side of a `wstream` run (core 0), for `cores` logical qubits.
-#[allow(clippy::too_many_arguments)]
+/// The hardware side of a `wstream` run (core 0), as `prepare_windows` was told.
 pub fn produce_rounds(
     dem: &Dem,
     windows: &Windows,
-    cores: usize,
     n: u64,
     seed: u64,
     warmup: u64,
@@ -395,7 +398,8 @@ pub fn produce_rounds(
     rounds::produce(
         dem,
         windows,
-        &FEEDS[..cores],
+        &FEEDS[..QUBITS.load(Ordering::Relaxed)],
+        CORES.load(Ordering::Relaxed),
         &CLOCK,
         n,
         seed,

@@ -359,17 +359,65 @@ mod tests {
         );
     }
 
-    // TODO(test, P1): check `percentile` against the plain definition: record
-    // random values on both sides of EXACT, sort a copy, and compare p50, p99,
-    // p99.9 and p99.99 (exact below EXACT, within 1/64 above). Every latency in
-    // the paper comes through this function, and the test above only tries
-    // 1..=1000 and one constant.
-    //
-    // TODO(test, P1): `reset` clears everything: record, reset, record something
-    // else, and the report must equal a new histogram's. krust reuses one
-    // histogram for every run, so anything left behind would put one run's tail
-    // into the next.
-    //
+    /// `percentile` against the plain definition: sort the samples, and take the
+    /// first that enough of them don't exceed. Every latency in a report comes
+    /// through this function.
+    #[test]
+    fn percentiles_by_definition() {
+        let mut rng = crate::rng::XorShift64::new(4);
+        for n in [1usize, 2, 9, 1000, 99_999, 100_000, 250_000] {
+            for bits in [4, 9, 12, 20, 40] {
+                // Lots of small values and few large ones, as latencies are, on
+                // both sides of EXACT.
+                let mut h = Histogram::new();
+                let mut all: Vec<u64> = (0..n)
+                    .map(|_| rng.next_u64() >> (64 - 1 - rng.next_u64() % bits))
+                    .collect();
+                all.iter().for_each(|&t| h.record(t));
+                all.sort();
+                assert_eq!((h.min(), h.max()), (Some(all[0]), Some(all[n - 1])));
+                for per_100k in [1, 50_000, 99_000, 99_900, 99_990, 100_000] {
+                    // the smallest k with k / n >= per_100k / 100000
+                    let k = (n * per_100k as usize).div_ceil(100_000).max(1);
+                    let (exact, got) = (all[k - 1], h.percentile(per_100k).unwrap());
+                    if exact < EXACT {
+                        assert_eq!(got, exact, "{per_100k} of {n}, {bits} bits");
+                    } else {
+                        assert!(
+                            exact <= got && got - exact <= exact / 64,
+                            "{per_100k} of {n}, {bits} bits: {got} for {exact}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(Histogram::new().percentile(50_000), None);
+    }
+
+    /// Nothing of one run is left in the next: krust uses the same histograms for
+    /// every run between two boots.
+    #[test]
+    fn reset_clears_everything() {
+        let print = |h: &Histogram| {
+            let mut s = String::new();
+            h.report(&mut s, "x", 1).unwrap();
+            h.dump(&mut s, "x", 1).unwrap();
+            s
+        };
+        let mut used = Histogram::new();
+        for t in [0, 3, 1023, 1024, 70_000, u64::MAX] {
+            used.record(t);
+        }
+        used.reset();
+        assert_eq!(print(&used), print(&Histogram::new()));
+        let mut new = Histogram::new();
+        for t in [500, 2_000] {
+            used.record(t);
+            new.record(t);
+        }
+        assert_eq!(print(&used), print(&new));
+    }
+
     // TODO(test, P3): an empty histogram reports "no samples"; values above EXACT
     // are marked `~`. Also decide what happens at 2^32 samples: `count` is a u32
     // and wraps silently in release builds, and `mstream` accepts an n that big.

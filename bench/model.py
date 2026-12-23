@@ -118,13 +118,21 @@ def queue(times, due, wake=0.0):
     return finish - due, before > due
 
 
+def in_turn(times, qubits):
+    """Shots by windows, put in the order in which a core with several qubits
+    decodes them: window 0 of each qubit's shot, then window 1 of each, ..."""
+    shots = len(times) // qubits
+    times = times[:shots * qubits].reshape(shots, qubits, -1)
+    return times.transpose(0, 2, 1).ravel()
+
+
 class Decoder:
     """Decode times on one system, from runs with a slow period."""
 
     def __init__(self, runs, rounds):
         import numpy as np
         r = runs[0]
-        self.rounds, self.shots = rounds, r["n"] * r["decoders"]
+        self.rounds, self.shots = rounds, r["n"] * r["decoders"] * r["qubits"]
         self.windows = layout(rounds, *r["window"])
         self.unit = 2e6 / r["freq"]  # two ticks of the counter, in us
         top = max(hi for r in runs for _, hi, _ in r["hists"]["decode"])
@@ -142,19 +150,24 @@ class Decoder:
             return np.median([percentile(r, kind, 0.5) for r in runs])
         self.wake = median("latency") - median("decode")
 
-    def simulate(self, period, seed, slow=1.0, wake=None, hits=(0, 0)):
-        """One run at `period` us between rounds: latencies, and waited or not."""
+    def simulate(self, period, seed, slow=1.0, wake=None, hits=(0, 0), qubits=1):
+        """One run at `period` us between rounds: latencies, and waited or not. Each
+        core has `qubits` logical qubits, and decodes their windows in turn."""
         import numpy as np
         rng = np.random.default_rng(seed)
         groups = 1 + max(max(covers) for _, covers in self.windows)
         cost = rng.choice(len(self.work), size=(self.shots, groups), p=self.work) * self.unit
-        times = np.stack([cost[:, list(covers)].sum(1) for _, covers in self.windows], 1).ravel()
+        times = np.stack([cost[:, list(covers)].sum(1) for _, covers in self.windows], 1)
+        times = in_turn(times, qubits)
         times *= slow
         if hits[0]:
             times += rng.poisson(times * hits[0] / 1e6) * hits[1]
         last = np.array([last for last, _ in self.windows])
-        due = ((np.arange(self.shots)[:, None] * self.rounds + last) * period).ravel()
-        return queue(times, due, self.wake if wake is None else wake)
+        shots = self.shots // qubits
+        due = ((np.arange(shots)[:, None] * self.rounds + last) * period).ravel().repeat(qubits)
+        latency, waited = queue(times, due, self.wake if wake is None else wake)
+        # as decoder/src/rounds.rs counts it: did the first of the qubits wait?
+        return latency, waited[::qubits].repeat(qubits)
 
     def predict(self, period, **os_facts):
         """p50, p99.99 and slowest latency in us, and the fraction that waited:
@@ -194,6 +207,8 @@ def main():
                     "long (default: 1)")
     ap.add_argument("--wake", type=float, help="us before the decoder notices a round (default: "
                     "as in the base run)")
+    ap.add_argument("--qubits", type=int, help="logical qubits on each core (default: as in "
+                    "dir)")
     ap.add_argument("--hits", default="0,0", metavar="PER_SECOND,US",
                     help="interruptions of a busy core (default: none)")
     a = ap.parse_args()
@@ -217,7 +232,9 @@ def main():
         periods = ([int(p) for p in a.periods.split(",")] if a.periods
                    else sorted(measured[system], reverse=True))
         for period in periods:
-            mid, low, high = decoder.predict(period / 1e3, slow=a.slow, wake=a.wake, hits=hits)
+            runs = measured[system].get(period) or measured[system][max(measured[system])]
+            mid, low, high = decoder.predict(period / 1e3, slow=a.slow, wake=a.wake, hits=hits,
+                                             qubits=a.qubits or runs[0]["qubits"])
             note = "from this run" if source is measured[system] and period == slowest else \
                 "predicted"
             print(f"| {period / 1e3:g} us | {system} | {note} | {mid[0]:.2f} | "

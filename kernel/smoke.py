@@ -6,16 +6,14 @@
 Used by CI (.github/workflows/ci.yml) after it builds the kernel; it runs the
 same way on a Mac or Linux machine with qemu-system-aarch64 installed.
 
-The four decoding commands (decode, decode1, stream, mstream) all run the
-same experiment, so for the same arguments they must report the same number
-of logical failures; a difference means one of the paths decoded a shot
-wrongly. Exit status 0 if every command came back to the prompt and the
-counts agree, 1 otherwise. `reboot` must bring krust back up.
+Every command decodes shots whose answers are known: how many of them end in a
+logical failure. decode, decode1, stream and mstream run the same experiment, so
+they must all find the same number. wstream decodes sliding windows of the
+built-in repetition code, and the test `answers_for_the_boot_test` in
+decoder/src/window.rs says how many failures each of its logical qubits has.
+Exit status 0 if every command came back to the prompt with the right count, 1
+otherwise. `reboot` must bring krust back up.
 """
-# TODO(test, P1): check the failure count against the known answer (6 for
-# EXPERIMENT), not only that the four commands agree. They share the sampler
-# and the decoder, so a bug there changes all four together and still passes.
-#
 # TODO(test, P1): run this against the real Pi, over its serial port (a
 # --serial /dev/cu.usbserial-0001 option). Both bugs of Dec 21 were invisible
 # in QEMU: taking a lock before the MMU was on, and a UART that only
@@ -25,9 +23,8 @@ counts agree, 1 otherwise. `reboot` must bring krust back up.
 # CI's Ubuntu may be older). CI only checks that it compiles, so the EL2 to EL1
 # drop and the spin-table wake-up never run there.
 #
-# TODO(test, P2): mstream with 1, 2 and 3 decoder cores, several times in one
-# boot and with the code and distance changing in between, as the experiments
-# on the Pi do. Only 2 cores, once, is tested. Also run the repetition code.
+# TODO(test, P2): mstream with the code and distance changing from one run to
+# the next, as the experiments on the Pi do, and with the repetition code.
 #
 # TODO(test, P2): the parts of the kernel the experiments don't touch:
 # - `peek` of an unmapped address reports an error and the shell survives;
@@ -46,14 +43,23 @@ import time
 
 PROMPT = b"krust> "
 EXPERIMENT = "surf 5 20000 2000 1"  # code, distance, p in ppm, shots, seed
-COMMANDS = [
-    "el",
-    f"decode {EXPERIMENT} 100",
-    f"decode1 {EXPERIMENT} 100",
-    f"stream {EXPERIMENT} 200000 100",
-    f"mstream {EXPERIMENT} 200000 2 100",
-    "reboot",  # comes back to the prompt of the next boot
-]
+FAILURES = 6  # of those 2000 shots
+WINDOWS = "2000 1 20000 5 5"  # shots, seed, ns between rounds, commit, buffer
+QUBITS = [102, 104, 105, 113, 82, 111]  # failures of each logical qubit
+# Each command, and how many logical failures it must report (None: it's not a
+# decoding command).
+COMMANDS = {
+    "el": None,
+    f"decode {EXPERIMENT} 100": FAILURES,
+    f"decode1 {EXPERIMENT} 100": FAILURES,
+    f"stream {EXPERIMENT} 200000 100": FAILURES,
+    **{f"mstream {EXPERIMENT} 200000 {cores} 100": FAILURES for cores in (2, 1, 3)},
+    # Cores, and logical qubits for each. In an order that makes cores 2 and 3
+    # sit out a run between two that they are in.
+    **{f"wstream {WINDOWS} {shape} 100": sum(QUBITS[:n])
+       for shape, n in (("3", 3), ("1", 1), ("3x2", 6), ("1x4", 4), ("2", 2), ("2x3", 6))},
+    "reboot": None,  # comes back to the prompt of the next boot
+}
 TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be generous
 
 
@@ -107,19 +113,28 @@ def main():
     if "PMM initialized" not in outputs["reboot"]:
         print("smoke: FAIL: `reboot` did not boot again")
         ok = False
-    failures = {}
-    for cmd in COMMANDS[1:-1]:
+    right = 0
+    for cmd, expected in COMMANDS.items():
+        if expected is None:
+            continue
         found = re.findall(r"logical failures: (\d+)", outputs[cmd])
-        if len(found) != 1:
-            print(f"smoke: FAIL: {cmd!r} printed {len(found)} 'logical failures' lines")
-            ok = False
+        if found == [str(expected)]:
+            right += 1
         else:
-            failures[cmd.split()[0]] = int(found[0])
-    if len(set(failures.values())) > 1:
-        print(f"smoke: FAIL: logical failure counts differ: {failures}")
-        ok = False
+            print(f"smoke: FAIL: {cmd!r}: expected {expected} logical failures, got "
+                  f"{' and '.join(found) or 'no count at all'}")
+            ok = False
+    # Everything a window run measures: each window once, on all three histograms.
+    for cmd in COMMANDS:
+        if cmd.startswith("wstream"):
+            shots, (cores, _, each) = int(cmd.split()[1]), cmd.split()[6].partition("x")
+            windows = 5 * shots * int(cores) * int(each or 1)  # 30 rounds: 5 windows
+            for label in ("latency", "ontime", "decode"):
+                if f"\n{label}: {windows} samples" not in outputs[cmd].replace("\r", ""):
+                    print(f"smoke: FAIL: {cmd!r}: not {windows} {label} samples")
+                    ok = False
     if ok:
-        print(f"smoke: ok, every command agrees: {failures}")
+        print(f"smoke: ok, {right} runs with the right number of logical failures")
     return 0 if ok else 1
 
 

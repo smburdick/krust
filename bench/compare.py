@@ -58,7 +58,8 @@ def load(directory, metric, systems):
             if r["system"] not in STYLE:
                 sys.exit(f"{path}: not a log of bench/batch.py (no `# system:` line)")
             if not systems or r["system"] in systems:
-                experiments.add((r["code"], r["d"], r["p"], r["n"], r["decoders"], r["window"]))
+                experiments.add((r["code"], r["d"], r["p"], r["n"], r["decoders"],
+                                 r["qubits"], r["window"]))
                 periods.setdefault(r["period_ns"], {}).setdefault(r["system"], []).append(r)
     if not periods:
         sys.exit(f"{directory}: no finished runs" + (" of those systems" if systems else ""))
@@ -77,7 +78,7 @@ def describe(run, systems, metric):
     k = run["decoders"] or 1
     if run["window"]:
         what = (f"{run['code']}, windows of {run['window'][0]} + {run['window'][1]} rounds, "
-                f"{k} logical qubit{'s' if k > 1 else ''}")
+                f"{plot.qubits_of(run)}")
         means = {"latency": "from when a window's last round is due until its correction is "
                             "committed", "decode": "of decoding a window",
                  "ontime": "from when a window's last round is due until its correction would "

@@ -65,10 +65,10 @@ impl Shell {
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
                 println!(
-                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]"
+                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]"
                 );
                 println!(
-                    "\t\t(sliding windows of the built-in DEM: a round every period_ns, one logical qubit per decoder core; count: cache misses and the like)"
+                    "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like)"
                 );
                 println!("\treboot (restart the machine; on the Pi, back into Linux)");
                 println!("\thist [latency|ontime|decoded] (last run's decode times, or stream latencies, as CSV)");
@@ -400,29 +400,26 @@ impl Shell {
                 }
             }
             "wstream" => {
-                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]:
-                // core 0 publishes the rounds of `cores` logical qubits, one
-                // every period_ns; each decoder core decodes its own qubit in
-                // windows, as soon as each window's last round is in.
+                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]:
+                // core 0 publishes the rounds of all logical qubits, one every
+                // period_ns; each decoder core decodes its own qubits in windows,
+                // as soon as each window's last round is in.
                 match wstream_args(&mut tokens, smp::online() - 1) {
                     Some(args) => run_wstream(args),
                     None => {
                         println!(
-                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]"
+                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]"
                         );
                         println!("  period_ns: between rounds, at least 1");
                         println!("  commit, buffer: rounds each window keeps, and looks beyond");
                         println!(
-                            "  cores: decoder cores, each with a logical qubit (1 to {})",
-                            smp::online() - 1
+                            "  cores: decoder cores (1 to {}); qubits: logical qubits for each (1 to {}; default 1)",
+                            smp::online() - 1,
+                            decoder::rounds::MAX_PER_CORE
                         );
                         println!(
                             "  the experiment is the DEM in this kernel: {}",
-                            if qec::DEM_NAME.is_empty() {
-                                "none"
-                            } else {
-                                qec::DEM_NAME
-                            }
+                            qec::DEM_NAME
                         );
                     }
                 }
@@ -650,7 +647,7 @@ fn run_wstream(a: WindowArgs) {
     let Some((dem, windows)) = qec::load(a.commit, a.buffer) else {
         return;
     };
-    if a.n * (windows.n_windows() * a.cores) as u64 > u32::MAX as u64 {
+    if a.n * (windows.n_windows() * a.cores * a.per_core) as u64 > u32::MAX as u64 {
         println!("too many windows to count: at most 4294967295");
         return;
     }
@@ -667,7 +664,7 @@ fn run_wstream(a: WindowArgs) {
         println!("this machine can't count events");
         return;
     }
-    qec::prepare_windows(a.count); // before any decoder core starts
+    qec::prepare_windows(a.cores, a.per_core, a.count); // before any decoder core starts
     let job = Job {
         id: WSTREAM_JOB_ID,
         kind: JobKind::Windows,
@@ -680,7 +677,7 @@ fn run_wstream(a: WindowArgs) {
 
     let daif = read_sysreg!("DAIF");
     unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
-    let punctuality = qec::produce_rounds(dem, windows, a.cores, a.n, a.seed, a.warmup, period);
+    let punctuality = qec::produce_rounds(dem, windows, a.n, a.seed, a.warmup, period);
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
     if !decoders_finished("wstream", WSTREAM_JOB_ID, a.cores) {
         return;
@@ -703,6 +700,7 @@ fn run_wstream(a: WindowArgs) {
             period_ns: a.period_ns,
             period,
             decoders: a.cores,
+            per_core: a.per_core,
             producer: "core 0",
             decoder: "core",
             punctuality,

@@ -87,6 +87,20 @@ the real thing. So a slow window that `latency` has and `ontime` hasn't was not
 the decoder's doing. `summary` and `compare.py` show the second with `--metric
 ontime`; logs from before December 23, 2026 don't have it.
 
+By default there are two decoder cores with one logical qubit each. `--decoders 3`
+adds the third core, and `--qubits 2` gives each core two logical qubits, whose
+windows it decodes in turn:
+
+```sh
+python3 bench/batch.py run results/pi4/3x2 --systems krust,nohz --boots 1 \
+    --dem d5r50.dem --window 5,5 --decoders 3 --qubits 2
+```
+
+With three decoder cores, the program that sends the rounds has to share core 0
+with Linux, and can't be given priority over it (it never sleeps, so Linux would
+stop). On krust it has core 0 to itself. Rounds are therefore late on Linux now
+and then, which `latency` counts and `ontime` doesn't: compare `ontime`.
+
 The times say how long a window takes. To see why, count what the processor did:
 
 ```sh

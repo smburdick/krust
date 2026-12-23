@@ -28,6 +28,23 @@ class Model(unittest.TestCase):
             done = max(due[i] + 0.1, done) + times[i]
             self.assertAlmostEqual(latency[i], done - due[i], places=6)
 
+    def test_several_qubits(self):
+        """Two qubits on a core, against the plain loop of decoder/src/rounds.rs."""
+        rng = np.random.default_rng(3)
+        shots, windows, qubits = 200, 10, 2
+        times = rng.exponential(1.0, (shots * qubits, windows))
+        order = model.in_turn(times, qubits)
+        due = np.arange(shots * windows).repeat(qubits) * 2.5
+        latency, _ = model.queue(order, due)
+        done, i = 0.0, 0
+        for s in range(shots):
+            for w in range(windows):
+                for q in range(qubits):
+                    at = (s * windows + w) * 2.5
+                    done = max(done, at) + times[s * qubits + q, w]
+                    self.assertAlmostEqual(latency[i], done - at, places=6)
+                    i += 1
+
     def test_split(self):
         """Finds how much work a group is from sums of one and two of them."""
         rng = np.random.default_rng(2)

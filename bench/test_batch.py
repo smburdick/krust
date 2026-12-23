@@ -88,18 +88,21 @@ def run_log(n, seed, period, slow, last):
     return text + last
 
 
-def window_log(name, n, seed, period, slow, last, count=False):
-    """The same for a sliding-window run: 10 windows a shot, 2 qubits."""
+def window_log(name, n, seed, period, slow, last, count=False, cores=2, each=1):
+    """The same for a sliding-window run: 10 windows a shot, for `each` logical
+    qubits on each of `cores` decoder cores."""
+    k = 10 * cores * each  # windows a shot
+    qubits = "a logical qubit" if each == 1 else f"{each} logical qubits"
     text = (f"{name}: 6 detectors, 9 edges, 9 mechanisms n={n} seed={seed} warmup=1000\n"
             "windows: 10 per shot, each commits 5 and looks 5 further\n"
-            f"wstream: one round every {period} ns (54 ticks), core 0 -> 2 decoder cores, "
-            "a logical qubit each\n"
+            f"wstream: one round every {period} ns (54 ticks), core 0 -> {cores} decoder cores, "
+            f"{qubits} each\n"
             f"logical failures: {40 + seed} (2 ppm)\n")
     for label in ("latency", "ontime", "decode"):
-        text += (f"{label}: {20 * n} samples, 0 >= 1024 ticks\n"
+        text += (f"{label}: {k * n} samples, 0 >= 1024 ticks\n"
                  f"  p50          30 ticks  555 ns\n  p99.99       30 ticks  555 ns\n"
                  f"  max    {slow:>7} ticks  {slow * 1000 // 54} ns\n")
-    text += f"waited: {n} of {20 * n} windows were complete\n"
+    text += f"waited: {n} of {k * n} windows were complete\n"
     if count:
         text += ("counted per window, waiting included:\n"
                  f"  cycles                       {slow + seed:>8}.50\n"
@@ -156,10 +159,11 @@ class Krust(threading.Thread):
                     self.say(run_log(self.n, int(words[5]), words[6], 279,
                                      "ran with interrupts masked on every core\n"))
                 elif words[0] == "wstream":
-                    self.n = 20 * int(words[1])
+                    cores, each = map(int, (words[6] + "x1").split("x")[:2])
+                    self.n = 10 * cores * each * int(words[1])
                     self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
                                         "ran with interrupts masked on every core\n",
-                                        words[8:] == ["count"]))
+                                        words[8:] == ["count"], cores, each))
                 elif words[0] == "hist":
                     self.say(hist_log((words + ["decode"])[1], self.n, 279))
                 self.say("krust> ")
@@ -195,8 +199,12 @@ if sys.argv[1] == "--dem":
     _, dem, n, seed, _, _, _, _, period = sys.argv[1:10]
     n, seed = int(n), int(seed)
     print("bench: config: cpu=1 mlock fifo")
-    print(window_log(os.path.basename(dem), n, seed, period, 600, "", "--count" in sys.argv), end="")
-    print("".join(hist_log(h, 20 * n, 600) for h in ("latency", "ontime", "decode")), end="")
+    cores = int(sys.argv[sys.argv.index("--decoders") + 1])
+    each = int(sys.argv[sys.argv.index("--qubits") + 1]) if "--qubits" in sys.argv else 1
+    print(window_log(os.path.basename(dem), n, seed, period, 600, "", "--count" in sys.argv,
+                     cores, each), end="")
+    print("".join(hist_log(h, 10 * cores * each * n, 600)
+                  for h in ("latency", "ontime", "decode")), end="")
     sys.exit(0 if os.path.exists(dem) else 1)
 _, _, _, n, seed, _, period = sys.argv[1:8]
 n, seed = int(n), int(seed)
@@ -373,6 +381,26 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         os.remove(os.path.join(self.dir, "krust-small-w5-5-1000ns-boot1.txt"))
         self.krust.dem = "old.dem"
         self.assertIn("krust ran old.dem", self.batch(*args, "--systems", "krust")[1])
+
+    def test_more_cores_and_qubits(self):
+        """Three decoder cores leave none for what plays the hardware: on Linux it
+        moves to CPU 0. Two qubits on each core go by another name in krust."""
+        self.write("small.dem", "detectors 1\nD 0\nE 0 B 0.1 1\nM 0.1 0\n")
+        args = ("--dem", os.path.join(self.fake, "small.dem"), "--window", "5,5", "--n", "5000",
+                "--boots", "1", "--periods", "1000", "--systems", "krust,tuned", "--decoders", "3")
+        out, error = self.batch(*args, "--qubits", "2")
+        self.assertIsNone(error, out)
+        self.assertIn("wstream 5000 1 1000 5 5 3x2 1000", self.krust.commands)
+        self.assertIn("--stream 1000 --decoders 3 --qubits 2 --warmup 1000 --dump "
+                      "--cpu 0 --fifo --mlock\n", self.read("bench-args"))
+        for log in self.logs():
+            run, = plot.parse(os.path.join(self.dir, log))
+            self.assertEqual((run["decoders"], run["qubits"]), (3, 2))
+            self.assertEqual(plot.qubits_of(run), "6 logical qubits on 3 cores")
+        out, _ = self.batch(what="summary")
+        self.assertIn("6 logical qubits on 3 cores, 5,000 shots", out)
+        # that is another experiment than one qubit on each core
+        self.assertIn("different --qubits (2)", self.batch(*args)[1])
 
     def test_different_failure_counts(self):
         self.assertIsNone(self.batch("--systems", "krust", "--boots", "1")[1])

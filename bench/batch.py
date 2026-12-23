@@ -80,7 +80,9 @@ arm_64bit=1
 kernel_address=0x80000
 """
 
-# Core 0 is left to Linux; the producer runs on core 1, decoders on 2 and 3.
+# Core 0 is left to Linux; the producer runs on core 1, decoders on 2 and 3. With
+# three decoders, they take cores 1 to 3, and the producer has to share core 0
+# with Linux (see `linux_options`).
 # Raspberry Pi's own kernel (6.18.65) ignores the last two and rcu_nocbs: it is
 # built without the lockup detector and without RCU offloading. The script
 # reports what a kernel ignores, and records it in boots.jsonl.
@@ -348,7 +350,8 @@ class Console:
 
 def krust_command(a, period, seed):
     if a.dem:
-        return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {a.decoders} "
+        cores = f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders
+        return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
                 f"{WARMUP}" + (" count" if a.count else ""))
     return f"mstream {a.code} {a.d} {a.p} {a.n} {seed} {period} {a.decoders} {WARMUP}"
 
@@ -360,7 +363,15 @@ def bench_command(a, period, seed):
     else:
         what = f"{a.code} {a.d} {a.p} {a.n} {seed}"
     return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
-            f"--warmup {WARMUP} --dump" + (" --count" if a.count else ""))
+            + (f"--qubits {a.qubits} " if a.qubits > 1 else "")
+            + f"--warmup {WARMUP} --dump" + (" --count" if a.count else ""))
+
+
+def linux_options(a, setup):
+    """The bench's own options in one of the LINUX setups."""
+    if a.decoders < 3:
+        return setup["bench"]
+    return setup["bench"].replace("--cpu 1", "--cpu 0")
 
 
 def seconds_for(a, period):
@@ -370,7 +381,7 @@ def seconds_for(a, period):
     with open(a.dem) as f:
         lines = f.read().splitlines()
     rounds = 1 + max(int(x.split()[1]) for x in lines if x.startswith("D "))
-    draws = sum(x.startswith("M ") for x in lines) * a.decoders
+    draws = sum(x.startswith("M ") for x in lines) * a.decoders * a.qubits
     return (a.n + WARMUP) * (rounds * period / 1e9 + draws * DRAW)
 
 
@@ -453,7 +464,7 @@ def run_linux(a, pi, system, boot, periods):
     about = pi.boot_linux(setup, a.settle)
     for period in periods:
         root = "sudo -n " if "--fifo" in setup["bench"] else ""
-        command = f"{root}{bench_command(a, period, boot)} {setup['bench']}".strip()
+        command = f"{root}{bench_command(a, period, boot)} {linux_options(a, setup)}".strip()
         text = pi.bench(command, seconds_for(a, period))
         h = pi.health()
         save(a, system, period, boot, command, text,
@@ -510,13 +521,15 @@ def prepare(a):
         same["krust_config"] = a.krust_config
     if a.count:
         same["count"] = True
+    if a.qubits > 1:
+        same["qubits"] = a.qubits
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
         if before.get("core_mhz") != CORE_MHZ:  # not noted before Dec 22, 2026
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
-        for k in ("krust_config", "count"):  # left out where they aren't used
+        for k in ("krust_config", "count", "qubits"):  # left out where they aren't used
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -673,7 +686,7 @@ def summary(a):
             system = re.search(r"^# system: (\S+)", f.read(), re.M)
         for r in plot.select(plot.parse(path), a.metric):
             what = (f"{r['code']}, windows of {r['window'][0]} + {r['window'][1]} rounds, "
-                    f"{r['decoders']} logical qubit{'s' if r['decoders'] > 1 else ''}"
+                    f"{plot.qubits_of(r)}"
                     if r["window"] else
                     f"{r['code']}, d = {r['d']}, p = {(r['p'] or 0) / 1e4:g}%")
             key = (f"{what}, {r['n']:,} shots per run", r["period_ns"],
@@ -775,8 +788,12 @@ def main():
                    help="with --dem: count cache misses, mispredicted branches and so on per "
                         "window. Use --periods 100, so that the decoders never wait and only "
                         "decoding is counted")
-    p.add_argument("--decoders", type=int, choices=[1, 2], default=2,
-                   help="decoder cores (default: 2, the most Linux has room for)")
+    p.add_argument("--decoders", type=int, choices=[1, 2, 3], default=2,
+                   help="decoder cores (default: 2). With 3, what plays the hardware has to "
+                        "share core 0 with Linux, so its rounds are sometimes late there: "
+                        "compare with --metric ontime")
+    p.add_argument("--qubits", type=int, choices=[1, 2, 3, 4], default=1,
+                   help="with --dem: logical qubits for each decoder core (default: 1)")
     p.add_argument("--krust-config", action="append", default=[], metavar="LINE",
                    help="another line for krust's config.txt, such as core_freq_min=200, to "
                         "see what it changes; may be repeated")
@@ -792,6 +809,8 @@ def main():
     if a.what == "run":
         if bool(a.dem) != bool(a.window) or (a.window and len(a.window) != 2):
             ap.error("--dem and --window COMMIT,BUFFER go together")
+        if a.qubits > 1 and not a.dem:
+            ap.error("--qubits needs --dem and --window")
         if a.count and not a.dem:
             ap.error("--count needs --dem and --window")
         a.n = a.n or (100_000 if a.dem else 1_000_000)

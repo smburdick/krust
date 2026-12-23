@@ -219,6 +219,11 @@ under [Building and running](#building-and-running)):
     * Multicore streaming runs (`mstream`): the same with 1–3 decoder
       cores pulling shots from a shared lock-free queue, and core 0
       releasing the corrections in order (`hist decoded`)
+    * Sliding-window runs (`wstream`): core 0 publishes the rounds of a
+      detector error model on a clock, and 1–3 decoder cores decode them
+      window by window, each looking after 1–4 logical qubits (`3x2`: three
+      cores with two each); latency from when a window's last round was due,
+      and what it would have been with every round on time (`hist ontime`)
 * Spin locks
 * Job queue
 * Union-find decoder [Delfosse & Nickerson 2021] for repetition and rotated

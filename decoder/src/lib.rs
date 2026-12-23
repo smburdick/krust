@@ -15,7 +15,7 @@ mod surface;
 mod uf;
 pub mod window;
 
-pub use uf::{decode, Workspace};
+pub use uf::{decode, decode_list, Workspace};
 
 /// A decoding graph: vertices are checks (stabilizers) plus boundary nodes,
 /// edges are data qubits. An error on qubit q flips the two checks at the
@@ -209,9 +209,51 @@ pub fn flip(b: &mut [u64], i: usize) {
     b[i / 64] ^= 1 << (i % 64);
 }
 
-// TODO(test, P3): the helpers above have no tests of their own:
-// - get, flip and words at the edges of a word (bits 0, 63 and 64);
-// - defects ignores set bits at or above n, and panics rather than writing
-//   past the end when `out` is full;
-// - logical_flipped(e, c) == (logical_parity(e) != logical_parity(c)) for
-//   random e and c: streaming relies on the two agreeing.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bits_at_the_edges_of_a_word() {
+        assert_eq!([0, 1, 64, 65].map(words), [0, 1, 1, 2]);
+        let mut b = [0u64; 2];
+        for i in [0, 63, 64, 127] {
+            assert!(!get(&b, i));
+            flip(&mut b, i);
+            assert!(get(&b, i));
+        }
+        assert_eq!(b, [1 | 1 << 63, 1 | 1 << 63]);
+        flip(&mut b, 63);
+        assert_eq!(b[0], 1);
+    }
+
+    /// Only bits below n count, and a list that is too short stops the run
+    /// instead of losing a defect.
+    #[test]
+    fn defect_lists() {
+        let syndrome = [1 << 3 | 1 << 63, 1 | 1 << 5];
+        let mut out = [0; 4];
+        assert_eq!(defects(&syndrome, 128, &mut out), 4);
+        assert_eq!(out, [3, 63, 64, 69]);
+        assert_eq!(defects(&syndrome, 69, &mut out), 3);
+        let too_short = std::panic::catch_unwind(|| defects(&syndrome, 128, &mut [0; 3]));
+        assert!(too_short.is_err());
+    }
+
+    /// Streaming sends the errors' parity and compares it with the correction's.
+    /// That must say the same as looking at both at once.
+    #[test]
+    fn parities_agree() {
+        let (mut edges, mut logical) = (vec![[0; 2]; 49], vec![0; 7]);
+        let g = DecodingGraph::rotated_surface(7, &mut edges, &mut logical);
+        let mut rng = rng::XorShift64::new(6);
+        let mut flipped = 0;
+        for _ in 0..1000 {
+            let (e, c) = ([rng.next_u64() >> 15], [rng.next_u64() >> 15]);
+            let both = g.logical_flipped(&e, &c);
+            assert_eq!(both, g.logical_parity(&e) != g.logical_parity(&c));
+            flipped += both as u32;
+        }
+        assert!((400..600).contains(&flipped));
+    }
+}
