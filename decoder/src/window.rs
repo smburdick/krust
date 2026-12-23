@@ -648,6 +648,7 @@ pub(crate) mod tests {
     }
 
     include!("../repetition_dem.rs");
+    include!("../surface_dem.rs");
 
     /// The repetition code that `repetition_dem` describes.
     pub(crate) fn repetition(d: usize, rounds: usize, p: f64) -> Box<Dem> {
@@ -1016,6 +1017,81 @@ pub(crate) mod tests {
             .map(|q| windowed_seed(&dem, 5, 5, 2000, crate::rounds::feed_seed(1, q)))
             .collect();
         assert_eq!(fails, [102, 104, 105, 113, 82, 111]);
+    }
+
+    /// Whether windows of `commit` + `buffer` rounds undo exactly these errors, given
+    /// as edges of the DEM.
+    fn corrected(dem: &Dem, ws: &Windows, s: &mut Scratch, errors: &[usize]) -> bool {
+        let mut syndrome = vec![0u64; words(dem.n_detectors())];
+        let mut flipped = false;
+        for &e in errors {
+            flipped ^= dem.edge_logical(e);
+            for x in dem.edge(e).map(|x| x as usize) {
+                if x < dem.n_detectors() {
+                    flip(&mut syndrome, x);
+                }
+            }
+        }
+        for k in 0..ws.n_windows() {
+            let w = ws.window(k);
+            flipped ^= decode_window(&w, dem, &mut s.ws, &mut syndrome, &mut s.defects);
+        }
+        assert!(syndrome.iter().all(|&w| w == 0));
+        !flipped
+    }
+
+    /// Union-find corrects any (d - 1)/2 errors, and cutting the experiment into
+    /// windows must not lose that: every pair of errors at distance 5, wherever the
+    /// seams are, and triples packed closely together at distance 7. One error more
+    /// must fail sometimes, or this test couldn't see anything.
+    #[test]
+    fn as_many_errors_as_the_distance_allows() {
+        let surface = |d, rounds| {
+            let mut dem = boxed(|p| unsafe {
+                Dem::init_at(p);
+            });
+            dem.parse(&surface_dem(d, rounds, 0.01)).unwrap();
+            dem
+        };
+        let mut s = Scratch::boxed();
+        let dem = surface(5, 14);
+        for (commit, buffer) in [(5, 5), (3, 5), (15, 0)] {
+            let ws = windows(&dem, commit, buffer);
+            for a in 0..dem.n_edges() {
+                for b in 0..a {
+                    let ok = corrected(&dem, &ws, &mut s, &[a, b]);
+                    assert!(ok, "windows of {commit} + {buffer}: edges {a} and {b}");
+                }
+            }
+        }
+
+        // Errors in a row, or nearly: each starts next to where the last one ended.
+        let mut rng = XorShift64::new(23);
+        let mut packed = |dem: &Dem, k: usize| -> Vec<usize> {
+            let mut errors = vec![(rng.next_u64() >> 32) as usize % dem.n_edges()];
+            while errors.len() < k {
+                let e = (rng.next_u64() >> 32) as usize % dem.n_edges();
+                let near = |f: &usize| {
+                    let (a, b) = (dem.edge(e), dem.edge(*f));
+                    let n = dem.n_detectors() as u32;
+                    a.iter().any(|x| *x < n && b.contains(x))
+                };
+                if !errors.contains(&e) && errors.iter().any(near) {
+                    errors.push(e);
+                }
+            }
+            errors
+        };
+        let dem = surface(7, 20);
+        let ws = windows(&dem, 7, 7);
+        for _ in 0..30_000 {
+            let errors = packed(&dem, 3);
+            assert!(corrected(&dem, &ws, &mut s, &errors), "{errors:?}");
+        }
+        let failed = (0..30_000)
+            .filter(|_| !corrected(&dem, &ws, &mut s, &packed(&dem, 4)))
+            .count();
+        assert!(failed > 0);
     }
 
     /// One window over the whole experiment is batch decoding, so it must
