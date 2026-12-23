@@ -22,6 +22,7 @@ mod jobs;
 mod layout;
 mod mmu;
 mod pmm;
+mod pmu;
 mod probe;
 mod qec;
 mod reboot;

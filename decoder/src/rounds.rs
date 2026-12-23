@@ -56,6 +56,7 @@ use core::fmt;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::counters::Counts;
 use crate::dem::Dem;
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
@@ -351,6 +352,8 @@ pub struct Tally {
     /// Windows that were complete before the decoder was free (see "Falling
     /// behind" at the top of the file).
     pub waited: u64,
+    /// Processor events, if they were counted (see counters.rs).
+    pub counts: Counts,
 }
 
 impl Tally {
@@ -359,6 +362,7 @@ impl Tally {
         self.fails += other.fails;
         self.windows += other.windows;
         self.waited += other.waited;
+        self.counts.add(other.counts);
     }
 }
 
@@ -371,8 +375,10 @@ impl Tally {
 ///   when the core noticed that the round was there.
 ///
 /// It polls, calling `idle` (a spin hint, say) while there's nothing to do.
+/// `count` reads this core's event counters, before and after each batch that
+/// is timed; where nothing is counted, it returns `Counts::ZERO`.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_feed<F: FnMut() -> u64, I: FnMut()>(
+pub fn decode_feed<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
     dem: &Dem,
     windows: &Windows,
     feed: &Feed,
@@ -382,6 +388,7 @@ pub fn decode_feed<F: FnMut() -> u64, I: FnMut()>(
     decode_time: &mut Histogram,
     mut now: F,
     mut idle: I,
+    mut count: C,
 ) -> Tally {
     let Scratch {
         ws,
@@ -409,6 +416,7 @@ pub fn decode_feed<F: FnMut() -> u64, I: FnMut()>(
         let period = clock.period.load(Ordering::Relaxed);
         let shots = clock.shots.load(Ordering::Relaxed) as usize;
         let timed = clock.timed.load(Ordering::Relaxed);
+        let before = if timed { count() } else { Counts::ZERO };
 
         for s in 0..shots {
             syndrome.fill(0);
@@ -442,6 +450,9 @@ pub fn decode_feed<F: FnMut() -> u64, I: FnMut()>(
             if timed {
                 tally.fails += (parity != feed.truth(s)) as u64;
             }
+        }
+        if timed {
+            tally.counts.add_since(before, count());
         }
         clock.finished.0.fetch_add(1, Ordering::Release);
     }
@@ -522,7 +533,8 @@ impl Report<'_> {
             w,
             "latency: from a window's last round being due until its correction is committed;"
         )?;
-        writeln!(w, "decode: the decoding alone")
+        writeln!(w, "decode: the decoding alone")?;
+        t.counts.report(w, t.windows)
     }
 }
 
@@ -609,6 +621,7 @@ mod tests {
                     scope.spawn(move || {
                         let mut s = Scratch::boxed();
                         let (mut lat, mut dec) = (Histogram::new(), Histogram::new());
+                        let mut readings = 0; // a counter that counts its readings
                         let tally = decode_feed(
                             dem,
                             ws,
@@ -619,6 +632,10 @@ mod tests {
                             &mut dec,
                             now,
                             std::thread::yield_now,
+                            || {
+                                readings += 1;
+                                Counts([readings; 7])
+                            },
                         );
                         (tally, lat, dec)
                     })
@@ -651,6 +668,10 @@ mod tests {
         let (t, lat, dec) = stream(&dem, &ws, 1, n, 1, 100, 20);
         assert_eq!(t[0].fails, windowed(&dem, 5, 5, n, 0));
         assert_eq!(t[0].windows, n * ws.n_windows() as u64);
+        // Counted once per batch, from its beginning to its end, and not in the
+        // warm-up.
+        let batches = n.div_ceil(FEED_WORDS as u64 / 2);
+        assert_eq!(t[0].counts, Counts([batches; 7]));
         assert_eq!(lat.count() as u64, t[0].windows);
         assert_eq!(dec.count() as u64, t[0].windows);
         assert!(lat.max() >= dec.min());
@@ -716,6 +737,7 @@ mod tests {
                 fails: 1,
                 windows: 60,
                 waited: 4,
+                counts: Counts([90; 7]),
             },
             latency: &h,
             decode_time: &h,
@@ -736,5 +758,7 @@ mod tests {
         );
         assert!(s.contains("producer: 1 rounds more than a period late (latest 2000 ns)\n"));
         assert!(s.contains("waited: 4 of 60 windows"));
+        assert!(s.contains("counted per window, waiting included:\n  cycles "));
+        assert!(s.ends_with("  L1 instruction cache misses         1.50\n"));
     }
 }

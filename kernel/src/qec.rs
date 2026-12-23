@@ -2,10 +2,12 @@
 //! union-find, checking, timing) is `decoder::sim`, shared with the Linux
 //! bench so both run identical code; krust supplies the clock and memory.
 
+use crate::pmu::Pmu;
 use crate::stats::Histogram;
 use crate::sync::SpinLock;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use decoder::counters::Counts;
 use decoder::dem::Dem;
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed, Punctuality, Tally};
@@ -309,8 +311,11 @@ static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
         fails: 0,
         windows: 0,
         waited: 0,
+        counts: Counts::ZERO,
     })
 }; 3];
+/// Whether the run's decoder cores should count events (see pmu.rs).
+static COUNT: AtomicBool = AtomicBool::new(false);
 
 /// Get the tables ready for a `wstream` run: parse the DEM, the first time, and
 /// cut it into windows. Prints what is wrong if it can't. Core 0 only, with no
@@ -339,7 +344,8 @@ pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Wind
 }
 
 /// Before a `wstream` run, and before its decoder cores start.
-pub fn prepare_windows() {
+pub fn prepare_windows(count: bool) {
+    COUNT.store(count, Ordering::Relaxed); // published with the run, like DEM
     CLOCK.prepare();
 }
 
@@ -352,6 +358,7 @@ pub fn decode_windows(core: usize) {
     let mut decode_time = WINDOW_DECODE[core - 1].lock();
     latency.reset();
     decode_time.reset();
+    let mut pmu = COUNT.load(Ordering::Relaxed).then(Pmu::start);
     let tally = with_scratch(core, |scratch| {
         rounds::decode_feed(
             dem,
@@ -363,6 +370,7 @@ pub fn decode_windows(core: usize) {
             &mut decode_time,
             crate::timer::now,
             core::hint::spin_loop,
+            || pmu.as_mut().map_or(Counts::ZERO, Pmu::read),
         )
     });
     *WINDOW_TALLY[core - 1].lock() = tally;

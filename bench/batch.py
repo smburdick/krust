@@ -349,7 +349,7 @@ class Console:
 def krust_command(a, period, seed):
     if a.dem:
         return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {a.decoders} "
-                f"{WARMUP}")
+                f"{WARMUP}" + (" count" if a.count else ""))
     return f"mstream {a.code} {a.d} {a.p} {a.n} {seed} {period} {a.decoders} {WARMUP}"
 
 
@@ -360,7 +360,7 @@ def bench_command(a, period, seed):
     else:
         what = f"{a.code} {a.d} {a.p} {a.n} {seed}"
     return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
-            f"--warmup {WARMUP} --dump")
+            f"--warmup {WARMUP} --dump" + (" --count" if a.count else ""))
 
 
 def seconds_for(a, period):
@@ -395,6 +395,8 @@ def save(a, system, period, boot, command, text, extra=()):
     if len(runs) != 1 or set(runs[0]["hists"]) != expected:
         raise Failed(f"{path}.part doesn't hold one complete run")
     r = runs[0]
+    if a.count and not r["counts"]:
+        raise Failed(f"{system} didn't count anything: see {path}.part")
     if a.dem and r["code"] != os.path.basename(a.dem):
         raise Failed(f"{system} ran {r['code']}, not {a.dem}")
     for other in SYSTEMS:
@@ -501,13 +503,16 @@ def prepare(a):
     same = dict(n=a.n, decoders=a.decoders, dem=os.path.basename(a.dem) if a.dem else None)
     if a.krust_config:
         same["krust_config"] = a.krust_config
+    if a.count:
+        same["count"] = True
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
         if before.get("core_mhz") != CORE_MHZ:  # not noted before Dec 22, 2026
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
-        same.setdefault("krust_config", None)  # left out where there is none
+        for k in ("krust_config", "count"):  # left out where they aren't used
+            same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
                          f"({before.get(changed[0])}): use another directory")
@@ -701,7 +706,25 @@ def summary(a):
         print("\nWaited: windows whose rounds had all arrived before their decoder was free. Near "
               "100%,\nthe decoder can't keep up, and its latency only measures how long the "
               "run was.")
+    count_table({k: [r["counts"] for r in g if r["counts"]] for k, g in groups.items()}, order)
     print()
+
+
+def count_table(groups, order):
+    """What was counted per window, a column per system."""
+    groups = {k: g for k, g in groups.items() if g}
+    for what, period in sorted({k[:2] for k in groups}, key=lambda k: (k[0], -k[1])):
+        systems = sorted((k[2] for k in groups if k[:2] == (what, period)),
+                         key=lambda s: order.get(s, 99))
+        columns = [groups[what, period, s] for s in systems]
+        print(f"\n{what}, a round every {period / 1000:g} µs. Counted per window, "
+              "waiting included: mean over boots\n")
+        print("| Event | " + " | ".join(systems) + " |")
+        print("| --- " * (1 + len(systems)) + "|")
+        for name in columns[0][0]:
+            print(f"| {name} | "
+                  + " | ".join(f"{statistics.mean(c[name] for c in g):,.2f}" for g in columns)
+                  + " |")
 
 
 def numbers(text):
@@ -743,6 +766,10 @@ def main():
     p.add_argument("--periods", type=numbers, default=[10_000, 2_000, 1_000],
                    help="ns between syndromes, or with --dem between rounds "
                         "(default: 10000,2000,1000)")
+    p.add_argument("--count", action="store_true",
+                   help="with --dem: count cache misses, mispredicted branches and so on per "
+                        "window. Use --periods 100, so that the decoders never wait and only "
+                        "decoding is counted")
     p.add_argument("--decoders", type=int, choices=[1, 2], default=2,
                    help="decoder cores (default: 2, the most Linux has room for)")
     p.add_argument("--krust-config", action="append", default=[], metavar="LINE",
@@ -760,6 +787,8 @@ def main():
     if a.what == "run":
         if bool(a.dem) != bool(a.window) or (a.window and len(a.window) != 2):
             ap.error("--dem and --window COMMIT,BUFFER go together")
+        if a.count and not a.dem:
+            ap.error("--count needs --dem and --window")
         a.n = a.n or (100_000 if a.dem else 1_000_000)
     try:
         if a.what == "run":

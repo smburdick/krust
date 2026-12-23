@@ -2,6 +2,7 @@ use crate::exception::*;
 use crate::jobs::{collect, submit, Job, JobKind, JobResult};
 use crate::mmu::*;
 use crate::pmm::{color_of, PMM};
+use crate::pmu;
 use crate::probe::{probe_read_u32, probe_write_u32};
 use crate::qec;
 use crate::read_sysreg;
@@ -63,9 +64,11 @@ impl Shell {
                 println!(
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
-                println!("\twstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup]");
                 println!(
-                    "\t\t(sliding windows of the built-in DEM: a round every period_ns, one logical qubit per decoder core)"
+                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]"
+                );
+                println!(
+                    "\t\t(sliding windows of the built-in DEM: a round every period_ns, one logical qubit per decoder core; count: cache misses and the like)"
                 );
                 println!("\treboot (restart the machine; on the Pi, back into Linux)");
                 println!("\thist [latency|decoded] (last run's decode times, or stream latencies, as CSV)");
@@ -395,7 +398,7 @@ impl Shell {
                 }
             }
             "wstream" => {
-                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup]:
+                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]:
                 // core 0 publishes the rounds of `cores` logical qubits, one
                 // every period_ns; each decoder core decodes its own qubit in
                 // windows, as soon as each window's last round is in.
@@ -403,7 +406,7 @@ impl Shell {
                     Some(args) => run_wstream(args),
                     None => {
                         println!(
-                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup]"
+                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]"
                         );
                         println!("  period_ns: between rounds, at least 1");
                         println!("  commit, buffer: rounds each window keeps, and looks beyond");
@@ -658,7 +661,11 @@ fn run_wstream(a: WindowArgs) {
         );
         return;
     }
-    qec::prepare_windows(); // before any decoder core starts
+    if a.count && !pmu::available() {
+        println!("this machine can't count events");
+        return;
+    }
+    qec::prepare_windows(a.count); // before any decoder core starts
     let job = Job {
         id: WSTREAM_JOB_ID,
         kind: JobKind::Windows,

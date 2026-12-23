@@ -6,12 +6,30 @@ use std::io;
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
     use std::io;
 
     #[repr(C)]
     struct SchedParam {
         sched_priority: c_int,
+    }
+
+    /// The beginning of `struct perf_event_attr`; the kernel takes what is
+    /// missing for 0. See perf_event_open(2).
+    #[repr(C)]
+    #[derive(Default)]
+    struct PerfEventAttr {
+        kind: u32,
+        size: u32,
+        config: u64,
+        sample_period: u64,
+        sample_type: u64,
+        read_format: u64,
+        flags: u64,
+        wakeup_events: u32,
+        bp_type: u32,
+        config1: u64,
+        config2: u64,
     }
 
     extern "C" {
@@ -36,12 +54,100 @@ mod imp {
         fn mlockall(flags: c_int) -> c_int;
         fn sync();
         fn reboot(cmd: c_int) -> c_int;
+        fn syscall(number: c_long, ...) -> c_long;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn close(fd: c_int) -> c_int;
     }
 
     const SCHED_FIFO: c_int = 1;
     const MCL_CURRENT: c_int = 1;
     const MCL_FUTURE: c_int = 2;
     const RB_POWER_OFF: c_int = 0x4321_fedc_u32 as c_int;
+
+    #[cfg(target_arch = "aarch64")]
+    const SYS_PERF_EVENT_OPEN: c_long = 241;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_PERF_EVENT_OPEN: c_long = 298;
+    const PERF_FLAG_FD_CLOEXEC: c_ulong = 8;
+    const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
+    const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 2;
+    const PERF_FORMAT_GROUP: u64 = 8;
+    const ATTR_PINNED: u64 = 1 << 2; // on the processor all the time, or not at all
+    const ATTR_EXCLUDE_HV: u64 = 1 << 6;
+
+    /// Event counters of the calling thread, all read at one moment. They
+    /// count the kernel's work on its behalf too, interrupts included: that is
+    /// part of what running on Linux costs.
+    pub struct Counters {
+        fds: Vec<c_int>, // the first leads the group
+    }
+
+    impl Counters {
+        /// `kind` is one of perf's PERF_TYPE_ numbers, and `events` are
+        /// numbers in it. At most `MAX`.
+        pub fn open(kind: u32, events: &[u64]) -> io::Result<Self> {
+            assert!((1..=Self::MAX).contains(&events.len()));
+            let mut counters = Counters { fds: Vec::new() };
+            for &config in events {
+                let leader = counters.fds.first().copied();
+                let attr = PerfEventAttr {
+                    kind,
+                    size: size_of::<PerfEventAttr>() as u32,
+                    config,
+                    read_format: PERF_FORMAT_GROUP
+                        | PERF_FORMAT_TOTAL_TIME_ENABLED
+                        | PERF_FORMAT_TOTAL_TIME_RUNNING,
+                    flags: ATTR_EXCLUDE_HV | if leader.is_none() { ATTR_PINNED } else { 0 },
+                    ..Default::default()
+                };
+                let (this_thread, any_cpu): (c_int, c_int) = (0, -1);
+                let fd = unsafe {
+                    syscall(
+                        SYS_PERF_EVENT_OPEN,
+                        &attr as *const PerfEventAttr,
+                        this_thread,
+                        any_cpu,
+                        leader.unwrap_or(-1),
+                        PERF_FLAG_FD_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error()); // drop closes the others
+                }
+                counters.fds.push(fd as c_int);
+            }
+            Ok(counters)
+        }
+
+        pub const MAX: usize = 7;
+
+        /// The counts so far, in the order of `events`.
+        pub fn read(&self) -> io::Result<[u64; Self::MAX]> {
+            // how many, time enabled, time counting, and the counts
+            let mut buf = [0u64; 3 + Self::MAX];
+            let len = (3 + self.fds.len()) * 8;
+            let got = unsafe { read(self.fds[0], buf.as_mut_ptr().cast(), len) };
+            if got < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Nothing to read: the processor doesn't have this many counters.
+            // Less time counting than enabled: something else used them.
+            if got as usize != len || buf[1] != buf[2] {
+                return Err(io::Error::other(
+                    "the counters weren't counting all the time",
+                ));
+            }
+            Ok(std::array::from_fn(|i| buf[3 + i]))
+        }
+    }
+
+    impl Drop for Counters {
+        fn drop(&mut self) {
+            for &fd in &self.fds {
+                unsafe { close(fd) };
+            }
+        }
+    }
 
     fn check(ret: c_int) -> io::Result<()> {
         if ret == 0 {
@@ -144,9 +250,35 @@ mod imp {
     pub fn power_off() -> ! {
         std::process::exit(0)
     }
+
+    pub struct Counters(());
+    impl Counters {
+        pub const MAX: usize = 7;
+        pub fn open(_kind: u32, _events: &[u64]) -> io::Result<Self> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        pub fn read(&self) -> io::Result<[u64; Self::MAX]> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
 }
 
 pub use imp::*;
+
+/// Counters for the calling thread of what `decoder::counters` lists: cycles,
+/// then its `EVENTS`. The numbers are ARM's.
+pub fn arm_counters() -> io::Result<Counters> {
+    if !cfg!(target_arch = "aarch64") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    const PERF_TYPE_RAW: u32 = 4; // the processor's own numbers
+    const CPU_CYCLES: u64 = 0x11;
+    let mut events = [CPU_CYCLES; Counters::MAX];
+    for (e, (number, _)) in events[1..].iter_mut().zip(decoder::counters::EVENTS) {
+        *e = number as u64;
+    }
+    Counters::open(PERF_TYPE_RAW, &events)
+}
 
 /// Real-time throttling stops SCHED_FIFO tasks for 50 ms out of every
 /// second by default, which would show up as a huge latency tail. Turn it
@@ -208,3 +340,32 @@ pub fn context_switches() -> Option<(u64, u64)> {
 // text, then test the parsing on /proc/interrupts saved from the Pi: rows with
 // fewer columns than CPUs (Err:), IPI rows, and descriptions with numbers in
 // them. The paper's claim about which cores were interrupted rests on it.
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::Counters;
+
+    /// Events that Linux counts itself, so any machine has them: page faults,
+    /// and those of them that needed no disk. Here that's all.
+    #[test]
+    fn a_group_of_counters() {
+        const PERF_TYPE_SOFTWARE: u32 = 1;
+        const PAGE_FAULTS: u64 = 2;
+        const PAGE_FAULTS_MIN: u64 = 5;
+        let events = [PAGE_FAULTS, PAGE_FAULTS_MIN];
+        let counters = match Counters::open(PERF_TYPE_SOFTWARE, &events) {
+            Ok(c) => c,
+            Err(e) => return eprintln!("skipped: no perf events here ({e})"),
+        };
+        let before = counters.read().unwrap();
+        let mut pages = vec![0u8; 4096 * 1000];
+        for p in pages.chunks_mut(4096) {
+            p[0] = 1; // touches it for the first time
+        }
+        std::hint::black_box(&pages);
+        let after = counters.read().unwrap();
+        assert!(after[0] > before[0], "no page faults");
+        assert_eq!(after[0] - before[0], after[1] - before[1]);
+        assert_eq!(after[2..], [0; 5]);
+    }
+}

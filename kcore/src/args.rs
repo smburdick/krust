@@ -88,9 +88,11 @@ pub struct WindowArgs {
     /// Decoder cores.
     pub cores: usize,
     pub warmup: u64,
+    /// Count cache misses and the like.
+    pub count: bool,
 }
 
-/// `<n> <seed> <period_ns> <commit> <buffer> <cores> [warmup]`, with
+/// `<n> <seed> <period_ns> <commit> <buffer> <cores> [warmup [count]]`, with
 /// 1..=`max_cores` decoder cores. No code, distance or error rate: they are in
 /// the DEM. The rounds need a clock, so the period can't be 0.
 pub fn wstream_args<'a>(
@@ -107,8 +109,13 @@ pub fn wstream_args<'a>(
         && (1..=1024).contains(&commit)
         && buffer <= 1024
         && (1..=max_cores).contains(&cores);
-    let warmup = warmup(tokens)?;
-    ok.then_some(WindowArgs {
+    let (warmup, count) = match [tokens.next(), tokens.next(), tokens.next()] {
+        [None, ..] => (DEFAULT_WARMUP, false),
+        [Some(w), None, _] => (w.parse().ok()?, false),
+        [Some(w), Some("count"), None] => (w.parse().ok()?, true),
+        _ => return None,
+    };
+    (ok && warmup <= u32::MAX as u64).then_some(WindowArgs {
         n,
         seed,
         period_ns,
@@ -116,6 +123,7 @@ pub fn wstream_args<'a>(
         buffer,
         cores,
         warmup,
+        count,
     })
 }
 
@@ -215,8 +223,17 @@ mod tests {
             buffer: 3,
             cores: 2,
             warmup: DEFAULT_WARMUP,
+            count: false,
         };
         assert_eq!(wstream("1000 7 2000 5 3 2"), Some(args));
+        assert_eq!(
+            wstream("1000 7 2000 5 3 2 10 count"),
+            Some(WindowArgs {
+                warmup: 10,
+                count: true,
+                ..args
+            })
+        );
         assert_eq!(
             wstream("1000 7 2000 5 3 2 0"),
             Some(WindowArgs { warmup: 0, ..args })
@@ -234,8 +251,11 @@ mod tests {
             "1000 7 2000 5 1025 2",
             "1000 7 2000 5 -1 2",
             "1000 7 2000 5 3 0",
-            "1000 7 2000 5 3 4",     // more cores than there are
-            "1000 7 2000 5 3 2 0 0", // one too many
+            "1000 7 2000 5 3 4",       // more cores than there are
+            "1000 7 2000 5 3 2 0 0",   // not `count`
+            "1000 7 2000 5 3 2 count", // which warm-up?
+            "1000 7 2000 5 3 2 4294967296",
+            "1000 7 2000 5 3 2 0 count 0", // one too many
         ] {
             assert_eq!(wstream(bad), None, "{bad:?}");
         }

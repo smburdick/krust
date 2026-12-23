@@ -163,7 +163,8 @@ def parse(path):
             if hist:
                 break  # cut short: reported below
             cur = dict(file=path, system=system[1] if system else None, core=None, period_ns=None, decoders=None, window=None,
-                       waited=None, hists={}, summaries={})
+                       waited=None, hists={}, summaries={}, counts={})
+            counting = False
             starts.append(start)
             if m:
                 cur.update(code=m[1], d=int(m[2]), p=int(m[3]), n=int(m[4]),
@@ -175,6 +176,10 @@ def parse(path):
             continue
         if cur is None:
             continue
+        if counting and (m := re.fullmatch(r"  (\w.*?)\s+(\d+\.\d\d)", line)):
+            cur["counts"][m[1]] = float(m[2])
+            continue
+        counting = line.startswith("counted per window")
         if m := re.match(r"logical failures: (\d+)", line):
             cur["fails"] = int(m[1])
         elif m := re.match(r"ran on core (\d)", line):

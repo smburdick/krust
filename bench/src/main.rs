@@ -21,6 +21,7 @@
 
 mod sys;
 
+use decoder::counters::Counts;
 use decoder::dem::{self, Dem};
 use decoder::hist::Histogram;
 use decoder::pool::{self, Pool, Times};
@@ -47,7 +48,9 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               With --dem and --window, krust's wstream: a round every NS ns
               (at least 1), and a logical qubit for each decoder thread
   --decoders K decoder threads for --stream, 1..=8 (default 1); with --cpu N
-              the producer is pinned to CPU N and the decoders to N+1..N+K";
+              the producer is pinned to CPU N and the decoders to N+1..N+K
+  --count     with --window and --stream: count the decoder threads' cache
+              misses and the like (Linux on ARM, root)";
 
 struct Opts {
     code: Code, // code, d and p_ppm are unused with `dem`
@@ -64,11 +67,12 @@ struct Opts {
     mlock: bool,
     stream: Option<u64>, // period in ns
     decoders: usize,
+    count: bool,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
-    let (mut warmup, mut dump) = (sim::DEFAULT_WARMUP, false);
+    let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -86,6 +90,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 warmup = v.parse().map_err(|_| format!("bad warm-up count: {v}"))?;
             }
             "--dump" => dump = true,
+            "--count" => count = true,
             "--cpu" => {
                 let v = it.next().ok_or("--cpu needs a CPU number")?;
                 cpu = Some(v.parse().map_err(|_| format!("bad CPU number: {v}"))?);
@@ -106,6 +111,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
             s => pos.push(s),
         }
+    }
+    if count && (window.is_none() || stream.is_none()) {
+        return Err("--count needs --window and --stream".into());
     }
     if window.is_some() && dem.is_none() {
         return Err("--window needs --dem".into());
@@ -147,6 +155,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         mlock,
         stream,
         decoders,
+        count,
     })
 }
 
@@ -619,9 +628,14 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             .enumerate()
             .map(|(w, feed)| {
                 let (cpu, fifo) = (o.cpu.map(|c| c + 1 + w), o.fifo);
-                let (clock, ready) = (&clock, &ready);
+                let (clock, ready, count) = (&clock, &ready, o.count);
                 scope.spawn(move || {
-                    let notes = settle(cpu, fifo);
+                    let mut notes = settle(cpu, fifo);
+                    // Only this thread's events, and only if asked: the timed
+                    // runs go without.
+                    let counters = count.then(sys::arm_counters).transpose();
+                    let mut failed = counters.as_ref().err().map(|e| e.to_string());
+                    let counters = counters.ok().flatten();
                     let mut scratch = boxed_scratch();
                     let mut latency = Box::new(Histogram::new());
                     let mut decode_time = Box::new(Histogram::new());
@@ -637,7 +651,18 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                         &mut decode_time,
                         clock::now,
                         std::hint::spin_loop,
+                        || match counters.as_ref().map(|c| c.read()) {
+                            Some(Ok(now)) if failed.is_none() => Counts(now),
+                            Some(Err(e)) => {
+                                failed = Some(e.to_string());
+                                Counts::ZERO
+                            }
+                            _ => Counts::ZERO,
+                        },
                     );
+                    if let Some(e) = failed {
+                        notes.push(format!("counting events FAILED ({e})"));
+                    }
                     let cpus = (before, sys::current_cpu());
                     (tally, latency, decode_time, cpus, notes)
                 })

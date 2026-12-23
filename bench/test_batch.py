@@ -88,7 +88,7 @@ def run_log(n, seed, period, slow, last):
     return text + last
 
 
-def window_log(name, n, seed, period, slow, last):
+def window_log(name, n, seed, period, slow, last, count=False):
     """The same for a sliding-window run: 10 windows a shot, 2 qubits."""
     text = (f"{name}: 6 detectors, 9 edges, 9 mechanisms n={n} seed={seed} warmup=1000\n"
             "windows: 10 per shot, each commits 5 and looks 5 further\n"
@@ -99,7 +99,12 @@ def window_log(name, n, seed, period, slow, last):
         text += (f"{label}: {20 * n} samples, 0 >= 1024 ticks\n"
                  f"  p50          30 ticks  555 ns\n  p99.99       30 ticks  555 ns\n"
                  f"  max    {slow:>7} ticks  {slow * 1000 // 54} ns\n")
-    return text + f"waited: {n} of {20 * n} windows were complete\n" + last
+    text += f"waited: {n} of {20 * n} windows were complete\n"
+    if count:
+        text += ("counted per window, waiting included:\n"
+                 f"  cycles                       {slow + seed:>8}.50\n"
+                 "  L2 cache misses                   3.07\n")
+    return text + last
 
 
 def hist_log(label, n, slow):
@@ -153,7 +158,8 @@ class Krust(threading.Thread):
                 elif words[0] == "wstream":
                     self.n = 20 * int(words[1])
                     self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
-                                        "ran with interrupts masked on every core\n"))
+                                        "ran with interrupts masked on every core\n",
+                                        words[8:] == ["count"]))
                 elif words[0] == "hist":
                     self.say(hist_log((words + ["decode"])[1], self.n, 279))
                 self.say("krust> ")
@@ -189,7 +195,7 @@ if sys.argv[1] == "--dem":
     _, dem, n, seed, _, _, _, _, period = sys.argv[1:10]
     n, seed = int(n), int(seed)
     print("bench: config: cpu=1 mlock fifo")
-    print(window_log(os.path.basename(dem), n, seed, period, 600, ""), end="")
+    print(window_log(os.path.basename(dem), n, seed, period, 600, "", "--count" in sys.argv), end="")
     print(hist_log("latency", 20 * n, 600) + hist_log("decode", 20 * n, 600), end="")
     sys.exit(0 if os.path.exists(dem) else 1)
 _, _, _, n, seed, _, period = sys.argv[1:8]
@@ -426,6 +432,22 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertIn("# config.txt: core_freq_min=200", self.read("results/" + log))
         self.assertIn("different --krust-config", self.batch(*args)[1])
         self.assertIsNone(self.batch(*args, *extra)[1])
+
+    def test_count(self):
+        dem = os.path.join(self.fake, "small.dem")
+        self.write("small.dem", "detectors 6\n" + "".join(f"D {r}\n" for r in range(6))
+                   + "E 0 1 0.1 0\n" + "M 0.1 0\n" * 9)
+        args = ("--dem", dem, "--window", "5,5", "--n", "5000", "--boots", "2",
+                "--periods", "1000", "--systems", "krust,tuned")
+        out, error = self.batch(*args, "--count")
+        self.assertIsNone(error, out)
+        self.assertIn("wstream 5000 2 1000 5 5 2 1000 count", self.krust.commands)
+        self.assertRegex(self.read("bench-args"), r"--dump --count --cpu 1 --fifo --mlock\n")
+        self.assertIn("different --count", self.batch(*args)[1])
+        out, error = self.batch(what="summary")
+        self.assertIsNone(error)
+        self.assertIn("| Event | krust | tuned |\n| --- | --- | --- |\n"
+                      "| cycles | 281.00 | 602.00 |\n| L2 cache misses | 3.07 | 3.07 |\n", out)
 
     def test_core_clock(self):
         """Both systems ask for the same one, and Linux is checked for it."""

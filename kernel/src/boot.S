@@ -26,6 +26,12 @@ _start:
     // CNTVCT_EL0, which is the physical count minus this offset.
     msr     CNTVOFF_EL2, xzr
 
+    // Let EL1 use all of the event counters (pmu.rs), also without trapping:
+    // MDCR_EL2.HPMN = PMCR_EL0.N, the number there are, and every trap bit 0.
+    mrs     x0, PMCR_EL0
+    ubfx    x0, x0, #11, #5
+    msr     MDCR_EL2, x0
+
     // A known SCTLR_EL1: reserved-as-one bits set, MMU and caches off,
     // little-endian. Nothing initializes EL1's registers on the Pi.
     ldr     x0, =0x30D00800
@@ -50,6 +56,9 @@ drop_to_el1:
     mov     x9, #0b11
     msr     CNTHCTL_EL2, x9
     msr     CNTVOFF_EL2, xzr
+    mrs     x9, PMCR_EL0            // the event counters, as above
+    ubfx    x9, x9, #11, #5
+    msr     MDCR_EL2, x9
     ldr     x9, =0x30D00800
     msr     SCTLR_EL1, x9
     mov     x9, #0x3C5

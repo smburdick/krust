@@ -80,6 +80,22 @@ the latency is from a window's last round being due until its correction is
 committed. By hand, krust needs the file when it's built:
 `KRUST_DEM=d5r50.dem make pi4`.
 
+The times say how long a window takes. To see why, count what the processor did:
+
+```sh
+python3 bench/batch.py run results/pi4/counts --systems krust,tuned --boots 1 \
+    --dem d5r50.dem --window 5,5 --periods 100 --count
+```
+
+`summary` then also shows, per window, cycles, instructions, and misses of the
+caches, the data TLB and the branch predictor: the same events on both systems
+(`decoder/src/counters.rs`). The counts take in everything a decoder core did
+between the first and the last window, so give it rounds faster than it can
+decode them (`--periods 100`), or it counts its own waiting as well. Don't use the
+latencies of such a run. On Linux the counts include the kernel's work on those
+cores. By hand: `wstream 100000 1 100 5 5 2 1000 count` on krust, and `--count` on
+the bench.
+
 It drives Linux over SSH and krust over the serial line, starting each through
 `tryboot.txt`, so the Pi's own `config.txt` and `cmdline.txt` stay as they are
 and a power cycle always brings its usual Linux back. If it stops, the same
