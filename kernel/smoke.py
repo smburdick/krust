@@ -11,8 +11,11 @@ logical failure. decode, decode1, stream and mstream run the same experiment, so
 they must all find the same number. wstream decodes sliding windows of the
 built-in repetition code, and the test `answers_for_the_boot_test` in
 decoder/src/window.rs says how many failures each of its logical qubits has.
-Exit status 0 if every command came back to the prompt with the right count, 1
-otherwise. `reboot` must bring krust back up.
+The rest of the shell is checked too: reading an address that isn't there, what the
+page tables allow, colored pages, arguments that must be refused, and last a stack
+overflow, which krust must report. `reboot` must bring krust back up.
+
+Exit status 0 if everything was right, 1 otherwise.
 """
 # TODO(test, P1): run this against the real Pi, over its serial port (a
 # --serial /dev/cu.usbserial-0001 option). Both bugs of Dec 21 were invisible
@@ -23,16 +26,6 @@ otherwise. `reboot` must bring krust back up.
 # CI's Ubuntu may be older). CI only checks that it compiles, so the EL2 to EL1
 # drop and the spin-table wake-up never run there.
 #
-# TODO(test, P2): mstream with the code and distance changing from one run to
-# the next, as the experiments on the Pi do, and with the repetition code.
-#
-# TODO(test, P2): the parts of the kernel the experiments don't touch:
-# - `peek` of an unmapped address reports an error and the shell survives;
-# - `at` on .text allows reads and refuses writes (addresses from `layout`);
-# - `calloc f0` only ever returns colors 4 to 7;
-# - `ticks` goes up by about 1 a second;
-# - `hist latency` after mstream adds up to n samples;
-# - `overflow` reports a stack overflow (last: it stops the kernel).
 
 import os
 import re
@@ -61,7 +54,22 @@ COMMANDS = {
     # sit out a run between two that they are in.
     **{f"wstream {WINDOWS} {shape} 100": sum(QUBITS[:n])
        for shape, n in (("3", 3), ("1", 1), ("3x2", 6), ("1x4", 4), ("2", 2), ("2x3", 6))},
+    # The code and the distance change from one run to the next; and the largest
+    # distance a stream may have, with every shot full of defects.
+    "mstream rep 9 200000 1000 1 100000 3 10": 16,
+    "mstream surf 7 50000 1000 1 200000 2 10": 25,
+    "mstream surf 45 500000 20 1 1000000 3 0": 10,
+    "hist latency": None,
     "noise 2 100000": None,
+    "ticks": None,
+    "peek 0": None,  # QEMU's flash
+    "peek 50000000": None,  # beyond the 128 MB of RAM
+    "layout": None,
+    "calloc f0": None,
+    "free 123 x": None,
+    "stream surf 47 20000 10 1 1000": None,  # refused: a shot could be too big
+    "mstream rep 1026 20000 10 1 1000 3": None,
+    "wstream 1000 1 1000 5 5 4": None,  # there is no fourth decoder core
     "reboot": None,  # comes back to the prompt of the next boot
 }
 TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be generous
@@ -69,12 +77,16 @@ TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be genero
 
 def read_until_prompt(qemu, what):
     """Copy the guest's output to stdout until the shell prompt appears."""
+    return read_until(qemu, PROMPT, what)
+
+
+def read_until(qemu, end, what):
     seen = b""
     deadline = time.monotonic() + TIMEOUT
-    while PROMPT not in seen:
+    while end not in seen:
         left = deadline - time.monotonic()
         if left <= 0:
-            raise TimeoutError(f"no prompt within {TIMEOUT} s after {what!r}")
+            raise TimeoutError(f"no {end.decode()!r} within {TIMEOUT} s after {what!r}")
         ready, _, _ = select.select([qemu.stdout], [], [], left)
         if not ready:
             continue
@@ -87,22 +99,58 @@ def read_until_prompt(qemu, what):
     return seen.decode(errors="replace")
 
 
-def main():
-    kernel = sys.argv[1] if len(sys.argv) > 1 else "bin/kernel.elf"
-    qemu = subprocess.Popen(
+def start(kernel):
+    return subprocess.Popen(
         ["qemu-system-aarch64", "-machine", "virt,gic-version=2",
          "-cpu", "cortex-a57", "-m", "128M", "-smp", "4",
          "-display", "none", "-monitor", "none", "-net", "none",
          "-serial", "stdio", "-kernel", kernel],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, bufsize=0)
+
+
+def run(qemu, cmd):
+    """Type a command and return what comes back, prompt included."""
+    qemu.stdin.write(cmd.encode() + b"\r")
+    qemu.stdin.flush()
+    return read_until_prompt(qemu, cmd)
+
+
+def shell_checks(outputs):
+    """What the commands that decode nothing must say. Yields what is wrong."""
+    out = {cmd: text.replace("\r", "") for cmd, text in outputs.items()}
+    samples = [int(n) for n in re.findall(r"^\d+,\d+,(\d+)$", out["hist latency"], re.M)]
+    if sum(samples) != 20 or "histogram latency: 20 samples" not in out["hist latency"]:
+        yield f"`hist latency` has {sum(samples)} samples, not the last mstream's 20"
+    if not re.search(r"^[1-9]\d*$", out["ticks"], re.M):
+        yield "`ticks`: the timer never ticked"
+    if not re.search(r"0x0+: 0x", out["peek 0"]):
+        yield "`peek 0` read nothing"
+    if "Bus error" not in out["peek 50000000"]:
+        yield "`peek` of an address without memory: no bus error"
+    if not (page := re.search(r"color (\d+)", out["calloc f0"])) or int(page[1]) not in range(4, 8):
+        yield "`calloc f0` gave no page of color 4 to 7"
+    for cmd in ("free 123 x", "stream surf 47 20000 10 1 1000", "mstream rep 1026 20000 10 1 1000 3",
+                "wstream 1000 1 1000 5 5 4"):
+        if "usage:" not in out[cmd]:
+            yield f"{cmd!r} was not refused"
+
+
+def main():
+    kernel = sys.argv[1] if len(sys.argv) > 1 else "bin/kernel.elf"
+    qemu = start(kernel)
     outputs = {}
     try:
         read_until_prompt(qemu, "boot")
         for cmd in COMMANDS:
-            qemu.stdin.write(cmd.encode() + b"\r")
-            qemu.stdin.flush()
-            outputs[cmd] = read_until_prompt(qemu, cmd)
+            outputs[cmd] = run(qemu, cmd)
+        # .text may be read and not written; the first address is from `layout`
+        text = re.search(r"\.text\s+0x([0-9a-f]+)", outputs["layout"])
+        outputs["at"] = run(qemu, f"at {text[1] if text else 0}")
+        # Last, because it stops the kernel: there's no prompt to wait for.
+        qemu.stdin.write(b"overflow\r")
+        qemu.stdin.flush()
+        outputs["overflow"] = read_until(qemu, b"Kernel stack overflow.", "overflow")
     except TimeoutError as e:
         print(f"\nsmoke: FAIL: {e}")
         return 1
@@ -117,6 +165,12 @@ def main():
     if "PMM initialized" not in outputs["reboot"]:
         print("smoke: FAIL: `reboot` did not boot again")
         ok = False
+    for problem in shell_checks(outputs):
+        print(f"smoke: FAIL: {problem}")
+        ok = False
+    if not re.search(r"read : PA.*\r?\n.*write: fault", outputs["at"]):
+        print(f"smoke: FAIL: .text is not read-only: {outputs['at']}")
+        ok = False
     right = 0
     for cmd, expected in COMMANDS.items():
         if expected is None:
@@ -130,7 +184,7 @@ def main():
             ok = False
     # Everything a window run measures: each window once, on all three histograms.
     for cmd in COMMANDS:
-        if cmd.startswith("wstream"):
+        if cmd.startswith("wstream") and COMMANDS[cmd]:
             shots, (cores, _, each) = int(cmd.split()[1]), cmd.split()[6].partition("x")
             windows = 5 * shots * int(cores) * int(each or 1)  # 30 rounds: 5 windows
             if cmd.endswith("move"):  # a shot's first window is left out
@@ -151,7 +205,8 @@ def main():
         print(f"smoke: FAIL: `noise` did not watch on every core: {watched}")
         ok = False
     if ok:
-        print(f"smoke: ok, {right} runs with the right number of logical failures")
+        print(f"smoke: ok, {right} runs with the right number of logical failures, and the shell "
+              "does what it should")
     return 0 if ok else 1
 
 
