@@ -47,7 +47,7 @@ struct Slot<T> {
 struct Counter(AtomicU64);
 
 /// A queue of up to `N` values of `T`, for any number of producers and
-/// consumers. `N` must be a power of two. Lives in a `static`:
+/// consumers. `N` must be a power of two, and at least 2. Lives in a `static`:
 ///
 /// ```
 /// use decoder::queue::Queue;
@@ -60,6 +60,14 @@ struct Counter(AtomicU64);
 ///
 /// ```compile_fail
 /// static BAD: decoder::queue::Queue<u32, 48> = decoder::queue::Queue::new();
+/// ```
+///
+/// Neither does a queue of one: with a single slot, "holds ticket 0's value" and
+/// "free for ticket 1" are both `seq` = 1, so a second push would overwrite the
+/// first.
+///
+/// ```compile_fail
+/// static BAD: decoder::queue::Queue<u32, 1> = decoder::queue::Queue::new();
 /// ```
 pub struct Queue<T, const N: usize> {
     slots: [Slot<T>; N],
@@ -79,7 +87,10 @@ unsafe impl<T: Send, const N: usize> Send for Queue<T, N> {}
 
 impl<T: Copy, const N: usize> Queue<T, N> {
     const MASK: u64 = {
-        assert!(N.is_power_of_two(), "Queue size N must be a power of two");
+        assert!(
+            N.is_power_of_two() && N > 1,
+            "Queue size N must be a power of two, and at least 2"
+        );
         N as u64 - 1
     };
 
