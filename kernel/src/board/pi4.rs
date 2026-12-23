@@ -1,7 +1,7 @@
 pub const UART_BASE: usize = 0xFE20_1000; // PL011 UART0
 
 pub const GICD_BASE: usize = 0xFF84_1000; // GIC-400 distributor
-pub const GICC_BASE: usize = 0xFF84_2000; // GIC-400 CPU interface CPU interface
+pub const GICC_BASE: usize = 0xFF84_2000; // GIC-400 CPU interface
 pub const GICR_BASE: usize = 0; // Unused on Pi4.
 
 pub const PM_BASE: usize = 0xFE10_0000; // power manager: watchdog and reset

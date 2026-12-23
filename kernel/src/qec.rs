@@ -133,14 +133,17 @@ pub fn use_arena(core: usize, va: u64) {
 }
 
 /// The `mstream`, `wstream` or `noise` run cores 2 and 3 should join: core 0 fills
-/// it in and bumps `generation`; each idle core sees the new generation and, if
-/// the run uses it, decodes until the run ends, then counts itself `exited`.
+/// it in and changes `order`; each idle core sees the new order and, if the run
+/// uses it, decodes until the run ends, then counts itself `exited`.
+///
+/// The order is a single word, so that a core can't read half of one and half
+/// of the next: the number of the run, what it is, and how many decoder cores are
+/// in it, `number << 8 | what << 4 | cores`. A core that isn't in a run doesn't
+/// report back, so core 0 may announce the next one while it is still reading.
 struct Run {
-    generation: AtomicU64,
-    what: AtomicU64, // one of the three below; code and d are only for MSTREAM
-    code: AtomicU64, // 0: repetition, 1: surface
+    order: AtomicU64,
+    code: AtomicU64, // 0: repetition, 1: surface; code and d are only for MSTREAM
     d: AtomicU64,
-    cores: AtomicU64, // decoder cores in the run: 1..=3
     exited: AtomicU64,
 }
 
@@ -149,11 +152,9 @@ const WSTREAM: u64 = 1;
 const NOISE: u64 = 2;
 
 static RUN: Run = Run {
-    generation: AtomicU64::new(0),
-    what: AtomicU64::new(MSTREAM),
+    order: AtomicU64::new(0),
     code: AtomicU64::new(0),
     d: AtomicU64::new(0),
-    cores: AtomicU64::new(0),
     exited: AtomicU64::new(0),
 };
 
@@ -191,18 +192,19 @@ fn decode_shots(core: usize, code: Code, d: usize, scratch: &mut Scratch) -> u64
 /// Cores 2 and 3, for good: sleep (WFE, no interrupts) until core 0
 /// announces a run, join it if it uses this core, repeat.
 pub fn worker_loop(core: usize) -> ! {
-    let mut seen = RUN.generation.load(Ordering::Acquire);
+    let mut seen = RUN.order.load(Ordering::Acquire);
     loop {
-        let g = RUN.generation.load(Ordering::Acquire);
-        if g == seen {
+        let order = RUN.order.load(Ordering::Acquire);
+        if order == seen {
             // Core 0 sends an event (SEV) after each announcement; a
             // spurious wake-up just loops.
             unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
             continue;
         }
-        seen = g;
-        if core as u64 <= RUN.cores.load(Ordering::Relaxed) {
-            match RUN.what.load(Ordering::Relaxed) {
+        seen = order;
+        let (what, cores) = (order >> 4 & 0xF, order & 0xF);
+        if core as u64 <= cores {
+            match what {
                 WSTREAM => decode_windows(core),
                 NOISE => crate::noise::run(core),
                 _ => {
@@ -240,11 +242,13 @@ pub fn start_noise_workers(cores: usize) {
 
 /// Send the run described in RUN to cores 2..=cores.
 fn announce(what: u64, cores: usize) {
-    RUN.what.store(what, Ordering::Relaxed);
-    RUN.cores.store(cores as u64, Ordering::Relaxed);
     RUN.exited.store(0, Ordering::Relaxed);
-    RUN.generation.fetch_add(1, Ordering::Release); // publishes the above
-    unsafe { core::arch::asm!("dsb ish", "sev", options(nomem, nostack)) };
+    let number = (RUN.order.load(Ordering::Relaxed) >> 8) + 1; // only core 0 writes it
+    let order = number << 8 | what << 4 | cores as u64;
+    RUN.order.store(order, Ordering::Release); // publishes the above
+                                               // No `nomem`: the compiler must not move the store past the event, or a core
+                                               // could wake up, find nothing new and sleep through the run.
+    unsafe { core::arch::asm!("dsb ish", "sev", options(nostack)) };
 }
 
 /// Cores 2 and up that have finished the current run.
