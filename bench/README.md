@@ -172,6 +172,15 @@ boot, while a krust session that has already run a decode is warm.
 Warm-up shots use their own random stream, so failure counts are the same
 for any warm-up (`--warmup 0` reproduces the old behaviour).
 
+Streamed windows (`--stream` with `--window`, `wstream` on krust) come in
+batches, and between two batches the next shots are drawn, which empties the
+decoder's caches. So there every batch begins with the warm-up shots, up to a
+quarter of the batch, and the output has a line that says how many: `batches:
+up to 744 shots, of which the first 186 aren't recorded`. Logs without that line
+are from before, when only the first batch was warmed up. Their medians are
+fine, but close to full load the slow start of each batch is a good part of
+their p99 and beyond.
+
 ## Histograms for plotting
 
 The summary is percentiles; for the whole distribution, add `--dump`

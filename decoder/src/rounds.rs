@@ -50,6 +50,21 @@
 //! memory lasts (about 88,000 rounds for that experiment). Between batches,
 //! while the producer draws the next one, nothing is timed.
 //!
+//! # Warming up
+//!
+//! Drawing a batch goes through megabytes of tables, which push the decoder's
+//! own data out of the caches. So the first shots of *every* batch are slow, not
+//! only those of the first batch: at distance 9 the very first windows take
+//! several times as long as usual, and it wears off over tens of shots. A real
+//! decoder never stops, and never goes cold. Worse, when the rounds leave little
+//! time to spare, the windows that pile up behind the slow ones wait too, long
+//! after the caches are warm.
+//!
+//! So each batch begins with warm-up shots (`Batches::warm` of them), decoded
+//! like all others, on the same clock and without a pause before the ones that
+//! count, but not recorded. By the time recording starts, the caches are warm and
+//! the queue is what it would be on any other day.
+//!
 //! # Falling behind
 //!
 //! The producer never waits for a decoder. If a decoder is slower than the
@@ -230,10 +245,10 @@ pub struct Clock {
     start: AtomicU64,
     /// Ticks between rounds.
     period: AtomicU64,
-    /// Shots in the batch.
+    /// Shots in the batch, and how many of them, at its start, are for warming up:
+    /// decoded but not recorded.
     shots: AtomicU64,
-    /// False for warm-up shots, which are decoded but not recorded.
-    timed: AtomicBool,
+    warm: AtomicU64,
     /// No more batches: decoder cores return.
     stop: AtomicBool,
     /// Batches finished, added up over the decoder cores.
@@ -249,7 +264,7 @@ impl Clock {
             start: AtomicU64::new(0),
             period: AtomicU64::new(0),
             shots: AtomicU64::new(0),
-            timed: AtomicBool::new(false),
+            warm: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             finished: Alone(AtomicU64::new(0)),
         }
@@ -275,7 +290,7 @@ impl Clock {
         }
         Some(Batch {
             shots: self.shots.load(Ordering::Relaxed) as usize,
-            timed: self.timed.load(Ordering::Relaxed),
+            warm: self.warm.load(Ordering::Relaxed) as usize,
         })
     }
 
@@ -293,8 +308,8 @@ impl Clock {
 /// What `moving` needs to know about a batch. `decode_feeds` looks it up itself.
 pub(crate) struct Batch {
     pub shots: usize,
-    /// False for warm-up shots.
-    pub timed: bool,
+    /// The first so many are for warming up.
+    pub warm: usize,
 }
 
 impl Default for Clock {
@@ -318,10 +333,39 @@ pub struct Punctuality {
     pub max_late: u64,
 }
 
-/// The hardware's side: `warmup` shots and then `n` timed ones for each feed,
-/// a round due every `period` ticks of `now`. Returns once every window is
-/// decoded, having told the `cores` decoder cores to stop. Call
-/// `clock.prepare()` first, before starting them.
+/// How a run's shots are cut into batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Batches {
+    /// Shots of each qubit that fit in a batch, warm-up included.
+    pub room: usize,
+    /// Warm-up shots at the start of every batch.
+    pub warm: usize,
+}
+
+impl Batches {
+    /// For an experiment with this many detectors: `warmup` shots to warm up, or a
+    /// quarter of the batch if that is less.
+    pub fn new(n_detectors: usize, warmup: u64) -> Self {
+        let room = FEED_WORDS / words(n_detectors);
+        let warm = warmup.min(room as u64 / 4) as usize;
+        Self { room, warm }
+    }
+}
+
+impl fmt::Display for Batches {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "batches: up to {} shots, of which the first {} aren't recorded",
+            self.room, self.warm
+        )
+    }
+}
+
+/// The hardware's side: `n` shots for each feed, in batches that each begin with
+/// up to `warmup` more (see `Batches`), a round due every `period` ticks of `now`.
+/// Returns once every window is decoded, having told the `cores` decoder cores to
+/// stop. Call `clock.prepare()` first, before starting them.
 #[allow(clippy::too_many_arguments)]
 pub fn produce<F: FnMut() -> u64>(
     dem: &Dem,
@@ -358,70 +402,69 @@ pub fn produce<F: FnMut() -> u64>(
         core::array::from_fn(|q| XorShift64::new(warmup_seed(feed_seed(seed, q))));
     let mut rngs: [_; MAX_FEEDS] = core::array::from_fn(|q| XorShift64::new(feed_seed(seed, q)));
 
+    let Batches { room, warm } = Batches::new(dem.n_detectors(), warmup);
     let mut result = Punctuality::default();
     let mut batches = 0;
-    for (total, timed) in [(warmup, false), (n, true)] {
-        let mut left = total;
-        while left > 0 {
-            // 1. Draw as many shots as fit. The clock isn't running yet.
-            let shots = left.min((FEED_WORDS / n_words) as u64) as usize;
-            left -= shots as u64;
-            for (q, feed) in feeds.iter().enumerate() {
-                let rng = if timed {
-                    &mut rngs[q]
-                } else {
+    let mut left = n;
+    while left > 0 {
+        // 1. Draw as many shots as fit. The clock isn't running yet.
+        let shots = warm + left.min((room - warm) as u64) as usize;
+        left -= (shots - warm) as u64;
+        for (q, feed) in feeds.iter().enumerate() {
+            for s in 0..shots {
+                let rng = if s < warm {
                     &mut warm_rngs[q]
+                } else {
+                    &mut rngs[q]
                 };
-                for s in 0..shots {
-                    dem.sample(rng, errors);
-                    g.syndrome(errors, syndrome);
-                    feed.draw(s, syndrome, g.logical_parity(errors));
-                }
+                dem.sample(rng, errors);
+                g.syndrome(errors, syndrome);
+                feed.draw(s, syndrome, g.logical_parity(errors));
             }
+        }
 
-            // 2. Announce the batch. Its first round is due a little later, so
-            //    that the decoder cores are waiting for it by then.
-            clock.ready.0.store(0, Ordering::Relaxed);
-            clock.shots.store(shots as u64, Ordering::Relaxed);
-            clock.timed.store(timed, Ordering::Relaxed);
-            clock.period.store(period, Ordering::Relaxed);
-            let start = now() + 100 * period;
-            clock.start.store(start, Ordering::Relaxed);
-            batches += 1;
-            clock.batch.0.store(batches, Ordering::Release);
+        // 2. Announce the batch. Its first round is due a little later, so
+        //    that the decoder cores are waiting for it by then.
+        clock.ready.0.store(0, Ordering::Relaxed);
+        clock.shots.store(shots as u64, Ordering::Relaxed);
+        clock.warm.store(warm as u64, Ordering::Relaxed);
+        clock.period.store(period, Ordering::Relaxed);
+        let start = now() + 100 * period;
+        clock.start.store(start, Ordering::Relaxed);
+        batches += 1;
+        clock.batch.0.store(batches, Ordering::Release);
 
-            // 3. Every round on time, ready or not.
-            for i in 0..shots * n_rounds {
-                let due = start + i as u64 * period;
-                let mut t = now();
-                while t < due {
-                    core::hint::spin_loop();
-                    t = now();
-                }
-                let (s, r) = (i / n_rounds, i % n_rounds);
-                for feed in feeds {
-                    feed.publish(s, n_words, windows.round(r));
-                }
-                // An operating system can also stop this program right here, with
-                // the round half out. Then it goes out now, not at `t`. Missing
-                // that would blame the decoders for the delay.
-                let sent = now();
-                if sent - t > period {
-                    t = sent;
-                }
-                clock.late[i % LATE_ROUNDS]
-                    .store((t - due).min(u32::MAX as u64) as u32, Ordering::Relaxed);
-                clock.ready.0.store(i as u64 + 1, Ordering::Release);
-                if timed {
-                    result.max_late = result.max_late.max(t - due);
-                    result.late += (t - due > period) as u64;
-                }
-            }
-
-            // 4. The feeds can be reused once every decoder is through.
-            while clock.finished.0.load(Ordering::Acquire) < batches * cores as u64 {
+        // 3. Every round on time, ready or not.
+        for i in 0..shots * n_rounds {
+            let due = start + i as u64 * period;
+            let mut t = now();
+            while t < due {
                 core::hint::spin_loop();
+                t = now();
             }
+            let (s, r) = (i / n_rounds, i % n_rounds);
+            for feed in feeds {
+                feed.publish(s, n_words, windows.round(r));
+            }
+            // An operating system can also stop this program right here, with
+            // the round half out. Then it goes out now, not at `t`. Missing
+            // that would blame the decoders for the delay.
+            let sent = now();
+            if sent - t > period {
+                t = sent;
+            }
+            clock.late[i % LATE_ROUNDS]
+                .store((t - due).min(u32::MAX as u64) as u32, Ordering::Relaxed);
+            clock.ready.0.store(i as u64 + 1, Ordering::Release);
+            if s >= warm {
+                result.max_late = result.max_late.max(t - due);
+                result.late += (t - due > period) as u64;
+            }
+        }
+
+        // 4. The feeds can be reused once every decoder is through.
+        while clock.finished.0.load(Ordering::Acquire) < batches * cores as u64 {
+            core::hint::spin_loop();
         }
     }
     clock.stop.store(true, Ordering::Release);
@@ -520,8 +563,8 @@ impl Shot {
 ///   when the core turned to it.
 ///
 /// It polls, calling `idle` (a spin hint, say) while there's nothing to do.
-/// `count` reads this core's event counters, before and after each batch that
-/// is timed; where nothing is counted, it returns `Counts::ZERO`.
+/// `count` reads this core's event counters, before and after the recorded part of
+/// each batch; where nothing is counted, it returns `Counts::ZERO`.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
     dem: &Dem,
@@ -563,11 +606,15 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
         let start = clock.start.load(Ordering::Relaxed);
         let period = clock.period.load(Ordering::Relaxed);
         let shots = clock.shots.load(Ordering::Relaxed) as usize;
-        let timed = clock.timed.load(Ordering::Relaxed);
-        let before = if timed { count() } else { Counts::ZERO };
+        let warm = clock.warm.load(Ordering::Relaxed) as usize;
+        let mut before = Counts::ZERO;
         let mut punctual = OnTime::default();
 
         for s in 0..shots {
+            let timed = s >= warm;
+            if s == warm {
+                before = count();
+            }
             for shot in &mut *my_shots {
                 shot.syndrome[..n_words].fill(0);
                 (shot.taken, shot.parity) = (0, false);
@@ -625,9 +672,7 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
                 }
             }
         }
-        if timed {
-            tally.counts.add_since(before, count());
-        }
+        tally.counts.add_since(before, count());
         clock.finished.0.fetch_add(1, Ordering::Release);
     }
 }
@@ -676,6 +721,7 @@ impl Report<'_> {
             self.warmup
         )?;
         writeln!(w, "{}", self.windows)?;
+        writeln!(w, "{}", Batches::new(self.dem.n_detectors(), self.warmup))?;
         write!(
             w,
             "wstream: one round every {} ns ({} ticks), {} -> {} decoder {}{}, ",
@@ -1015,7 +1061,7 @@ mod tests {
         clock.shots.store(1, Ordering::Relaxed);
         clock.period.store(10, Ordering::Relaxed);
         clock.start.store(1000, Ordering::Relaxed);
-        clock.timed.store(true, Ordering::Relaxed);
+        clock.warm.store(0, Ordering::Relaxed);
         clock.late[5].store(7, Ordering::Relaxed);
         clock.batch.0.store(1, Ordering::Release);
         clock.stop.store(true, Ordering::Release);
@@ -1112,6 +1158,25 @@ mod tests {
         assert!(held_up > 1000, "the stalls must have mattered");
     }
 
+    /// Every batch begins with warm-up shots, at most a quarter of it, and they
+    /// change neither the shots that count nor how many windows are recorded.
+    #[test]
+    fn every_batch_warms_up() {
+        let dem = repetition(5, 29, 0.03); // 2 words a shot: 16384 shots a batch
+        let ws = windows(&dem, 5, 5);
+        for (warmup, room, warm) in [(0, 16384, 0), (100, 16384, 100), (9999, 16384, 4096)] {
+            let b = Batches::new(dem.n_detectors(), warmup);
+            assert_eq!(b, Batches { room, warm });
+            let n = 2 * (room - warm) as u64 + 1; // two full batches and one shot
+            let (t, lat, _) = stream(&dem, &ws, 1, n, 1, warmup, 20);
+            assert_eq!(t[0].fails, windowed(&dem, 5, 5, n, 0));
+            assert_eq!(t[0].windows, n * ws.n_windows() as u64);
+            assert_eq!(lat.count() as u64, t[0].windows);
+            // The counters were read twice in each of the three batches.
+            assert_eq!(t[0].counts, Counts([3; 7]));
+        }
+    }
+
     #[test]
     fn report_format() {
         let dem = repetition(3, 11, 0.01);
@@ -1151,10 +1216,11 @@ mod tests {
         .unwrap();
         let lines: Vec<_> = s.lines().collect();
         assert_eq!(
-            lines[..4],
+            lines[..5],
             [
                 "x.dem: 24 detectors, 58 edges, 58 mechanisms n=10 seed=1 warmup=5",
                 "windows: 3 per shot, each commits 3 and looks 3 further",
+                "batches: up to 32768 shots, of which the first 5 aren't recorded",
                 "wstream: one round every 1000 ns (54 ticks), core 0 -> 2 decoder cores, \
                  a logical qubit each",
                 "logical failures: 1 (50000 ppm)",

@@ -51,7 +51,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::dem::Dem;
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
-use crate::rounds::{masks, Clock, Feed, Punctuality};
+use crate::rounds::{masks, Batches, Clock, Feed, Punctuality};
 use crate::sim::{Scratch, VERTEX_WORDS};
 use crate::window::{decode_window, Windows};
 use crate::words;
@@ -297,7 +297,7 @@ pub fn decode_moving<F: FnMut() -> u64, I: FnMut()>(
                 debug_assert!(syndrome.iter().all(|&x| x == 0), "something stayed behind");
                 w += 1;
 
-                if !batch.timed {
+                if s < batch.warm {
                     continue;
                 }
                 tally.waited += waited as u64;
@@ -358,6 +358,7 @@ impl Report<'_> {
             self.warmup
         )?;
         writeln!(w, "{}", self.windows)?;
+        writeln!(w, "{}", Batches::new(self.dem.n_detectors(), self.warmup))?;
         writeln!(
             w,
             "wstream: one round every {} ns ({} ticks), {} -> {} decoder {}s, a logical qubit each",

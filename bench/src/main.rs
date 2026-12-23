@@ -44,7 +44,8 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               tools/dem_export.py
   --window C B  with --dem: decode in windows that each commit C rounds and
               look B rounds further; times are then per window, not per shot
-  --warmup N  N untimed shots first (default 1000)
+  --warmup N  N untimed shots first (default 1000); with --window and --stream,
+              at the start of every batch, up to a quarter of it
   --dump      print every histogram bucket as CSV, for plotting
   --cpu N     pin to CPU N            (Linux)
   --fifo      SCHED_FIFO priority 50, RT throttling off  (Linux, root)

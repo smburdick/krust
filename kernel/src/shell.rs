@@ -427,6 +427,10 @@ impl Shell {
                             decoder::rounds::MAX_PER_CORE
                         );
                         println!(
+                            "  warmup: shots not recorded, at the start of every batch, up to a quarter of it (default {})",
+                            decoder::sim::DEFAULT_WARMUP
+                        );
+                        println!(
                             "  the experiment is the DEM in this kernel: {}",
                             qec::DEM_NAME
                         );
