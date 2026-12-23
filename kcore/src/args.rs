@@ -57,7 +57,9 @@ pub fn stream_args<'a>(
 ) -> Option<(Code, usize, u64, u64, u64, u64, u64)> {
     let (code, d, p, n, seed) = experiment(tokens)?;
     let period_ns = period(tokens)?;
-    Some((code, d, p, n, seed, period_ns, warmup(tokens)?))
+    let warmup = warmup(tokens)?;
+    code.can_stream(d)
+        .then_some((code, d, p, n, seed, period_ns, warmup))
 }
 
 /// `<rep|surf> <d> <p_ppm> <n> <seed> <period_ns> <cores> [warmup]`, with
@@ -71,8 +73,7 @@ pub fn mstream_args<'a>(
     let period_ns = period(tokens)?;
     let cores = usize::try_from(number(tokens)?).ok()?;
     let warmup = warmup(tokens)?;
-    (1..=max_cores)
-        .contains(&cores)
+    (code.can_stream(d) && (1..=max_cores).contains(&cores))
         .then_some((code, d, p, n, seed, period_ns, cores, warmup))
 }
 
@@ -233,6 +234,10 @@ mod tests {
         assert_eq!(stream("surf 13 50000 100 1 1000 5 6"), None);
         assert!(stream("surf 13 50000 100 1 1000000000").is_some());
         assert_eq!(stream("surf 13 50000 100 1 1000000001"), None);
+        // d = 47 has 1104 checks, more than a shot has room for: krust would stop
+        assert!(stream("surf 45 1000000 100 1 1000").is_some());
+        assert_eq!(stream("surf 47 20000 100 1 1000"), None);
+        assert!(decode("surf 47 20000 100 1").is_some()); // no stream, no such limit
     }
 
     #[test]
@@ -249,6 +254,8 @@ mod tests {
         assert_eq!(mstream("surf 5 20000 2000 1 10000 4", 3), None);
         assert_eq!(mstream("surf 5 20000 2000 1 10000 2", 1), None); // -smp 2
         assert_eq!(mstream("surf 5 20000 2000 1 10000 1", 0), None); // one core
+        assert!(mstream("rep 1025 20000 2000 1 10000 3", 3).is_some());
+        assert_eq!(mstream("rep 1026 20000 2000 1 10000 3", 3), None);
     }
 
     #[test]

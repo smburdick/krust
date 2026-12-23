@@ -10,6 +10,7 @@
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
 use crate::rounds::{Shot, MAX_PER_CORE};
+use crate::stream::MAX_DEFECTS;
 use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 
 /// Largest graph: 32768 edges (one per fault mechanism; in code-capacity
@@ -107,9 +108,9 @@ impl Default for Scratch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
-    /// Repetition code, d in 2..=1024.
+    /// Repetition code, d in 2..=32768.
     Repetition,
-    /// Rotated surface code, code capacity, odd d in 3..=31.
+    /// Rotated surface code, code capacity, odd d in 3..=181.
     Surface,
 }
 
@@ -140,6 +141,24 @@ impl Code {
     /// The largest supported distance (for usage messages).
     pub fn max_d(self) -> usize {
         (2..=MAX_QUBITS).rev().find(|&d| self.valid(d)).unwrap_or(0)
+    }
+
+    /// Whether `stream` and `mstream` can do distance d: a shot in flight must
+    /// have room for its defects even if every check fires.
+    pub fn can_stream(self, d: usize) -> bool {
+        let checks = |d: usize| match self {
+            Code::Repetition => d - 1,
+            Code::Surface => (d * d - 1) / 2,
+        };
+        self.valid(d) && checks(d) <= MAX_DEFECTS
+    }
+
+    /// The largest distance that `can_stream`.
+    pub fn max_stream_d(self) -> usize {
+        (2..=self.max_d())
+            .rev()
+            .find(|&d| self.can_stream(d))
+            .unwrap_or(0)
     }
 }
 

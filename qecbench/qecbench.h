@@ -35,9 +35,10 @@ extern "C" {
 /*
  * Run n timed shots of `code` ("rep" or "surf") at distance d and error
  * rate p_ppm parts per million, after `warmup` untimed shots (krust's
- * default: qecbench_default_warmup()). Ranges: rep d in 2..1024, surf odd
- * d in 3..31, p_ppm <= 1000000, n >= 1, seed != 0. Stores the number of
- * logical failures in *failures (may be NULL).
+ * default: qecbench_default_warmup()). Ranges: rep d in 2..32768, surf odd
+ * d in 3..181 (streaming, below: 1025 and 45), p_ppm <= 1000000, n in
+ * 1..4294967295, seed != 0. Stores the number of logical failures in
+ * *failures (may be NULL).
  */
 int qecbench_run(const char *code, uint32_t d, uint64_t p_ppm, uint64_t n,
                  uint64_t seed, uint64_t warmup, uint64_t *failures);

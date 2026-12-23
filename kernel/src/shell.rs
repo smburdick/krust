@@ -384,6 +384,7 @@ impl Shell {
                         println!(
                             "  as decode, plus period_ns: time between syndromes (0: no pause)"
                         );
+                        stream_distances();
                     }
                 }
             }
@@ -403,6 +404,7 @@ impl Shell {
                             "  as stream, plus cores: decoder cores (1 to {}; QEMU -smp 4 for 3)",
                             smp::online() - 1
                         );
+                        stream_distances();
                     }
                 }
             }
@@ -487,6 +489,16 @@ impl Shell {
             _ => {}
         }
     }
+}
+
+/// Part of the usage of `stream` and `mstream`: a shot in flight must have room for
+/// its defects.
+fn stream_distances() {
+    println!(
+        "  rep: d up to {}   surf: odd d up to {}",
+        qec::Code::Repetition.max_stream_d(),
+        qec::Code::Surface.max_stream_d()
+    );
 }
 
 /// Wait for the next result from core 1, giving up after one second.

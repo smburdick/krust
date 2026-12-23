@@ -37,8 +37,9 @@ use crate::sim::{graph, sample, warmup_seed, Code, Scratch};
 
 /// Most defects (fired checks) one shot can carry. A shot needs room for
 /// its defects, not for every vertex of the graph: at realistic error rates
-/// they are a small fraction. A shot with more stops the run (see
-/// `crate::defects`).
+/// they are a small fraction. A shot with more would stop the run (see
+/// `crate::defects`), and krust with it, so `Code::can_stream` only allows
+/// distances with no more checks than this.
 pub const MAX_DEFECTS: usize = 1024;
 use crate::{decode, defects, words};
 
@@ -187,7 +188,7 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
     ch: &Channel<N>,
     mut now: F,
 ) -> ProducerReport {
-    assert!(code.valid(d), "distance out of range for this code");
+    assert!(code.can_stream(d), "distance out of range for streaming");
     let Scratch {
         edges,
         logical,
@@ -270,7 +271,7 @@ pub fn consume<const N: usize, F: FnMut() -> u64>(
     decode_time: &mut Histogram,
     mut now: F,
 ) -> u64 {
-    assert!(code.valid(d), "distance out of range for this code");
+    assert!(code.can_stream(d), "distance out of range for streaming");
     let Scratch {
         edges,
         logical,

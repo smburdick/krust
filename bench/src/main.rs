@@ -38,8 +38,8 @@ const USAGE: &str = "\
 usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
        bench --dem FILE <n> <seed> [options]
        bench --noise SECONDS [options]
-  rep: d in 2..=1024   surf: odd d in 3..=31
-  p_ppm in 0..=1000000, n >= 1, seed != 0
+  rep: d in 2..=32768 (--stream: 1025)   surf: odd d in 3..=181 (--stream: 45)
+  p_ppm in 0..=1000000, n in 1..=4294967295, seed != 0
   --dem FILE  decode shots of a detector error model, a file written by
               tools/dem_export.py
   --window C B  with --dem: decode in windows that each commit C rounds and
@@ -194,8 +194,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         let code = Code::parse(code).ok_or(format!("unknown code: {code} (rep or surf)"))?;
         (code, num(d)? as usize, num(p)?, num(n)?, num(seed)?)
     };
-    if !(code.valid(d) && p_ppm <= 1_000_000 && n > 0 && seed != 0) {
+    // no more shots than the histograms count
+    let shots = (1..=u32::MAX as u64).contains(&n);
+    if !(code.valid(d) && p_ppm <= 1_000_000 && shots && seed != 0) {
         return Err("argument out of range".into());
+    }
+    if stream.is_some() && dem.is_none() && !code.can_stream(d) {
+        let most = code.max_stream_d();
+        return Err(format!("--stream takes this code only up to d = {most}"));
     }
     Ok(Opts {
         code,
@@ -1134,9 +1140,15 @@ mod tests {
             "surf 5 1000001 1000 7",
             "surf 5 20000 0 7",
             "surf 5 20000 1000 0",
+            "surf 5 20000 4294967296 7", // more than the histograms count
+            "--dem x 4294967296 7",
         ] {
             assert_eq!(refused(line), "argument out of range", "{line}");
         }
+        assert!(opts("surf 47 20000 1000 7").is_ok());
+        assert!(opts("surf 45 20000 1000 7 --stream 1000").is_ok());
+        let error = refused("surf 47 20000 1000 7 --stream 1000");
+        assert!(error.contains("up to d = 45"), "{error}");
     }
 
     #[test]

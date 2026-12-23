@@ -201,7 +201,8 @@ pub unsafe extern "C" fn qecbench_run(
         return QECBENCH_ECODE;
     };
     let d = d as usize;
-    if !(code.valid(d) && p_ppm <= 1_000_000 && n > 0 && seed != 0) {
+    let shots = (1..=u32::MAX as u64).contains(&n); // what the histogram can count
+    if !(code.valid(d) && p_ppm <= 1_000_000 && shots && seed != 0) {
         return QECBENCH_ERANGE;
     }
     if qecbench_freq() == 0 {
@@ -317,7 +318,7 @@ unsafe fn stream_args(code: *const c_char, d: u32, n: u64) -> Result<(Code, usiz
         return Err(QECBENCH_ECODE);
     };
     let d = d as usize;
-    if !(code.valid(d) && n > 0) {
+    if !(code.can_stream(d) && (1..=u32::MAX as u64).contains(&n)) {
         return Err(QECBENCH_ERANGE);
     }
     if qecbench_freq() == 0 {

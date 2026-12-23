@@ -168,7 +168,7 @@ pub fn produce<const N: usize, F: FnMut() -> u64>(
     times: Times,
     mut now: F,
 ) -> (ProducerReport, u64) {
-    assert!(code.valid(d), "distance out of range for this code");
+    assert!(code.can_stream(d), "distance out of range for streaming");
     let Scratch {
         edges,
         logical,
@@ -298,7 +298,7 @@ pub fn decode_worker<const N: usize, F: FnMut() -> u64, I: FnMut()>(
     mut now: F,
     mut idle: I,
 ) -> u64 {
-    assert!(code.valid(d), "distance out of range for this code");
+    assert!(code.can_stream(d), "distance out of range for streaming");
     assert!(worker < MAX_WORKERS, "too many decoder cores");
     let Scratch {
         edges,
