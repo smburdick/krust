@@ -431,6 +431,12 @@ impl Window<'_> {
         self.end
     }
 
+    /// The first (global) detector that this window looks at but doesn't commit.
+    /// From here to `end` is all that the next window needs from this one.
+    pub fn commit_end(&self) -> usize {
+        self.first + self.n_commit
+    }
+
     /// The lit detectors in this window, as the list `decode` wants: local
     /// numbers, in increasing order. Returns how many were written.
     ///

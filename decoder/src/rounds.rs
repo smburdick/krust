@@ -172,13 +172,19 @@ impl Feed {
 
     /// Decoder: add these detectors of shot `s` to `syndrome`. Adds (XOR), not
     /// copies, because the window before may have left artificial defects there.
-    fn take(&self, s: usize, n_words: usize, detectors: Range<usize>, syndrome: &mut [u64]) {
+    pub(crate) fn take(
+        &self,
+        s: usize,
+        n_words: usize,
+        detectors: Range<usize>,
+        syndrome: &mut [u64],
+    ) {
         for (i, mask) in masks(detectors) {
             syndrome[i] ^= self.arrived[s * n_words + i].load(Ordering::Relaxed) & mask;
         }
     }
 
-    fn truth(&self, s: usize) -> bool {
+    pub(crate) fn truth(&self, s: usize) -> bool {
         (self.truth[s / 64].load(Ordering::Relaxed) >> (s % 64)) & 1 == 1
     }
 }
@@ -257,6 +263,38 @@ impl Clock {
         self.finished.0.store(0, Ordering::Relaxed);
         self.stop.store(false, Ordering::Release);
     }
+
+    /// A decoder core that is through with `batches` batches: wait for the next.
+    /// None if there are no more.
+    pub(crate) fn next_batch(&self, batches: u64, idle: &mut impl FnMut()) -> Option<Batch> {
+        while self.batch.0.load(Ordering::Acquire) == batches {
+            if self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            idle();
+        }
+        Some(Batch {
+            shots: self.shots.load(Ordering::Relaxed) as usize,
+            timed: self.timed.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Whether round `r` of the batch, counting from 0, is out.
+    pub(crate) fn has(&self, r: u64) -> bool {
+        self.ready.0.load(Ordering::Acquire) > r
+    }
+
+    /// A decoder core is through with the batch.
+    pub(crate) fn batch_done(&self) {
+        self.finished.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// What `moving` needs to know about a batch. `decode_feeds` looks it up itself.
+pub(crate) struct Batch {
+    pub shots: usize,
+    /// False for warm-up shots.
+    pub timed: bool,
 }
 
 impl Default for Clock {
@@ -363,6 +401,13 @@ pub fn produce<F: FnMut() -> u64>(
                 let (s, r) = (i / n_rounds, i % n_rounds);
                 for feed in feeds {
                     feed.publish(s, n_words, windows.round(r));
+                }
+                // An operating system can also stop this program right here, with
+                // the round half out. Then it goes out now, not at `t`. Missing
+                // that would blame the decoders for the delay.
+                let sent = now();
+                if sent - t > period {
+                    t = sent;
                 }
                 clock.late[i % LATE_ROUNDS]
                     .store((t - due).min(u32::MAX as u64) as u32, Ordering::Relaxed);
@@ -917,11 +962,41 @@ mod tests {
             .iter()
             .map(|l| l.load(Ordering::Relaxed))
             .collect();
-        // Round 2 goes out at 1056, 35 late; the next ones a tick apart.
-        assert_eq!(late, [0, 0, 35, 26, 17, 8]);
-        assert_eq!((p.late, p.max_late), (3, 35)); // three by more than a period
+        // Round 2 goes out at 1056, 35 late; the next ones two ticks
+        // apart, because each reads the clock twice.
+        assert_eq!(late, [0, 0, 35, 27, 19, 11]);
+        assert_eq!((p.late, p.max_late), (4, 35)); // all four by more than a period
         assert_eq!(clock.ready.0.load(Ordering::Relaxed), 6);
         assert!(clock.stop.load(Ordering::Relaxed));
+    }
+
+    /// The producer is stopped while it copies a round out: that counts as late too.
+    #[test]
+    fn stopped_halfway_through_a_round() {
+        let dem = repetition(3, 5, 0.01); // 6 rounds
+        let ws = windows(&dem, 3, 3);
+        let feeds = [Feed::new()];
+        let clock = Clock::new();
+        clock.prepare();
+        clock.finished.0.store(1, Ordering::Relaxed);
+        let mut t = 0;
+        let now = || {
+            t += 1;
+            // Round 2 is due at 1021, and that's when the producer sees it. The next
+            // time it looks at the clock, the round is out, and it's 1056.
+            if t == 1022 {
+                t = 1056;
+            }
+            t
+        };
+        let mut s = Scratch::boxed();
+        let p = produce(&dem, &ws, &feeds, 1, &clock, 1, 1, 0, 10, &mut s, now);
+        let late: Vec<u32> = clock.late[..6]
+            .iter()
+            .map(|l| l.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(late, [0, 0, 35, 26, 18, 10]);
+        assert_eq!((p.late, p.max_late), (3, 35));
     }
 
     /// Two qubits on a core, with a clock that ticks once each time it is read:

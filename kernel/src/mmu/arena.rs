@@ -1,19 +1,23 @@
 use crate::board::{DEVICE_BASE, RAM_BASE};
-use crate::mmu::table::{PageTable, L1_SHIFT, L1_TABLE};
+use crate::mmu::table::{PageTable, L1_SHIFT, L1_TABLE, L2_BLOCK_SIZE, PAGE_TABLE_LEN};
 use crate::pmm::PMM;
 use core::arch::asm;
 use kcore::paging::{page_desc, table_desc, KERNEL_RW};
 
 const ARENA_SLOT: usize = 2; // L1 slot 2: virtual 0x8000_0000..0xBFFF_FFFF
 const ARENA_BASE: u64 = (ARENA_SLOT as u64) << L1_SHIFT;
-const ARENA_STRIDE: u64 = 0x20_0000; // one L2 entry (2 MB) per core
+/// L3 tables (so L2 entries, of 2 MB each) per core. Two hold a decoder's working
+/// memory (`Scratch`) for graphs of up to 32768 edges: 3.3 MB.
+const TABLES_PER_CORE: usize = 2;
+const ARENA_STRIDE: u64 = TABLES_PER_CORE as u64 * L2_BLOCK_SIZE;
 
 // Slot 2 must be unused by the identity map on every board.
 const _: () = assert!((DEVICE_BASE >> L1_SHIFT) as usize != ARENA_SLOT);
 const _: () = assert!((RAM_BASE >> L1_SHIFT) as usize != ARENA_SLOT);
 
 static ARENA_L2: PageTable = PageTable::new();
-static ARENA_L3: [PageTable; 3] = [const { PageTable::new() }; 3];
+static ARENA_L3: [[PageTable; TABLES_PER_CORE]; 3] =
+    [const { [const { PageTable::new() }; TABLES_PER_CORE] }; 3];
 
 /// Map `pages` pages of the given colors, contiguously, at core `core`'s
 /// arena address, and return that address. Call at boot, before the other
@@ -21,16 +25,22 @@ static ARENA_L3: [PageTable; 3] = [const { PageTable::new() }; 3];
 /// is needed. On failure the pages already allocated are leaked.
 pub fn map_arena(core: usize, colors: u32, pages: usize) -> Option<u64> {
     assert!((1..=3).contains(&core), "arenas are for decoder cores 1-3");
-    assert!(pages <= 512, "one L3 table maps at most 2 MB");
+    assert!(
+        pages <= TABLES_PER_CORE * PAGE_TABLE_LEN,
+        "more than a core's L3 tables can map (TABLES_PER_CORE)"
+    );
 
     let l3 = &ARENA_L3[core - 1];
     for j in 0..pages {
         let pa = PMM.alloc_page_colored(colors)?;
-        l3.set(j, page_desc(pa, KERNEL_RW));
+        l3[j / PAGE_TABLE_LEN].set(j % PAGE_TABLE_LEN, page_desc(pa, KERNEL_RW));
     }
 
-    // Hook the tables together: L1 slot 2 -> ARENA_L2 -> this core's L3.
-    ARENA_L2.set(core - 1, table_desc(l3.addr()));
+    // Hook the tables together: L1 slot 2 -> ARENA_L2 -> this core's L3 tables,
+    // side by side, so that the arena goes on from one into the next.
+    for (t, table) in l3.iter().enumerate() {
+        ARENA_L2.set((core - 1) * TABLES_PER_CORE + t, table_desc(table.addr()));
+    }
     L1_TABLE.set(ARENA_SLOT, table_desc(ARENA_L2.addr()));
 
     unsafe {

@@ -117,6 +117,19 @@ latencies of such a run. On Linux the counts include the kernel's work on those
 cores. By hand: `wstream 100000 1 100 5 5 2 1000 count` on krust, and `--count` on
 the bench.
 
+Decoder cores could help each other out, if a logical qubit's next window may be
+decoded on another core. What does such a move cost?
+
+```sh
+python3 bench/batch.py run results/pi4/move --systems krust,nohz \
+    --dem d5r50.dem --window 5,5 --periods 10000,2000 --move
+python3 bench/moves.py results/pi4/move
+```
+
+Before each window, at random, the qubits stay where they are or change cores, and
+the two kinds of window are timed apart (`decoder/src/moving.rs`; `wstream ... 1000
+move` on krust and `bench --move`).
+
 A core that stops for a millisecond once in an hour won't show in a run of a few
 minutes. To look for that, don't decode at all:
 

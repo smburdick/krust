@@ -9,6 +9,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use decoder::counters::Counts;
 use decoder::dem::Dem;
+use decoder::moving::{self, Baton};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed, Punctuality, Tally, MAX_FEEDS};
 use decoder::sim::Scratch;
@@ -324,6 +325,13 @@ static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
         counts: Counts::ZERO,
     })
 }; 3];
+/// For `wstream ... move`: what goes with each qubit from core to core, and what
+/// each core found. Its times are in WINDOW_LATENCY (stayed) and WINDOW_DECODE
+/// (moved).
+static BATONS: [Baton; 3] = [const { Baton::new() }; 3];
+static MOVE_TALLY: [SpinLock<Option<moving::Tally>>; 3] = [const { SpinLock::new(None) }; 3];
+/// The run's seed if the qubits should change cores, or 0.
+static MOVES: AtomicU64 = AtomicU64::new(0);
 /// Whether the run's decoder cores should count events (see pmu.rs).
 static COUNT: AtomicBool = AtomicBool::new(false);
 /// The run's decoder cores, and logical qubits: qubit q is core q % CORES's.
@@ -353,10 +361,13 @@ pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Wind
 }
 
 /// Before a `wstream` run, and before any of its `cores` decoder cores starts.
-/// Each will look after `per_core` logical qubits.
-pub fn prepare_windows(cores: usize, per_core: usize, count: bool) {
+/// Each will look after `per_core` logical qubits, unless `moves` holds the run's
+/// seed: then each has one, and which one changes at random.
+pub fn prepare_windows(cores: usize, per_core: usize, count: bool, moves: Option<u64>) {
     // published with the run, like DEM
     COUNT.store(count, Ordering::Relaxed);
+    MOVES.store(moves.unwrap_or(0), Ordering::Relaxed);
+    BATONS.iter().for_each(Baton::reset);
     CORES.store(cores, Ordering::Relaxed);
     QUBITS.store(cores * per_core, Ordering::Relaxed);
     CLOCK.prepare();
@@ -365,6 +376,9 @@ pub fn prepare_windows(cores: usize, per_core: usize, count: bool) {
 /// The decoder side of a `wstream` run on `core` (1..=3): decode the windows of
 /// this core's logical qubits until core 0 says stop.
 pub fn decode_windows(core: usize) {
+    if MOVES.load(Ordering::Relaxed) != 0 {
+        return decode_moving(core);
+    }
     // Safety: see `Table`; a run is on.
     let (dem, windows) = unsafe { (&*DEM.0.get(), &*WINDOWS.0.get()) };
     let mut latency = WINDOW_LATENCY[core - 1].lock();
@@ -392,6 +406,49 @@ pub fn decode_windows(core: usize) {
         )
     });
     *WINDOW_TALLY[core - 1].lock() = tally;
+}
+
+/// The decoder side of a `wstream ... move` run on `core` (1..=3): decode windows
+/// of whichever qubit it gets, and time them.
+fn decode_moving(core: usize) {
+    // Safety: see `Table`; a run is on.
+    let (dem, windows) = unsafe { (&*DEM.0.get(), &*WINDOWS.0.get()) };
+    let qubits = QUBITS.load(Ordering::Relaxed);
+    let mut stayed = WINDOW_LATENCY[core - 1].lock();
+    let mut moved = WINDOW_DECODE[core - 1].lock();
+    stayed.reset();
+    moved.reset();
+    let tally = with_scratch(core, |scratch| {
+        moving::decode_moving(
+            dem,
+            windows,
+            &FEEDS[..qubits],
+            &BATONS[..qubits],
+            core - 1,
+            &CLOCK,
+            MOVES.load(Ordering::Relaxed),
+            scratch,
+            &mut stayed,
+            &mut moved,
+            crate::timer::now,
+            core::hint::spin_loop,
+        )
+    });
+    *MOVE_TALLY[core - 1].lock() = Some(tally);
+}
+
+/// After a `wstream ... move` run on `cores` decoder cores: add up what they
+/// counted, and put their times together in the histograms.
+pub fn collect_moves(cores: usize, stayed: &mut Histogram, moved: &mut Histogram) -> moving::Tally {
+    stayed.reset();
+    moved.reset();
+    let mut tally = moving::Tally::default();
+    for c in 0..cores {
+        stayed.merge(&WINDOW_LATENCY[c].lock());
+        moved.merge(&WINDOW_DECODE[c].lock());
+        tally.add(MOVE_TALLY[c].lock().take().unwrap_or_default());
+    }
+    tally
 }
 
 /// The hardware side of a `wstream` run (core 0), as `prepare_windows` was told.

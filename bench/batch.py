@@ -11,6 +11,9 @@
     # sliding windows: rounds of a detector error model, 5 to commit + 5 of buffer
     python3 bench/batch.py run results/pi4/windows --dem d5r50.dem --window 5,5
 
+    # what does it cost to move a logical qubit to another core?
+    python3 bench/batch.py run results/pi4/move --dem d5r50.dem --window 5,5 --move
+
     # no decoding: does anything ever stop a core? 20 minutes a boot
     python3 bench/batch.py run results/pi4/noise --noise 1200 --boots 3
 
@@ -358,7 +361,7 @@ def krust_command(a, period, seed):
     if a.dem:
         cores = f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders
         return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
-                f"{WARMUP}" + (" count" if a.count else ""))
+                f"{WARMUP}" + (" count" if a.count else "") + (" move" if a.move else ""))
     return f"mstream {a.code} {a.d} {a.p} {a.n} {seed} {period} {a.decoders} {WARMUP}"
 
 
@@ -372,7 +375,8 @@ def bench_command(a, period, seed):
         what = f"{a.code} {a.d} {a.p} {a.n} {seed}"
     return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
             + (f"--qubits {a.qubits} " if a.qubits > 1 else "")
-            + f"--warmup {WARMUP} --dump" + (" --count" if a.count else ""))
+            + f"--warmup {WARMUP} --dump" + (" --count" if a.count else "")
+            + (" --move" if a.move else ""))
 
 
 def linux_options(a, setup):
@@ -439,6 +443,10 @@ def save(a, system, period, boot, command, text, extra=()):
                          f"{f} on the same shots: one of them decoded wrongly. See {path}.part "
                          f"and {theirs}")
     os.rename(path + ".part", path)
+    if a.move:
+        cost = re.search(r"^a move costs .*$", text, re.M)
+        say(f"  {period / 1000:g} µs: {cost[0]}, {r['fails']} failures")
+        return
     us = {k: v / r["freq"] * 1e6 for k, v in r["summaries"]["latency"].items()}
     say(f"  {period / 1000:g} µs: p50 {us['p50']:.2f}, p99.99 {us['p99.99']:.2f}, "
         f"max {us['max']:.2f} µs, {r['fails']} failures"
@@ -449,6 +457,8 @@ def histograms(a):
     """What a run records: windows, or whole shots. `noise` prints its own."""
     if a.noise:
         return ()
+    if a.move:
+        return ("stayed", "moved")
     return ("latency", "ontime", "decode") if a.dem else ("latency", "decoded", "decode")
 
 
@@ -548,6 +558,8 @@ def prepare(a):
         same["count"] = True
     if a.qubits > 1:
         same["qubits"] = a.qubits
+    if a.move:
+        same["move"] = True
     if a.noise:
         same = dict(noise=a.noise)
     if os.path.exists(path):
@@ -556,7 +568,8 @@ def prepare(a):
         if before.get("core_mhz") != CORE_MHZ:  # not noted before Dec 22, 2026
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
-        for k in ("krust_config", "count", "qubits", "noise"):  # left out where they aren't used
+        # left out where they aren't used
+        for k in ("krust_config", "count", "qubits", "noise", "move"):
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -693,6 +706,7 @@ def run_batch(a):
         say(f"WARNING: {e}. The results are safe")
     say("done. For a table and figures:\n"
         + (f"    python3 bench/noise.py {a.dir}" if a.noise else
+           f"    python3 bench/moves.py {a.dir}" if a.move else
            f"    python3 bench/batch.py summary {a.dir}\n    python3 bench/compare.py {a.dir}"))
 
 
@@ -825,6 +839,9 @@ def main():
                    help="with --dem: count cache misses, mispredicted branches and so on per "
                         "window. Use --periods 100, so that the decoders never wait and only "
                         "decoding is counted")
+    p.add_argument("--move", action="store_true",
+                   help="with --dem: let the logical qubits change cores at random, and measure "
+                        "what that costs. See bench/moves.py")
     p.add_argument("--noise", type=int, metavar="SECONDS",
                    help="don't decode: on every decoder core, watch for this long, on each boot, "
                         "for moments when it wasn't running. See bench/noise.py")
@@ -853,8 +870,11 @@ def main():
             ap.error("--qubits needs --dem and --window")
         if a.count and not a.dem:
             ap.error("--count needs --dem and --window")
+        if a.move and (not a.dem or a.count or a.qubits > 1 or a.decoders < 2):
+            ap.error("--move needs --dem and --window and at least 2 decoders, and doesn't go "
+                     "with --count or --qubits")
         if a.noise is not None:
-            if a.dem or a.count or not 1 <= a.noise <= 86_400:
+            if a.dem or a.count or a.move or not 1 <= a.noise <= 86_400:
                 ap.error("--noise takes 1 to 86400 seconds, and no --dem or --count")
             a.periods = [0]  # one run a boot
         a.n = a.n or (100_000 if a.dem else 1_000_000)

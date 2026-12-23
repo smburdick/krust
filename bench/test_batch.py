@@ -110,6 +110,22 @@ def window_log(name, n, seed, period, slow, last, count=False, cores=2, each=1):
     return text + last
 
 
+def move_log(name, n, seed, period, cost, last, cores=2):
+    """A `move` run, half of whose windows took `cost` ns longer."""
+    k = 9 * n * cores // 2  # a shot has 10 windows, but the first isn't timed
+    text = window_log(name, n, seed, period, 279, "", cores=cores)
+    text = text[:text.index("latency:")]
+    for label, p50 in (("stayed", 81), ("moved", 87)):
+        text += (f"{label}: {k} samples, 0 >= 1024 ticks\n"
+                 f"  p50    {p50:>7} ticks  1 ns\n  max         279 ticks  5166 ns\n")
+    return text + (
+        "on average, in ns: pick up    decode  put back     total\n"
+        f"  stayed             100.0    1500.0      50.0    1650.0  ({k} windows)\n"
+        f"  moved            {90 + cost:>7.1f}    1510.0      50.0  {1650 + cost:>8.1f}  "
+        f"({k} windows)\n"
+        f"a move costs {cost:.1f} ns on average, +- 3.0 (95%)\n" + last)
+
+
 def noise_log(seconds, cores, gaps):
     """A `noise` run. `gaps`: (core, start in ns, ticks, another task ran)."""
     ns = lambda ticks: ticks * 1000 // 54
@@ -181,6 +197,12 @@ class Krust(threading.Thread):
                 elif words[0] == "wstream":
                     cores, each = map(int, (words[6] + "x1").split("x")[:2])
                     self.n = 10 * cores * each * int(words[1])
+                    if words[8:] == ["move"]:
+                        self.n = 9 * cores * int(words[1]) // 2
+                        self.say(move_log(self.dem, int(words[1]), int(words[2]), words[3], 120,
+                                          "ran with interrupts masked on every core\n", cores)
+                                 + "krust> ")
+                        continue
                     self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
                                         "ran with interrupts masked on every core\n",
                                         words[8:] == ["count"], cores, each))
@@ -231,6 +253,10 @@ if sys.argv[1] == "--dem":
     print("bench: config: cpu=1 mlock fifo")
     cores = int(sys.argv[sys.argv.index("--decoders") + 1])
     each = int(sys.argv[sys.argv.index("--qubits") + 1]) if "--qubits" in sys.argv else 1
+    if "--move" in sys.argv:
+        print(move_log(os.path.basename(dem), n, seed, period, 140 + 10 * seed, "", cores)
+              + "".join(hist_log(h, 9 * cores * n // 2, 600) for h in ("stayed", "moved")), end="")
+        sys.exit()
     print(window_log(os.path.basename(dem), n, seed, period, 600, "", "--count" in sys.argv,
                      cores, each), end="")
     print("".join(hist_log(h, 10 * cores * each * n, 600)
@@ -507,6 +533,29 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertIsNone(error)
         self.assertIn("| Event | krust | tuned |\n| --- | --- | --- |\n"
                       "| cycles | 281.00 | 602.00 |\n| L2 cache misses | 3.07 | 3.07 |\n", out)
+
+    def test_moves(self):
+        dem = os.path.join(self.fake, "small.dem")
+        self.write("small.dem", "detectors 6\n" + "".join(f"D {r}\n" for r in range(6))
+                   + "E 0 1 0.1 0\n" + "M 0.1 0\n" * 9)
+        args = ("--dem", dem, "--window", "5,5", "--n", "5000", "--boots", "2",
+                "--periods", "10000", "--systems", "krust,tuned")
+        out, error = self.batch(*args, "--move")
+        self.assertIsNone(error, out)
+        self.assertIn("wstream 5000 2 10000 5 5 2 1000 move", self.krust.commands)
+        self.assertIn("hist stayed", self.krust.commands)
+        self.assertRegex(self.read("bench-args"), r"--dump --move --cpu 1 --fifo --mlock\n")
+        self.assertIn("10 µs: a move costs 120.0 ns on average, +- 3.0 (95%), 41 failures", out)
+        self.assertIn("python3 bench/moves.py", out)
+        self.assertIn("different --move", self.batch(*args)[1])
+
+        import moves
+        text = moves.table(moves.load(self.dir))
+        # the error of two boots' mean: 3 / sqrt(2)
+        self.assertIn("| small | 10 µs | krust | 2 | 120 ± 2 ns | 111 ns | +110 | +10 | +0 | 1650 ns |", text)
+        self.assertIn("| tuned Linux | 2 | 155 ± 2 ns | 111 ns | +145 | +10 | +0 | 1650 ns |", text)
+        with self.assertRaises(SystemExit):
+            moves.load(self.fake)
 
     def test_noise(self):
         self.write("watching", "3")

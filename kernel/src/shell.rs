@@ -68,7 +68,7 @@ impl Shell {
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
                 println!(
-                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]"
+                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count | move]]"
                 );
                 println!(
                     "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like)"
@@ -347,14 +347,17 @@ impl Shell {
                 // bucket, for plotting: decode times (decode, decode1,
                 // stream), or with `latency`, a stream run's
                 // due-to-correction times. `ontime`, after wstream: the same,
-                // had every round been sent when it was due.
+                // had every round been sent when it was due. `stayed` and
+                // `moved`, after wstream ... move: the two kinds of window.
                 let (h, label) = match tokens.next() {
                     None => (&stats::DECODE, "decode"),
                     Some("latency") => (&stats::LATENCY, "latency"),
                     Some("ontime") => (&stats::ONTIME, "ontime"),
                     Some("decoded") => (&stats::DECODED, "decoded"),
+                    Some("stayed") => (&stats::LATENCY, "stayed"),
+                    Some("moved") => (&stats::DECODE, "moved"),
                     Some(_) => {
-                        println!("usage: hist [latency|ontime|decoded]");
+                        println!("usage: hist [latency|ontime|decoded|stayed|moved]");
                         self.escape();
                         return;
                     }
@@ -404,7 +407,7 @@ impl Shell {
                 }
             }
             "wstream" => {
-                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]:
+                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count | move]]:
                 // core 0 publishes the rounds of all logical qubits, one every
                 // period_ns; each decoder core decodes its own qubits in windows,
                 // as soon as each window's last round is in.
@@ -412,7 +415,7 @@ impl Shell {
                     Some(args) => run_wstream(args),
                     None => {
                         println!(
-                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]"
+                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count | move]]"
                         );
                         println!("  period_ns: between rounds, at least 1");
                         println!("  commit, buffer: rounds each window keeps, and looks beyond");
@@ -681,7 +684,8 @@ fn run_wstream(a: WindowArgs) {
         println!("this machine can't count events");
         return;
     }
-    qec::prepare_windows(a.cores, a.per_core, a.count); // before any decoder core starts
+    // before any decoder core starts
+    qec::prepare_windows(a.cores, a.per_core, a.count, a.moves.then_some(a.seed));
     let job = Job {
         id: WSTREAM_JOB_ID,
         kind: JobKind::Windows,
@@ -705,6 +709,33 @@ fn run_wstream(a: WindowArgs) {
     let mut on_time = stats::ONTIME.lock();
     let mut decode_time = stats::DECODE.lock();
     stats::DECODED.lock().reset(); // an earlier run's
+    if a.moves {
+        on_time.reset();
+        let tally = qec::collect_moves(a.cores, &mut latency, &mut decode_time);
+        stats::print_with(|w| {
+            decoder::moving::Report {
+                name: qec::DEM_NAME,
+                dem,
+                windows,
+                n: a.n,
+                seed: a.seed,
+                warmup: a.warmup,
+                period_ns: a.period_ns,
+                period,
+                decoders: a.cores,
+                producer: "core 0",
+                decoder: "core",
+                punctuality,
+                tally,
+                stayed: &latency,
+                moved: &decode_time,
+                freq,
+            }
+            .write(w)
+        });
+        println!("ran with interrupts masked on every core");
+        return;
+    }
     let tally = qec::collect_windows(a.cores, &mut latency, &mut on_time, &mut decode_time);
     stats::print_with(|w| {
         Report {

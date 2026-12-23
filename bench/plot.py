@@ -100,6 +100,8 @@ METRICS = {  # histogram label -> how the figure names it
     "decoded": "time until decoded",
     "latency": "latency",
     "ontime": "latency with every round on time",
+    "stayed": "time for a window of a qubit that stayed on its core",
+    "moved": "time for a window of a qubit that changed cores",
 }
 
 HEADER = re.compile(r"(\w[\w ]*?) d=(\d+) p=(\d+) ppm n=(\d+) seed=(\d+)(?: warmup=(\d+))?")

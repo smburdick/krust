@@ -12,11 +12,12 @@ use crate::rng::XorShift64;
 use crate::rounds::{Shot, MAX_PER_CORE};
 use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 
-/// Largest graph: 16384 edges (one per fault mechanism; in code-capacity
-/// graphs, one per qubit). Covers the repetition code up to d = 16384, the
-/// rotated surface code up to d = 127, and space-time windows such as
+/// Largest graph: 32768 edges (one per fault mechanism; in code-capacity
+/// graphs, one per qubit). Covers the repetition code up to d = 32768, the
+/// rotated surface code up to d = 181, circuit-level noise over 43 rounds at
+/// d = 11, and space-time windows such as
 /// d = 13 circuit-level noise over 26 rounds.
-pub const MAX_QUBITS: usize = 16384;
+pub const MAX_QUBITS: usize = 32768;
 /// Vertices: the repetition code has d + 1, the surface code (d^2 + 3) / 2.
 pub const MAX_VERTICES: usize = MAX_QUBITS + 2;
 /// Enough for any graph within those limits.
@@ -364,15 +365,15 @@ mod tests {
         assert_eq!(Code::parse("rep"), Some(Code::Repetition));
         assert_eq!(Code::parse("surf"), Some(Code::Surface));
         assert_eq!(Code::parse("toric"), None);
-        assert!(Code::Repetition.valid(16384) && !Code::Repetition.valid(16385));
-        assert!(Code::Surface.valid(127) && !Code::Surface.valid(129) && !Code::Surface.valid(4));
-        assert_eq!(Code::Repetition.max_d(), 16384);
-        assert_eq!(Code::Surface.max_d(), 127);
+        assert!(Code::Repetition.valid(32768) && !Code::Repetition.valid(32769));
+        assert!(Code::Surface.valid(181) && !Code::Surface.valid(183) && !Code::Surface.valid(4));
+        assert_eq!(Code::Repetition.max_d(), 32768);
+        assert_eq!(Code::Surface.max_d(), 181);
     }
 
-    // TODO(test, P2): the limits went up to d = 127 (surface) and d = 16384
+    // TODO(test, P2): the limits went up to d = 181 (surface) and d = 32768
     // (repetition), but the tests stop at 31 and 1024. The larger ones run
-    // (tried by hand, Dec 22); pin a golden count for each, at an error rate
+    // (up to 127 and 16384 tried by hand, Dec 22); pin a golden count for each, at an error rate
     // high enough that some shots fail.
     //
     // TODO(test, P2): large_distances compares 0 failures with 1, so one shot

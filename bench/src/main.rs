@@ -27,6 +27,7 @@ mod sys;
 use decoder::counters::Counts;
 use decoder::dem::{self, Dem};
 use decoder::hist::Histogram;
+use decoder::moving::{self, Baton};
 use decoder::noise::{self, Watch};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed};
@@ -58,6 +59,9 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               On CPU 0 the producer doesn't get SCHED_FIFO, because it never
               sleeps and Linux needs that CPU: its rounds may then be late,
               which `ontime` makes up for
+  --move      with --window and --stream, and at least 2 decoders: krust's
+              wstream ... move. At random, the qubits stay on their threads or
+              change over before each window, to see what a move costs
   --qubits Q  with --window and --stream: logical qubits for each decoder
               thread, 1..=4 (default 1)
   --noise S   krust's noise: --decoders threads, pinned to CPUs N, N+1, ..
@@ -83,6 +87,7 @@ struct Opts {
     decoders: usize,
     qubits: usize, // for each decoder
     count: bool,
+    moves: bool,
     noise: Option<u64>, // seconds
 }
 
@@ -90,7 +95,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
-    let (mut qubits, mut noise) = (1, None);
+    let (mut qubits, mut noise, mut moves) = (1, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -108,6 +113,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--dump" => dump = true,
             "--count" => count = true,
+            "--move" => moves = true,
             "--cpu" => {
                 let v = it.next().ok_or("--cpu needs a CPU number")?;
                 cpu = Some(v.parse().map_err(|_| format!("bad CPU number: {v}"))?);
@@ -151,6 +157,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     }
     if qubits > 1 && (window.is_none() || stream.is_none()) {
         return Err("--qubits needs --window and --stream".into());
+    }
+    if moves && (window.is_none() || stream.is_none() || decoders < 2 || qubits > 1 || count) {
+        return Err("--move needs --window, --stream and 2 or more --decoders, \
+                    and doesn't go with --qubits or --count"
+            .into());
     }
     if window.is_some() && decoders * qubits > rounds::MAX_FEEDS {
         let most = rounds::MAX_FEEDS;
@@ -203,6 +214,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         decoders,
         qubits,
         count,
+        moves,
         noise,
     })
 }
@@ -397,6 +409,7 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
     }
     if let Some(period_ns) = o.stream {
         match (dem, windows) {
+            (Some(dem), Some(windows)) if o.moves => run_moving(o, dem, windows, period_ns, freq),
             (Some(dem), Some(windows)) => run_windows(o, dem, windows, period_ns, freq),
             _ => run_stream(o, period_ns, freq),
         }
@@ -817,6 +830,128 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
     });
 }
 
+/// `--move`: krust's `wstream ... move`. Like `run_windows` with a logical qubit
+/// for each thread, but the qubits change threads at random (see moving.rs).
+fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64) {
+    let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
+    if period == 0 {
+        println!("bench: the period is shorter than a tick of the {freq} Hz counter");
+        return;
+    }
+    let feeds: Vec<Feed> = (0..o.decoders).map(|_| Feed::new()).collect();
+    let batons: Vec<Baton> = (0..o.decoders).map(|_| Baton::new()).collect();
+    let clock = Clock::new();
+    clock.prepare(); // before any decoder starts
+
+    // Why a barrier: see `run_stream`.
+    let ready = std::sync::Barrier::new(o.decoders + 1);
+    std::thread::scope(|scope| {
+        let decoders: Vec<_> = (0..o.decoders)
+            .map(|w| {
+                let (cpu, fifo, seed) = (o.cpu.map(|c| c + 1 + w), o.fifo, o.seed);
+                let (feeds, batons, clock, ready) = (&feeds, &batons, &clock, &ready);
+                scope.spawn(move || {
+                    let notes = settle(cpu, fifo);
+                    let mut scratch = boxed_scratch();
+                    let mut stayed = Box::new(Histogram::new());
+                    let mut moved = Box::new(Histogram::new());
+                    ready.wait();
+                    let before = sys::current_cpu();
+                    let tally = moving::decode_moving(
+                        dem,
+                        windows,
+                        feeds,
+                        batons,
+                        w,
+                        clock,
+                        seed,
+                        &mut scratch,
+                        &mut stayed,
+                        &mut moved,
+                        clock::now,
+                        std::hint::spin_loop,
+                    );
+                    (tally, stayed, moved, (before, sys::current_cpu()), notes)
+                })
+            })
+            .collect();
+
+        let mut scratch = boxed_scratch();
+        ready.wait(); // every decoder on its own CPU
+        let irq_before = sys::interrupts();
+        let producer_cpu = sys::current_cpu();
+        let punctuality = rounds::produce(
+            dem,
+            windows,
+            &feeds,
+            o.decoders,
+            &clock,
+            o.n,
+            o.seed,
+            o.warmup,
+            period,
+            &mut scratch,
+            clock::now,
+        );
+        let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
+        let irq_after = sys::interrupts();
+
+        let mut tally = moving::Tally::default();
+        let (mut stayed, mut moved) = (Box::new(Histogram::new()), Box::new(Histogram::new()));
+        for (t, s, m, ..) in &results {
+            tally.add(*t);
+            stayed.merge(s);
+            moved.merge(m);
+        }
+        let path = std::path::Path::new(o.dem.as_deref().unwrap_or(""));
+        let mut text = String::new();
+        moving::Report {
+            name: &path.file_name().unwrap_or_default().to_string_lossy(),
+            dem,
+            windows,
+            n: o.n,
+            seed: o.seed,
+            warmup: o.warmup,
+            period_ns,
+            period,
+            decoders: o.decoders,
+            producer: "producer",
+            decoder: "thread",
+            punctuality,
+            tally,
+            stayed: &stayed,
+            moved: &moved,
+            freq,
+        }
+        .write(&mut text)
+        .expect("formatting to a String");
+        print!("{text}");
+
+        let cpu = |c: Option<usize>| c.map_or("?".to_string(), |c| c.to_string());
+        println!("bench: producer on CPU {}", cpu(producer_cpu));
+        for (w, (_, _, _, (a, b), notes)) in results.iter().enumerate() {
+            println!(
+                "bench: decoder {} on CPU {} (start) / {} (end)",
+                w + 1,
+                cpu(*a),
+                cpu(*b)
+            );
+            for n in notes {
+                println!("bench: decoder {}: {}", w + 1, n);
+            }
+        }
+        if let (Some(before), Some(after)) = (irq_before, irq_after) {
+            print_interrupt_deltas(&before, &after);
+        }
+        if o.dump {
+            let mut text = String::new();
+            stayed.dump(&mut text, "stayed", freq).unwrap();
+            moved.dump(&mut text, "moved", freq).unwrap();
+            print!("{text}");
+        }
+    });
+}
+
 /// `--noise`: `o.decoders` threads, on CPU `o.cpu` and the ones after it, watch for
 /// gaps. This thread sleeps meanwhile, so it isn't in their way.
 fn run_noise(o: &Opts, seconds: u64, freq: u64) {
@@ -936,7 +1071,7 @@ mod tests {
             (o.warmup, o.decoders, o.qubits),
             (sim::DEFAULT_WARMUP, 1, 1)
         );
-        assert!(!(o.dump || o.fifo || o.mlock || o.count));
+        assert!(!(o.dump || o.fifo || o.mlock || o.count || o.moves));
         assert_eq!((o.cpu, o.stream), (None, None));
     }
 
@@ -1030,6 +1165,12 @@ mod tests {
             (&format!("{windows} --stream 0"), "needs a period"),
             (&format!("{windows} --count"), "--count needs"),
             (&format!("{windows} --qubits 2"), "--qubits needs"),
+            (&format!("{windows} --decoders 2 --move"), "--move needs"),
+            (&format!("{windows} --stream 9 --move"), "--move needs"),
+            (
+                &format!("{windows} --stream 9 --decoders 2 --qubits 2 --move"),
+                "--move needs",
+            ),
             (
                 &format!("{windows} --stream 9 --qubits 5"),
                 "--qubits must be 1..=4",
@@ -1047,5 +1188,7 @@ mod tests {
             assert!(error.contains(about), "{line}: {error}");
         }
         assert!(opts(&format!("{windows} --stream 9 --decoders 3 --qubits 4")).is_ok());
+        let o = opts(&format!("{windows} --stream 9 --decoders 2 --move")).unwrap();
+        assert!(o.moves);
     }
 }

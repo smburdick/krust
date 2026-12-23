@@ -54,6 +54,9 @@ COMMANDS = {
     f"decode1 {EXPERIMENT} 100": FAILURES,
     f"stream {EXPERIMENT} 200000 100": FAILURES,
     **{f"mstream {EXPERIMENT} 200000 {cores} 100": FAILURES for cores in (2, 1, 3)},
+    # Qubits that change cores: the answers must stay the same.
+    f"wstream {WINDOWS} 2 100 move": sum(QUBITS[:2]),
+    f"wstream {WINDOWS} 3 100 move": sum(QUBITS[:3]),
     # Cores, and logical qubits for each. In an order that makes cores 2 and 3
     # sit out a run between two that they are in.
     **{f"wstream {WINDOWS} {shape} 100": sum(QUBITS[:n])
@@ -130,6 +133,12 @@ def main():
         if cmd.startswith("wstream"):
             shots, (cores, _, each) = int(cmd.split()[1]), cmd.split()[6].partition("x")
             windows = 5 * shots * int(cores) * int(each or 1)  # 30 rounds: 5 windows
+            if cmd.endswith("move"):  # a shot's first window is left out
+                kinds = re.findall(r"^  (?:stay|mov)ed .*\((\d+) windows\)", outputs[cmd], re.M)
+                if len(kinds) != 2 or sum(map(int, kinds)) != windows * 4 // 5:
+                    print(f"smoke: FAIL: {cmd!r}: timed {kinds} windows")
+                    ok = False
+                continue
             for label in ("latency", "ontime", "decode"):
                 if f"\n{label}: {windows} samples" not in outputs[cmd].replace("\r", ""):
                     print(f"smoke: FAIL: {cmd!r}: not {windows} {label} samples")

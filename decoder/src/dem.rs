@@ -20,9 +20,9 @@ use crate::sim::{warmup_seed, Scratch, MAX_QUBITS, MAX_VERTICES};
 use crate::{decode, defects, flip, words, DecodingGraph};
 use core::fmt;
 
-/// Most error mechanisms a DEM may have. A d = 13, 13-round circuit-level
-/// surface code memory has on the order of 10^4.
-pub const MAX_MECHANISMS: usize = 65536;
+/// Most error mechanisms a DEM may have. A d = 11, 43-round circuit-level
+/// surface code memory has 116,634.
+pub const MAX_MECHANISMS: usize = 131072;
 /// Most edge references across all mechanisms (each mechanism flips one or
 /// more edges; decomposed hyperedges flip two or three).
 pub const MAX_MECHANISM_EDGES: usize = 2 * MAX_MECHANISMS;

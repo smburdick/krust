@@ -35,7 +35,7 @@ pub(super) static L2_TABLE: PageTable = PageTable::new();
 /// 4 KB pages (for W^X and the guard page) cover the first
 /// KERNEL_L3_TABLES * 2 MB of RAM, which must hold the kernel image and its
 /// stacks; RAM above that is mapped in 2 MB blocks.
-pub(super) const KERNEL_L3_TABLES: usize = 16; // 32 MB
+pub(super) const KERNEL_L3_TABLES: usize = 32; // 64 MB
 const _: () = assert!(KERNEL_L3_TABLES as u64 * L2_BLOCK_SIZE <= RAM_SIZE);
 pub(super) static L3_TABLES: [PageTable; KERNEL_L3_TABLES] =
     [const { PageTable::new() }; KERNEL_L3_TABLES];

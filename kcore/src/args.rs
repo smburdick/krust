@@ -106,6 +106,8 @@ pub struct WindowArgs {
     pub warmup: u64,
     /// Count cache misses and the like.
     pub count: bool,
+    /// Measure what it costs to move a qubit to another core.
+    pub moves: bool,
 }
 
 /// `<n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]`,
@@ -130,10 +132,14 @@ pub fn wstream_args<'a>(
         && buffer <= 1024
         && (1..=max_cores).contains(&cores)
         && (1..=MAX_PER_CORE).contains(&per_core);
-    let (warmup, count) = match [tokens.next(), tokens.next(), tokens.next()] {
-        [None, ..] => (DEFAULT_WARMUP, false),
-        [Some(w), None, _] => (w.parse().ok()?, false),
-        [Some(w), Some("count"), None] => (w.parse().ok()?, true),
+    let (warmup, count, moves) = match [tokens.next(), tokens.next(), tokens.next()] {
+        [None, ..] => (DEFAULT_WARMUP, false, false),
+        [Some(w), None, _] => (w.parse().ok()?, false, false),
+        [Some(w), Some("count"), None] => (w.parse().ok()?, true, false),
+        // from one core to another, with a qubit for each
+        [Some(w), Some("move"), None] if cores > 1 && per_core == 1 => {
+            (w.parse().ok()?, false, true)
+        }
         _ => return None,
     };
     (ok && warmup <= u32::MAX as u64).then_some(WindowArgs {
@@ -146,6 +152,7 @@ pub fn wstream_args<'a>(
         per_core,
         warmup,
         count,
+        moves,
     })
 }
 
@@ -257,6 +264,7 @@ mod tests {
             per_core: 1,
             warmup: DEFAULT_WARMUP,
             count: false,
+            moves: false,
         };
         assert_eq!(wstream("1000 7 2000 5 3 2"), Some(args));
         assert_eq!(wstream("1000 7 2000 5 3 2x1"), Some(args));
@@ -284,6 +292,14 @@ mod tests {
             })
         );
         assert_eq!(
+            wstream("1000 7 2000 5 3 2 10 move"),
+            Some(WindowArgs {
+                warmup: 10,
+                moves: true,
+                ..args
+            })
+        );
+        assert_eq!(
             wstream("1000 7 2000 5 3 2 0"),
             Some(WindowArgs { warmup: 0, ..args })
         );
@@ -305,6 +321,9 @@ mod tests {
             "1000 7 2000 5 3 2 count", // which warm-up?
             "1000 7 2000 5 3 2 4294967296",
             "1000 7 2000 5 3 2 0 count 0", // one too many
+            "1000 7 2000 5 3 2 0 move 0",
+            "1000 7 2000 5 3 1 0 move",   // no other core to move to
+            "1000 7 2000 5 3 2x2 0 move", // one qubit a core
         ] {
             assert_eq!(wstream(bad), None, "{bad:?}");
         }
