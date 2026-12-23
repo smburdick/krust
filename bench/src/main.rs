@@ -638,6 +638,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                     let counters = counters.ok().flatten();
                     let mut scratch = boxed_scratch();
                     let mut latency = Box::new(Histogram::new());
+                    let mut on_time = Box::new(Histogram::new());
                     let mut decode_time = Box::new(Histogram::new());
                     ready.wait();
                     let before = sys::current_cpu();
@@ -648,6 +649,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                         clock,
                         &mut scratch,
                         &mut latency,
+                        &mut on_time,
                         &mut decode_time,
                         clock::now,
                         std::hint::spin_loop,
@@ -664,7 +666,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                         notes.push(format!("counting events FAILED ({e})"));
                     }
                     let cpus = (before, sys::current_cpu());
-                    (tally, latency, decode_time, cpus, notes)
+                    (tally, latency, on_time, decode_time, cpus, notes)
                 })
             })
             .collect();
@@ -691,10 +693,12 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         // -- results, as krust prints them --------------------------------
         let mut tally = rounds::Tally::default();
         let mut latency = Box::new(Histogram::new());
+        let mut on_time = Box::new(Histogram::new());
         let mut decode_time = Box::new(Histogram::new());
-        for (t, l, d, ..) in &results {
+        for (t, l, o, d, ..) in &results {
             tally.add(*t);
             latency.merge(l);
+            on_time.merge(o);
             decode_time.merge(d);
         }
         let path = std::path::Path::new(o.dem.as_deref().unwrap_or(""));
@@ -714,6 +718,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             punctuality,
             tally,
             latency: &latency,
+            on_time: &on_time,
             decode_time: &decode_time,
             freq,
         }
@@ -724,7 +729,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         // -- where everything ran, and what the OS did meanwhile ----------
         let cpu = |c: Option<usize>| c.map_or("?".to_string(), |c| c.to_string());
         println!("bench: producer on CPU {}", cpu(producer_cpu));
-        for (w, (_, _, _, (a, b), notes)) in results.iter().enumerate() {
+        for (w, (_, _, _, _, (a, b), notes)) in results.iter().enumerate() {
             println!(
                 "bench: decoder {} on CPU {} (start) / {} (end)",
                 w + 1,
@@ -741,6 +746,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         if o.dump {
             let mut text = String::new();
             latency.dump(&mut text, "latency", freq).unwrap();
+            on_time.dump(&mut text, "ontime", freq).unwrap();
             decode_time.dump(&mut text, "decode", freq).unwrap();
             print!("{text}");
         }

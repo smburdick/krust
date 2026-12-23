@@ -71,7 +71,7 @@ impl Shell {
                     "\t\t(sliding windows of the built-in DEM: a round every period_ns, one logical qubit per decoder core; count: cache misses and the like)"
                 );
                 println!("\treboot (restart the machine; on the Pi, back into Linux)");
-                println!("\thist [latency|decoded] (last run's decode times, or stream latencies, as CSV)");
+                println!("\thist [latency|ontime|decoded] (last run's decode times, or stream latencies, as CSV)");
                 println!();
             }
             "ticks" => {
@@ -342,13 +342,15 @@ impl Shell {
                 // The last run's full histogram, one CSV line per non-empty
                 // bucket, for plotting: decode times (decode, decode1,
                 // stream), or with `latency`, a stream run's
-                // due-to-correction times.
+                // due-to-correction times. `ontime`, after wstream: the same,
+                // had every round been sent when it was due.
                 let (h, label) = match tokens.next() {
                     None => (&stats::DECODE, "decode"),
                     Some("latency") => (&stats::LATENCY, "latency"),
+                    Some("ontime") => (&stats::ONTIME, "ontime"),
                     Some("decoded") => (&stats::DECODED, "decoded"),
                     Some(_) => {
-                        println!("usage: hist [latency|decoded]");
+                        println!("usage: hist [latency|ontime|decoded]");
                         self.escape();
                         return;
                     }
@@ -684,11 +686,12 @@ fn run_wstream(a: WindowArgs) {
         return;
     }
 
-    // Left there for `hist latency` and `hist`.
+    // Left there for `hist latency`, `hist ontime` and `hist`.
     let mut latency = stats::LATENCY.lock();
+    let mut on_time = stats::ONTIME.lock();
     let mut decode_time = stats::DECODE.lock();
     stats::DECODED.lock().reset(); // an earlier run's
-    let tally = qec::collect_windows(a.cores, &mut latency, &mut decode_time);
+    let tally = qec::collect_windows(a.cores, &mut latency, &mut on_time, &mut decode_time);
     stats::print_with(|w| {
         Report {
             name: qec::DEM_NAME,
@@ -705,6 +708,7 @@ fn run_wstream(a: WindowArgs) {
             punctuality,
             tally,
             latency: &latency,
+            on_time: &on_time,
             decode_time: &decode_time,
             freq,
         }

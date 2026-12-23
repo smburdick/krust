@@ -80,6 +80,13 @@ the latency is from a window's last round being due until its correction is
 committed. By hand, krust needs the file when it's built:
 `KRUST_DEM=d5r50.dem make pi4`.
 
+Each window is timed twice. `latency` is what happened. `ontime` is what it would
+have been had every round been sent when it was due: the program that sends the
+rounds stands in for hardware, and Linux can hold it up, which wouldn't happen to
+the real thing. So a slow window that `latency` has and `ontime` hasn't was not
+the decoder's doing. `summary` and `compare.py` show the second with `--metric
+ontime`; logs from before December 23, 2026 don't have it.
+
 The times say how long a window takes. To see why, count what the processor did:
 
 ```sh

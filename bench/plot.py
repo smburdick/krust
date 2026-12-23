@@ -16,10 +16,13 @@ have more than one histogram each. --metric says which to plot:
 
     decode   the decode alone (the default, and all that other runs have)
     decoded  from when a shot was due until its own decode finished
+    ontime   the latency had every round been sent when it was due (windows only)
     latency  from when it was due until its correction was available in order
 
 In sliding-window runs, each sample is a window, not a shot, and latency counts
-from when the window's last round was due. They have no `decoded`.
+from when the window's last round was due. They have no `decoded`. What sends
+the rounds is a program, which an operating system can hold up; no real hardware
+would be. `ontime` takes that out and leaves the decoder's side.
 
     python3 bench/plot.py --metric latency krust.txt "fair server off=iso2.txt" \\
         -o latency.png
@@ -96,6 +99,7 @@ METRICS = {  # histogram label -> how the figure names it
     "decode": "decode time",
     "decoded": "time until decoded",
     "latency": "latency",
+    "ontime": "latency with every round on time",
 }
 
 HEADER = re.compile(r"(\w[\w ]*?) d=(\d+) p=(\d+) ppm n=(\d+) seed=(\d+)(?: warmup=(\d+))?")

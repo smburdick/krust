@@ -95,7 +95,7 @@ def window_log(name, n, seed, period, slow, last, count=False):
             f"wstream: one round every {period} ns (54 ticks), core 0 -> 2 decoder cores, "
             "a logical qubit each\n"
             f"logical failures: {40 + seed} (2 ppm)\n")
-    for label in ("latency", "decode"):
+    for label in ("latency", "ontime", "decode"):
         text += (f"{label}: {20 * n} samples, 0 >= 1024 ticks\n"
                  f"  p50          30 ticks  555 ns\n  p99.99       30 ticks  555 ns\n"
                  f"  max    {slow:>7} ticks  {slow * 1000 // 54} ns\n")
@@ -196,7 +196,7 @@ if sys.argv[1] == "--dem":
     n, seed = int(n), int(seed)
     print("bench: config: cpu=1 mlock fifo")
     print(window_log(os.path.basename(dem), n, seed, period, 600, "", "--count" in sys.argv), end="")
-    print(hist_log("latency", 20 * n, 600) + hist_log("decode", 20 * n, 600), end="")
+    print("".join(hist_log(h, 20 * n, 600) for h in ("latency", "ontime", "decode")), end="")
     sys.exit(0 if os.path.exists(dem) else 1)
 _, _, _, n, seed, _, period = sys.argv[1:8]
 n, seed = int(n), int(seed)
@@ -334,6 +334,7 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
             for s in ("krust", "tuned", "quiet", "bare") for t in (1000, 2000)))
         self.assertIn("wstream 5000 1 1000 5 5 2 1000", self.krust.commands)
         self.assertNotIn("hist decoded", self.krust.commands)  # windows have none
+        self.assertIn("hist ontime", self.krust.commands)  # only windows have this
         self.assertIn(f"--dem {self.fake}/home/small.dem 5000 1 --window 5 5 --stream 1000 "
                       "--decoders 2 --warmup 1000 --dump --cpu 1 --fifo --mlock\n",
                       self.read("bench-args"))

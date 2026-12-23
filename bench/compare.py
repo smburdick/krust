@@ -19,7 +19,7 @@ histogram, and are a line each in the tail and a dot each in the overview: how
 far apart they lie is how much a difference between two systems must exceed to
 mean anything.
 
---metric decode or decoded plots those instead (see bench/plot.py). A percentile
+--metric ontime, decode or decoded plots those instead (see bench/plot.py). A percentile
 is left out where fewer than 10 samples are slower: that would be chance.
 
 Needs matplotlib and numpy (pip3 install matplotlib numpy).
@@ -79,7 +79,9 @@ def describe(run, systems, metric):
         what = (f"{run['code']}, windows of {run['window'][0]} + {run['window'][1]} rounds, "
                 f"{k} logical qubit{'s' if k > 1 else ''}")
         means = {"latency": "from when a window's last round is due until its correction is "
-                            "committed", "decode": "of decoding a window"}
+                            "committed", "decode": "of decoding a window",
+                 "ontime": "from when a window's last round is due until its correction would "
+                           "be committed, had every round been sent when it was due"}
     else:
         what = (f"{run['code']}, d = {run['d']}, p = {run['p'] / 1e4:g}%, "
                 f"{k} decoder core{'s' if k > 1 else ''}")

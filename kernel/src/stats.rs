@@ -62,5 +62,8 @@ pub static DECODE: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // syndrome was due to its correction being available in order. For `wstream`,
 // from when a window's last round was due to its correction being committed.
 pub static LATENCY: SpinLock<Histogram> = SpinLock::new(Histogram::new());
+// `wstream`: LATENCY as it would have been had every round been sent when it was
+// due.
+pub static ONTIME: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // `mstream`: from when a syndrome was due to its own decode finishing.
 pub static DECODED: SpinLock<Histogram> = SpinLock::new(Histogram::new());

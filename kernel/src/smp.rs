@@ -11,10 +11,12 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // PSCI function IDs (Arm DEN 0022). The 0xC4... IDs are the 64-bit
 // (SMC64/HVC64) calling convention; 0x84... are 32-bit and take no
-// 64-bit arguments.
+// 64-bit arguments. The Pi 4 has no PSCI: see reboot.rs.
+#[cfg(feature = "qemu")]
 pub const PSCI_VERSION: u32 = 0x8400_0000;
+#[cfg(feature = "qemu")]
 pub const PSCI_CPU_ON: u32 = 0xC400_0003;
-#[cfg(feature = "qemu")] // the Pi 4 has no PSCI: see reboot.rs
+#[cfg(feature = "qemu")]
 pub const PSCI_SYSTEM_RESET: u32 = 0x8400_0009;
 
 /// Cores krust brings up at most: core 0 (the shell), core 1 (jobs:
@@ -50,6 +52,7 @@ static SCTLR: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 ///   w0 = function ID, x1..x3 = arguments, x0 = return value.
 /// Negative return values are errors (e.g. -2 invalid parameters,
 /// -4 already on, -9 invalid address).
+#[cfg(feature = "qemu")]
 pub fn psci_call(fid: u32, a1: u64, a2: u64, a3: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -72,6 +75,7 @@ pub fn psci_call(fid: u32, a1: u64, a2: u64, a3: u64) -> i64 {
 }
 
 /// PSCI version: major in bits 31:16, minor in bits 15:0.
+#[cfg(feature = "qemu")]
 pub fn psci_version() -> (u32, u32) {
     let v = psci_call(PSCI_VERSION, 0, 0, 0) as u32;
     (v >> 16, v & 0xFFFF)

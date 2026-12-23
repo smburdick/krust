@@ -46,6 +46,15 @@
 //! (a slow window delays the next); if it's most of them, the decoder can't keep
 //! up, and the latencies say more about the length of a batch than about it.
 //!
+//! # When the hardware is late
+//!
+//! Here the hardware is a program on a core, and an operating system can stop
+//! it like any other. The rounds then go out late and in a burst, which no real
+//! hardware would do, and every window they touch looks slow through no fault
+//! of its decoder. So each window is recorded twice: its latency as it was, and
+//! as it would have been had every round been sent when it was due (`OnTime`).
+//! Where the two agree, the hardware's side didn't matter.
+//!
 //! # Checking
 //!
 //! Qubit 0 gets the shots `window::run` would draw for the same seed, so with
@@ -54,7 +63,7 @@
 
 use core::fmt;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::counters::Counts;
 use crate::dem::Dem;
@@ -69,6 +78,10 @@ pub const MAX_FEEDS: usize = 8;
 
 /// Room for a batch's syndromes, in 64-bit words per qubit (256 KB).
 const FEED_WORDS: usize = 32768;
+
+/// Rounds whose lateness is remembered: far more than can go by between a round
+/// being sent and a decoder that was waiting for it looking it up.
+const LATE_ROUNDS: usize = 1024;
 
 /// The rounds of one logical qubit, on their way from the producer to its
 /// decoder core. About half a megabyte, all zero bytes to begin with.
@@ -182,6 +195,9 @@ struct Alone(AtomicU64);
 pub struct Clock {
     /// Rounds of the batch published so far. All qubits get theirs together.
     ready: Alone,
+    /// How long after it was due each round was sent, in ticks: round `i` of the
+    /// batch at `i % LATE_ROUNDS`. Written before `ready` says the round is out.
+    late: [AtomicU32; LATE_ROUNDS],
     /// Batches started since `prepare`. The fields below describe the latest,
     /// and are written before this is.
     batch: Alone,
@@ -203,6 +219,7 @@ impl Clock {
     pub const fn new() -> Self {
         Self {
             ready: Alone(AtomicU64::new(0)),
+            late: [const { AtomicU32::new(0) }; LATE_ROUNDS],
             batch: Alone(AtomicU64::new(0)),
             start: AtomicU64::new(0),
             period: AtomicU64::new(0),
@@ -326,6 +343,8 @@ pub fn produce<F: FnMut() -> u64>(
                 for feed in feeds {
                     feed.publish(s, n_words, windows.round(r));
                 }
+                clock.late[i % LATE_ROUNDS]
+                    .store((t - due).min(u32::MAX as u64) as u32, Ordering::Relaxed);
                 clock.ready.0.store(i as u64 + 1, Ordering::Release);
                 if timed {
                     result.max_late = result.max_late.max(t - due);
@@ -341,6 +360,43 @@ pub fn produce<F: FnMut() -> u64>(
     }
     clock.stop.store(true, Ordering::Release);
     result
+}
+
+/// Works out what each window's latency would have been had every round been
+/// sent exactly when it was due.
+///
+/// It replays the decoder's queue on a second timeline. A window's *own time*
+/// runs from when the decoder could start on it (its last round was sent, and
+/// the window before was done) to when it was done. That includes the hand-off
+/// between cores and any interruption of the decoder. The second timeline has
+/// the same own times, but each window's last round comes when it's due:
+///
+/// ```text
+///   due   sent                 done          own = done - sent
+///    |-----|--------------------|
+///    |--------------------|                  would be done = due + own
+/// ```
+///
+/// Taking the delay off each window's latency would not be enough: when the
+/// hardware catches up, it sends many rounds at once, and the windows after the
+/// first also wait for each other.
+#[derive(Clone, Copy, Debug, Default)]
+struct OnTime {
+    /// When the window before was done, and when it would have been.
+    done: u64,
+    would_be: u64,
+}
+
+impl OnTime {
+    /// The next window's latency on the second timeline. Its last round was due
+    /// at `due` and sent `late` ticks after that, and it was done at `done`.
+    /// Never more than its real latency, `done - due`.
+    fn latency(&mut self, due: u64, late: u64, done: u64) -> u64 {
+        let own = done - self.done.max(due + late).min(done);
+        self.would_be = self.would_be.max(due) + own;
+        self.done = done;
+        self.would_be - due
+    }
 }
 
 /// What a decoder core counted. Warm-up shots are left out.
@@ -371,6 +427,8 @@ impl Tally {
 ///
 /// * in `latency`, the time from its last round being due to its correction
 ///   being committed;
+/// * in `on_time`, what that would have been had the rounds been sent when they
+///   were due (see `OnTime`);
 /// * in `decode_time`, the part of that spent on `decode_window`, counted from
 ///   when the core noticed that the round was there.
 ///
@@ -385,6 +443,7 @@ pub fn decode_feed<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
     clock: &Clock,
     scratch: &mut Scratch,
     latency: &mut Histogram,
+    on_time: &mut Histogram,
     decode_time: &mut Histogram,
     mut now: F,
     mut idle: I,
@@ -417,6 +476,7 @@ pub fn decode_feed<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
         let shots = clock.shots.load(Ordering::Relaxed) as usize;
         let timed = clock.timed.load(Ordering::Relaxed);
         let before = if timed { count() } else { Counts::ZERO };
+        let mut punctual = OnTime::default();
 
         for s in 0..shots {
             syndrome.fill(0);
@@ -440,8 +500,18 @@ pub fn decode_feed<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
                 taken = w.end();
                 parity ^= decode_window(&w, dem, ws, syndrome, dl, correction);
                 let t1 = now();
+                // Only looked up if the decoder had to wait for the round. If
+                // not, the round was there before the last window was done, and
+                // when exactly doesn't matter.
+                let late = if waited {
+                    0
+                } else {
+                    clock.late[last as usize % LATE_ROUNDS].load(Ordering::Relaxed)
+                };
+                let would_be = punctual.latency(due, late as u64, t1);
                 if timed {
                     latency.record(t1 - due);
+                    on_time.record(would_be);
                     decode_time.record(t1 - t0);
                     tally.windows += 1;
                     tally.waited += waited as u64;
@@ -478,6 +548,7 @@ pub struct Report<'a> {
     pub punctuality: Punctuality,
     pub tally: Tally,
     pub latency: &'a Histogram,
+    pub on_time: &'a Histogram,
     pub decode_time: &'a Histogram,
     /// Counter ticks per second.
     pub freq: u64,
@@ -517,6 +588,7 @@ impl Report<'_> {
             t.fails * 1_000_000 / shots.max(1)
         )?;
         self.latency.report(w, "latency", self.freq)?;
+        self.on_time.report(w, "ontime", self.freq)?;
         self.decode_time.report(w, "decode", self.freq)?;
         writeln!(
             w,
@@ -532,6 +604,10 @@ impl Report<'_> {
         writeln!(
             w,
             "latency: from a window's last round being due until its correction is committed;"
+        )?;
+        writeln!(
+            w,
+            "ontime: the same, had every round been sent when it was due;"
         )?;
         writeln!(w, "decode: the decoding alone")?;
         t.counts.report(w, t.windows)
@@ -608,6 +684,25 @@ mod tests {
         warmup: u64,
         period: u64,
     ) -> (Vec<Tally>, Histogram, Histogram) {
+        let (tallies, lat, on_time, dec) = stream_both(dem, ws, k, n, seed, warmup, period);
+        // Each window counted on both timelines, and never slower on the one
+        // where the rounds are never late.
+        assert_eq!(on_time.count(), lat.count());
+        assert!(on_time.max() <= lat.max());
+        assert!(on_time.percentile(50_000) <= lat.percentile(50_000));
+        (tallies, lat, dec)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn stream_both(
+        dem: &Dem,
+        ws: &Windows,
+        k: usize,
+        n: u64,
+        seed: u64,
+        warmup: u64,
+        period: u64,
+    ) -> (Vec<Tally>, Histogram, Histogram, Histogram) {
         let feeds: Vec<Feed> = (0..k).map(|_| Feed::new()).collect();
         let clock = Clock::new();
         clock.prepare();
@@ -621,6 +716,7 @@ mod tests {
                     scope.spawn(move || {
                         let mut s = Scratch::boxed();
                         let (mut lat, mut dec) = (Histogram::new(), Histogram::new());
+                        let mut on_time = Histogram::new();
                         let mut readings = 0; // a counter that counts its readings
                         let tally = decode_feed(
                             dem,
@@ -629,6 +725,7 @@ mod tests {
                             clock,
                             &mut s,
                             &mut lat,
+                            &mut on_time,
                             &mut dec,
                             now,
                             std::thread::yield_now,
@@ -637,7 +734,7 @@ mod tests {
                                 Counts([readings; 7])
                             },
                         );
-                        (tally, lat, dec)
+                        (tally, lat, on_time, dec)
                     })
                 })
                 .collect();
@@ -646,14 +743,16 @@ mod tests {
                 dem, ws, &feeds, &clock, n, seed, warmup, period, &mut s, now,
             );
             let (mut lat, mut dec) = (Histogram::new(), Histogram::new());
+            let mut on_time = Histogram::new();
             let mut tallies = Vec::new();
             for d in decoders {
-                let (t, l, h) = d.join().unwrap();
+                let (t, l, o, h) = d.join().unwrap();
                 tallies.push(t);
                 lat.merge(&l);
+                on_time.merge(&o);
                 dec.merge(&h);
             }
-            (tallies, lat, dec)
+            (tallies, lat, on_time, dec)
         })
     }
 
@@ -711,6 +810,52 @@ mod tests {
     }
 
     #[test]
+    fn on_time_by_hand() {
+        let mut o = OnTime::default();
+        // Rounds are due at 100, 200, 300, 400; decoding takes 30.
+        assert_eq!(o.latency(100, 0, 130), 30);
+        // The next is sent 250 late, at 450, together with the one after it and
+        // the one after that. All three are slow, and none of it is the
+        // decoder's fault.
+        assert_eq!(o.latency(200, 250, 480), 30);
+        assert_eq!(o.latency(300, 0, 510), 30); // didn't wait for its round
+        assert_eq!(o.latency(400, 0, 540), 30);
+        // On time again, but the decoder is held up for 70: that stays in.
+        assert_eq!(o.latency(600, 0, 700), 100);
+        // So does the wait that this causes for the next window.
+        assert_eq!(o.latency(650, 0, 730), 80);
+    }
+
+    /// Against a simulation: a queue whose rounds are sometimes sent late, and
+    /// the same queue with every round on time. From what the decoder sees of
+    /// the first, `OnTime` must get every latency of the second.
+    #[test]
+    fn on_time_matches_a_simulated_queue() {
+        let mut rng = XorShift64::new(1);
+        let mut held_up = 0;
+        for period in [40, 100, 1000] {
+            let mut o = OnTime::default();
+            let (mut stalled_until, mut done, mut punctual_done) = (0, 0, 0);
+            for k in 1..20_000u64 {
+                let due = k * period;
+                if rng.next_u64().is_multiple_of(50) {
+                    stalled_until = due + rng.next_u64() % (20 * period);
+                }
+                let sent = due.max(stalled_until);
+                let own = 10 + rng.next_u64() % 50;
+                let waited = sent <= done;
+                done = done.max(sent) + own;
+                punctual_done = punctual_done.max(due) + own;
+                let late = if waited { 0 } else { sent - due };
+                assert_eq!(o.latency(due, late, done), punctual_done - due);
+                assert!(punctual_done <= done);
+                held_up += (punctual_done < done) as u64;
+            }
+        }
+        assert!(held_up > 1000, "the stalls must have mattered");
+    }
+
+    #[test]
     fn report_format() {
         let dem = repetition(3, 11, 0.01);
         let ws = windows(&dem, 3, 3);
@@ -740,6 +885,7 @@ mod tests {
                 counts: Counts([90; 7]),
             },
             latency: &h,
+            on_time: &h,
             decode_time: &h,
             freq: 54_000_000,
         }
@@ -757,6 +903,7 @@ mod tests {
             ]
         );
         assert!(s.contains("producer: 1 rounds more than a period late (latest 2000 ns)\n"));
+        assert!(s.contains("\nontime: 1 samples"));
         assert!(s.contains("waited: 4 of 60 windows"));
         assert!(s.contains("counted per window, waiting included:\n  cycles "));
         assert!(s.ends_with("  L1 instruction cache misses         1.50\n"));

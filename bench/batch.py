@@ -391,7 +391,7 @@ def save(a, system, period, boot, command, text, extra=()):
         runs = plot.parse(path + ".part")
     except SystemExit as e:  # how plot.py reports a damaged log
         raise Failed(str(e)) from e
-    expected = {"latency", "decode"} if a.dem else set(plot.METRICS)
+    expected = set(histograms(a))
     if len(runs) != 1 or set(runs[0]["hists"]) != expected:
         raise Failed(f"{path}.part doesn't hold one complete run")
     r = runs[0]
@@ -412,6 +412,11 @@ def save(a, system, period, boot, command, text, extra=()):
         + (f", {r['waited']:.1%} of windows waited" if a.dem else ""))
 
 
+def histograms(a):
+    """What a run records: windows, or whole shots."""
+    return ("latency", "ontime", "decode") if a.dem else ("latency", "decoded", "decode")
+
+
 def krust_config(a):
     return KRUST_CONFIG + "".join(line + "\n" for line in a.krust_config)
 
@@ -427,7 +432,7 @@ def run_krust(a, pi, boot, periods):
         for period in periods:
             command = krust_command(a, period, boot)
             text = console.run(command, 3 * seconds_for(a, period) + 120)
-            for hist in ("latency", "decode") if a.dem else plot.METRICS:
+            for hist in histograms(a):
                 text += console.run("hist" + ("" if hist == "decode" else " " + hist), 60)
             save(a, "krust", period, boot, command, text,
                  [f"kernel: {banner[0] if banner else 'unknown'}",
@@ -666,7 +671,7 @@ def summary(a):
     for path in glob.glob(os.path.join(a.dir, "*-boot*.txt")):
         with open(path) as f:
             system = re.search(r"^# system: (\S+)", f.read(), re.M)
-        for r in plot.parse(path):
+        for r in plot.select(plot.parse(path), a.metric):
             what = (f"{r['code']}, windows of {r['window'][0]} + {r['window'][1]} rounds, "
                     f"{r['decoders']} logical qubit{'s' if r['decoders'] > 1 else ''}"
                     if r["window"] else
