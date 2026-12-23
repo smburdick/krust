@@ -20,16 +20,19 @@ pub static GLOBAL_TICK_CTR: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) {
     let ec = (frame.esr >> 26) & 0x3f;
+    if ec == 0x25 && handle_fault(frame.esr) {
+        frame.elr += 4; // `peek` or `poke` was expecting it
+        return;
+    }
+    // Safety: the kernel stops here. The fault may have come from the middle of
+    // a print, which would never give the lock back.
+    unsafe { UART_LOCK.break_open() };
     match ec {
         0x0 => {
             println!("Invalid instruction.");
         }
         0x25 => {
             // faulty address
-            if handle_fault(frame.esr) {
-                frame.elr += 4;
-                return;
-            }
             let far_el1: u64 = read_sysreg!("FAR_EL1");
             let guard = crate::layout::layout().guard;
             if guard.contains(far_el1 as usize) {
@@ -45,7 +48,10 @@ pub extern "C" fn exception_handler(frame: &mut ExceptionFrame) {
             );
         }
         _ => {
-            println!("Unexpected exception EC={:#x} ESR={:#x}", ec, frame.esr);
+            println!(
+                "Unexpected exception EC={:#x} ESR={:#x} ELR={:#010x}",
+                ec, frame.esr, frame.elr
+            );
         }
     }
     unsafe {

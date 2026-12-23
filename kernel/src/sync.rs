@@ -71,6 +71,16 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// Take the lock away from whoever holds it.
+    ///
+    /// # Safety
+    /// Only when the kernel is about to stop for good. If this core holds the
+    /// lock, waiting for it would be for ever; if another does, both now have
+    /// the data.
+    pub unsafe fn break_open(&self) {
+        self.release();
+    }
+
     // Release pairs with the next holder's Acquire: everything written while
     // holding the lock is visible to whoever takes it next.
     fn release(&self) {

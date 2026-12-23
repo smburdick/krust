@@ -112,6 +112,9 @@ fn panic(info: &PanicInfo) -> ! {
     // mask interrupts
     unsafe {
         asm!("msr DAIFSet, #0xf");
+        // The panic may have come from the middle of a print: without this, the
+        // message below would wait for that print to finish.
+        UART_LOCK.break_open();
     }
     println!("{}", info);
     loop {
