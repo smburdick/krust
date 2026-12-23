@@ -272,6 +272,23 @@ def draw_overview(periods, metric, out):
     return fig
 
 
+def pyplot():
+    """matplotlib, set up for these figures."""
+    try:
+        import matplotlib
+    except ImportError:
+        sys.exit("this needs matplotlib and numpy: pip3 install matplotlib numpy")
+    matplotlib.use("Agg")
+    matplotlib.rcParams.update({
+        "font.size": 8, "axes.titlesize": 9, "axes.labelsize": 8, "axes.linewidth": 0.7,
+        "axes.edgecolor": "#999999", "axes.labelcolor": INK, "axes.titlecolor": INK,
+        "text.color": INK, "xtick.color": GREY, "ytick.color": GREY, "xtick.labelcolor": INK,
+        "ytick.labelcolor": INK, "axes.spines.top": False, "axes.spines.right": False,
+        "savefig.dpi": 300, "savefig.facecolor": "white", "pdf.fonttype": 42})
+    import matplotlib.pyplot
+    return matplotlib.pyplot
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("dir", help="a results directory of bench/batch.py")
@@ -285,18 +302,7 @@ def main():
         ap.error(f"{sorted(bad)[0]} is not one of {', '.join(STYLE)}")
     periods = load(a.dir, a.metric, a.systems)
 
-    try:
-        import matplotlib
-    except ImportError:
-        sys.exit("this needs matplotlib and numpy: pip3 install matplotlib numpy")
-    matplotlib.use("Agg")
-    matplotlib.rcParams.update({
-        "font.size": 8, "axes.titlesize": 9, "axes.labelsize": 8, "axes.linewidth": 0.7,
-        "axes.edgecolor": "#999999", "axes.labelcolor": INK, "axes.titlecolor": INK,
-        "text.color": INK, "xtick.color": GREY, "ytick.color": GREY, "xtick.labelcolor": INK,
-        "ytick.labelcolor": INK, "axes.spines.top": False, "axes.spines.right": False,
-        "savefig.dpi": 300, "savefig.facecolor": "white", "pdf.fonttype": 42})
-
+    pyplot()
     out = a.out or a.dir
     os.makedirs(out, exist_ok=True)
     prefix = "" if a.metric == "latency" else a.metric + "-"

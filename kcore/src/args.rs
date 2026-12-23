@@ -76,6 +76,20 @@ pub fn mstream_args<'a>(
         .then_some((code, d, p, n, seed, period_ns, cores, warmup))
 }
 
+/// `<seconds> [threshold_ns]`: how long to watch for gaps, up to a day, and the
+/// shortest that counts.
+pub fn noise_args<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> Option<(u64, u64)> {
+    let seconds = number(tokens)?;
+    let threshold_ns = match tokens.next() {
+        Some(t) => t.parse().ok()?,
+        None => 500,
+    };
+    let ok = (1..=86_400).contains(&seconds)
+        && (1..=1_000_000_000).contains(&threshold_ns)
+        && tokens.next().is_none();
+    ok.then_some((seconds, threshold_ns))
+}
+
 /// The arguments of `wstream`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowArgs {
@@ -139,6 +153,16 @@ pub fn wstream_args<'a>(
 mod tests {
     use super::*;
     use Code::*;
+
+    #[test]
+    fn noise_command() {
+        let noise = |s: &str| noise_args(&mut s.split_whitespace());
+        assert_eq!(noise("600"), Some((600, 500)));
+        assert_eq!(noise("86400 1000"), Some((86_400, 1000)));
+        for wrong in ["", "0", "86401", "10 0", "10 x", "10 1000 1", "-1", "1.5"] {
+            assert_eq!(noise(wrong), None, "{wrong:?}");
+        }
+    }
 
     #[test]
     fn hex() {

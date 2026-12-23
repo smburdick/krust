@@ -21,6 +21,7 @@ mod gic;
 mod jobs;
 mod layout;
 mod mmu;
+mod noise;
 mod pmm;
 mod pmu;
 mod probe;

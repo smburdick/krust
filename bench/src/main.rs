@@ -16,6 +16,9 @@
 //! krust's `wstream`: rounds arrive on a clock, and each decoder thread decodes
 //! the windows of its own logical qubits (`decoder::rounds`).
 //!
+//! With `--noise`, it decodes nothing. It runs krust's `noise`: threads that do
+//! nothing but watch for moments when they weren't running (`decoder::noise`).
+//!
 //! As PID 1 (inside the initramfs `run.sh` builds) it also mounts /proc
 //! and powers the machine off when it is done.
 
@@ -24,6 +27,7 @@ mod sys;
 use decoder::counters::Counts;
 use decoder::dem::{self, Dem};
 use decoder::hist::Histogram;
+use decoder::noise::{self, Watch};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed};
 use decoder::sim::{self, Code, Scratch};
@@ -32,6 +36,7 @@ use decoder::window::{self, Windows};
 const USAGE: &str = "\
 usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
        bench --dem FILE <n> <seed> [options]
+       bench --noise SECONDS [options]
   rep: d in 2..=1024   surf: odd d in 3..=31
   p_ppm in 0..=1000000, n >= 1, seed != 0
   --dem FILE  decode shots of a detector error model, a file written by
@@ -55,6 +60,9 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               which `ontime` makes up for
   --qubits Q  with --window and --stream: logical qubits for each decoder
               thread, 1..=4 (default 1)
+  --noise S   krust's noise: --decoders threads, pinned to CPUs N, N+1, ..
+              with --cpu N, watch for S seconds for gaps of 500 ns or more in
+              which they weren't running
   --count     with --window and --stream: count the decoder threads' cache
               misses and the like (Linux on ARM, root)";
 
@@ -75,13 +83,14 @@ struct Opts {
     decoders: usize,
     qubits: usize, // for each decoder
     count: bool,
+    noise: Option<u64>, // seconds
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
-    let mut qubits = 1;
+    let (mut qubits, mut noise) = (1, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -116,6 +125,16 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     return Err(format!("--decoders must be 1..={}", pool::MAX_WORKERS));
                 }
             }
+            "--noise" => {
+                let v = it.next().ok_or("--noise needs a number of seconds")?;
+                let seconds = v
+                    .parse()
+                    .map_err(|_| format!("bad number of seconds: {v}"))?;
+                if !(1..=86_400).contains(&seconds) {
+                    return Err("--noise must be 1..=86400".into());
+                }
+                noise = Some(seconds);
+            }
             "--qubits" => {
                 let v = it.next().ok_or("--qubits needs a number")?;
                 qubits = v.parse().map_err(|_| format!("bad qubit count: {v}"))?;
@@ -141,7 +160,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         return Err("--window needs --dem".into());
     }
     let num = |s: &str| s.parse::<u64>().map_err(|_| format!("not a number: {s}"));
-    let (code, d, p_ppm, n, seed) = if dem.is_some() {
+    let (code, d, p_ppm, n, seed) = if noise.is_some() {
+        if !pos.is_empty() || dem.is_some() || stream.is_some() {
+            return Err("--noise decodes nothing: it takes no experiment as an argument".into());
+        }
+        (Code::Surface, 3, 0, 1, 1)
+    } else if dem.is_some() {
         if stream.is_some() && window.is_none() {
             return Err("--dem with --stream needs --window".into());
         }
@@ -179,6 +203,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         decoders,
         qubits,
         count,
+        noise,
     })
 }
 
@@ -366,6 +391,10 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
     }
     println!("bench: config: {}", config.join(" "));
 
+    if let Some(seconds) = o.noise {
+        run_noise(o, seconds, freq);
+        return;
+    }
     if let Some(period_ns) = o.stream {
         match (dem, windows) {
             (Some(dem), Some(windows)) => run_windows(o, dem, windows, period_ns, freq),
@@ -788,6 +817,64 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
     });
 }
 
+/// `--noise`: `o.decoders` threads, on CPU `o.cpu` and the ones after it, watch for
+/// gaps. This thread sleeps meanwhile, so it isn't in their way.
+fn run_noise(o: &Opts, seconds: u64, freq: u64) {
+    let threshold = freq / 2_000_000; // 500 ns, krust's default
+    let irq_before = sys::interrupts();
+    // All of them start on this thread's CPU, and the first to spin there would
+    // never let the others go to theirs. So they sleep until all have moved.
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(o.decoders));
+    let from = std::sync::Arc::new(std::sync::OnceLock::new());
+    let threads: Vec<_> = (0..o.decoders)
+        .map(|w| {
+            let (cpu, fifo) = (o.cpu.map(|c| c + w), o.fifo);
+            let (ready, from) = (ready.clone(), from.clone());
+            std::thread::spawn(move || {
+                let notes = settle(cpu, fifo);
+                let mut watch = Box::new(Watch::new());
+                ready.wait();
+                // 10 ms for the last of them to wake up
+                let from = *from.get_or_init(|| clock::now() + freq / 100);
+                noise::watch(
+                    from,
+                    from + seconds * freq,
+                    threshold,
+                    &mut watch,
+                    clock::now,
+                    sys::times_preempted,
+                );
+                (cpu.unwrap_or(w), watch, notes) // not pinned: it has no CPU
+            })
+        })
+        .collect();
+    let seen: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let irq_after = sys::interrupts();
+
+    for (cpu, _, notes) in &seen {
+        for n in notes {
+            println!("bench: the watch on CPU {cpu}: {n}");
+        }
+    }
+    if o.cpu.is_none() {
+        println!("bench: not pinned: `core` below is only the number of a thread");
+    }
+    if let (Some(before), Some(after)) = (irq_before, irq_after) {
+        print_interrupt_deltas(&before, &after);
+    }
+    let cores: Vec<(usize, &Watch)> = seen.iter().map(|(cpu, w, _)| (*cpu, &**w)).collect();
+    let mut text = String::new();
+    noise::Report {
+        seconds,
+        threshold,
+        cores: &cores,
+        freq,
+    }
+    .write(&mut text)
+    .expect("formatting to a String");
+    print!("{text}");
+}
+
 fn report(what: &str, r: std::io::Result<()>) {
     match r {
         Ok(()) => println!("bench: {what}: ok"),
@@ -914,6 +1001,22 @@ mod tests {
             "surf 5 20000 1000 0",
         ] {
             assert_eq!(refused(line), "argument out of range", "{line}");
+        }
+    }
+
+    #[test]
+    fn a_watch() {
+        let o = opts("--noise 600 --decoders 3 --cpu 1 --fifo --mlock").unwrap();
+        assert_eq!((o.noise, o.decoders, o.cpu), (Some(600), 3, Some(1)));
+        assert!(refused("--noise").contains(" needs "));
+        assert!(refused("--noise x").starts_with("bad "));
+        assert!(refused("--noise 0").contains("1..=86400"));
+        for line in [
+            "surf 5 20000 1000 7 --noise 9",
+            "--dem x --noise 9",
+            "--stream 9 --noise 9",
+        ] {
+            assert!(refused(line).contains("decodes nothing"), "{line}");
         }
     }
 

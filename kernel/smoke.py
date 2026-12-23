@@ -58,6 +58,7 @@ COMMANDS = {
     # sit out a run between two that they are in.
     **{f"wstream {WINDOWS} {shape} 100": sum(QUBITS[:n])
        for shape, n in (("3", 3), ("1", 1), ("3x2", 6), ("1x4", 4), ("2", 2), ("2x3", 6))},
+    "noise 2 100000": None,
     "reboot": None,  # comes back to the prompt of the next boot
 }
 TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be generous
@@ -133,6 +134,13 @@ def main():
                 if f"\n{label}: {windows} samples" not in outputs[cmd].replace("\r", ""):
                     print(f"smoke: FAIL: {cmd!r}: not {windows} {label} samples")
                     ok = False
+    # The noise is QEMU's here, so what it finds means nothing; that every core
+    # watched does. One that didn't would report no gaps, and hardly any readings.
+    watched = re.findall(r"^core (\d): \d+ gaps, .* a reading every (\d+) ns",
+                         outputs["noise 2 100000"], re.M)
+    if [core for core, _ in watched] != list("0123") or any(int(ns) > 100_000 for _, ns in watched):
+        print(f"smoke: FAIL: `noise` did not watch on every core: {watched}")
+        ok = False
     if ok:
         print(f"smoke: ok, {right} runs with the right number of logical failures")
     return 0 if ok else 1

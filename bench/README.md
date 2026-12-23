@@ -117,6 +117,24 @@ latencies of such a run. On Linux the counts include the kernel's work on those
 cores. By hand: `wstream 100000 1 100 5 5 2 1000 count` on krust, and `--count` on
 the bench.
 
+A core that stops for a millisecond once in an hour won't show in a run of a few
+minutes. To look for that, don't decode at all:
+
+```sh
+python3 bench/batch.py run results/pi4/noise --noise 1200 --boots 3 \
+    --systems krust,tuned,nohz-off,nohz
+python3 bench/noise.py results/pi4/noise
+```
+
+For 20 minutes in each boot, every decoder core reads the clock over and over, and
+notes each time two readings are 500 ns or more apart (`decoder/src/noise.rs`; the
+same code on both, `noise 1200` on krust and `bench --noise 1200` on Linux).
+`noise.py` shows how many such gaps there were an hour and draws them by length. It
+also lists the longest: when they began, whether they hit several cores at the same
+moment, and on Linux whether another task ran meanwhile or the kernel itself did
+something. If a system had none, the table gives the rate that rules out: `< 3/T` an
+hour after T hours. What this can't see is a core that keeps running, but slower.
+
 It drives Linux over SSH and krust over the serial line, starting each through
 `tryboot.txt`, so the Pi's own `config.txt` and `cmdline.txt` stay as they are
 and a power cycle always brings its usual Linux back. If it stops, the same

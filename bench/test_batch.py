@@ -110,6 +110,25 @@ def window_log(name, n, seed, period, slow, last, count=False, cores=2, each=1):
     return text + last
 
 
+def noise_log(seconds, cores, gaps):
+    """A `noise` run. `gaps`: (core, start in ns, ticks, another task ran)."""
+    ns = lambda ticks: ticks * 1000 // 54
+    text = f"noise: {seconds} s, gaps of at least 500 ns (27 ticks)\n"
+    for c in cores:
+        mine = [t for core, _, t, _ in gaps if core == c]
+        text += (f"core {c}: {len(mine)} gaps, longest {ns(max(mine, default=0))} ns, "
+                 f"{ns(sum(mine))} ns in all; a reading every 37 ns, 90 ns not watching\n")
+    text += "longest gaps: core,start_ns,length_ns,switched\n"
+    text += "".join(f"{c},{at},{ns(t)},{s}\n" for c, at, t, s in gaps) + "end gaps\n"
+    for c in cores:
+        mine = sorted(t for core, _, t, _ in gaps if core == c)
+        text += (f"histogram core{c}: {len(mine)} samples, counter 54000000 Hz\n"
+                 "lo_ticks,hi_ticks,count\n"
+                 + "".join(f"{t},{t},{mine.count(t)}\n" for t in sorted(set(mine)))
+                 + "end histogram\n")
+    return text
+
+
 def hist_log(label, n, slow):
     return (f"histogram {label}: {n} samples, counter 54000000 Hz\nlo_ticks,hi_ticks,count\n"
             f"30,30,{n - 1}\n{slow},{slow},1\nend histogram\n")
@@ -122,6 +141,7 @@ class Krust(threading.Thread):
         super().__init__(daemon=True)
         self.fake, self.stop, self.commands, self.hang = fake, False, [], False
         self.dem = "small.dem"  # what this krust was built with
+        self.gaps = []  # what its `noise` finds
         self.fd, far = os.openpty()
         tty.setraw(far)
         self.path = os.ttyname(far)
@@ -164,6 +184,9 @@ class Krust(threading.Thread):
                     self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
                                         "ran with interrupts masked on every core\n",
                                         words[8:] == ["count"], cores, each))
+                elif words[0] == "noise":
+                    self.say(noise_log(int(words[1]), range(4), self.gaps)
+                             + "ran with interrupts masked on every core\n")
                 elif words[0] == "hist":
                     self.say(hist_log((words + ["decode"])[1], self.n, 279))
                 self.say("krust> ")
@@ -195,6 +218,13 @@ class Batch(unittest.TestCase):
 import sys
 sys.path[:0] = [{os.path.dirname(os.path.abspath(__file__))!r}]
 from test_batch import *
+if sys.argv[1] == "--noise":
+    print("bench: config: cpu=1 mlock fifo")
+    cores = [1, 2, 3][:int(open("{self.fake}/watching").read())]
+    print(noise_log(int(sys.argv[2]), cores, [
+        (1, 5_000_000_000, 540, 0), (2, 5_000_002_000, 540, 0), (2, 7_000_000_000, 54, 1),
+        (1, 9_000_000_000, 189_000, 1)]), end="")
+    sys.exit()
 if sys.argv[1] == "--dem":
     _, dem, n, seed, _, _, _, _, period = sys.argv[1:10]
     n, seed = int(n), int(seed)
@@ -478,6 +508,83 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertIn("| Event | krust | tuned |\n| --- | --- | --- |\n"
                       "| cycles | 281.00 | 602.00 |\n| L2 cache misses | 3.07 | 3.07 |\n", out)
 
+    def test_noise(self):
+        self.write("watching", "3")
+        args = ("--noise", "1200", "--systems", "krust,stock,nohz-off")
+        for path in ("boot/firmware/kernel8_nohz.img", "sys/devices/system/cpu/nohz_full"):
+            self.write(path, "\n")
+        self.write("stubs/uname", "#!/bin/sh\necho 6.18-nohz\n")
+        os.chmod(os.path.join(self.fake, "stubs/uname"), 0o755)
+        out, error = self.batch(*args)
+        self.assertIsNone(error, out)
+        self.assertEqual(self.logs(), sorted(f"{s}-noise-1200s-boot{b}.txt" for b in (1, 2)
+                                             for s in ("krust", "stock", "nohz-off")))
+        self.assertIn("6 runs in 6 boots: about 130 minutes", out)
+        self.assertIn("0 gaps, longest none", out)
+        self.assertIn("4 gaps, longest 3.50 ms on core 1", out)
+        self.assertEqual(self.krust.commands, ["noise 1200", "reboot"] * 2)
+        self.assertEqual(sorted(set(self.read("bench-args").splitlines())),
+                         ["--noise 1200 --decoders 3",
+                          "--noise 1200 --decoders 3 --cpu 1 --fifo --mlock"])
+        self.assertIn("nothing left to run", self.batch(*args)[0])
+        self.assertIn("different --noise (1200)", self.batch("--noise", "60")[1])
+        self.assertIn("different --n", self.batch("--systems", "krust")[1])
+
+        # 2 boots, 3 cores, 20 minutes: 2 core-hours. `summary` gives the same table.
+        out, error = self.batch(what="summary")
+        self.assertIsNone(error)
+        self.assertIn("| krust | 2 | 2.00 | < 1.5 | < 1.5 | < 1.5 | < 1.5 | none | 0 ppm |", out)
+        self.assertIn("| our build, tick on | 2 | 2.00 | 4 | 3 | 1 | 1 | 3.50 ms | 0.978 ppm |", out)
+        # the same moment on two cores is one event
+        self.assertIn("3.50 ms  boot 2, after 9.000 s, core 1, another task ran\n", out)
+        self.assertIn("10.00 µs  boot 2, after 5.000 s, cores 1, 2, no other task ran", out)
+        self.assertRegex(out, r"krust, longest gaps: none")
+
+    def test_one_batch_after_another(self):
+        """The last reboot takes a while. `run` waits for it, or the next batch
+        would find no Pi."""
+        restart, down = batch.Pi.restart, os.path.join(self.fake, "down")
+        self.addCleanup(setattr, batch.Pi, "restart", restart)
+
+        def slow(pi, tryboot):
+            if tryboot:
+                return restart(pi, tryboot)
+            restart(pi, tryboot)
+            self.write("down", "")
+            threading.Timer(0.5, os.remove, [down]).start()
+        batch.Pi.restart = slow
+        for periods in ("1000", "2000"):
+            out, error = self.batch("--systems", "stock", "--boots", "1", "--periods", periods)
+            self.assertIsNone(error, out)
+            self.assertNotIn("WARNING: sam@pauli.lan", out)
+        self.assertEqual(len(self.logs()), 2)
+
+    def test_noise_on_too_few_cores(self):
+        self.write("watching", "2")
+        out, error = self.batch("--noise", "60", "--systems", "stock", "--boots", "1")
+        self.assertIn("only cores [1, 2] watched", error)
+        self.assertEqual(self.logs(), [])
+
+    def test_noise_logs(self):
+        import noise
+        path = os.path.join(self.fake, "log.txt")
+        head = "# system: krust\n# boot: 1\n"
+        good = head + noise_log(60, range(4), [(0, 5, 540, 0)])
+        self.write("log.txt", good)
+        run = noise.parse(path)
+        self.assertEqual((run["seconds"], run["cores"][0]["count"]), (60, 1))
+        self.assertEqual(run["cores"][0]["gaps"], [(5e-9, 10.0, False)])
+        self.assertEqual(noise.at_least(noise.decoder_cores([run]), 1), 0)  # core 0 isn't one
+        for damaged in (good.replace("540,540,1\n", ""), good.replace("end gaps\n", ""),
+                        good.replace("histogram core3", "histogram core"),
+                        good.replace("\n0,5,", "\n7,5,"), good.replace("# boot: 1\n", ""),
+                        good[:len(good) // 2], head,
+                        # it never got there, which looks like a perfect core
+                        good.replace("every 37 ns", "every 60000000000 ns", 1)):
+            self.write("log.txt", damaged)
+            with self.assertRaises(SystemExit):
+                noise.parse(path)
+
     def test_core_clock(self):
         """Both systems ask for the same one, and Linux is checked for it."""
         self.assertIn("\ncore_freq_min=500\n", batch.KRUST_CONFIG)
@@ -528,6 +635,17 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
                          ["latency-1000ns.png", "latency-2000ns.png", "overview.png"])
         with self.assertRaisesRegex(SystemExit, "no finished runs of those systems"):
             compare.load(self.dir, "latency", ["tuned"])
+
+        import noise
+        shutil.rmtree(self.dir)
+        self.write("watching", "3")
+        _, error = self.batch("--noise", "60", "--boots", "1", "--systems", "krust,stock")
+        self.assertIsNone(error)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sys.argv = ["noise.py", self.dir]
+            noise.main()
+        self.assertEqual([os.path.basename(f) for f in glob.glob(self.dir + "/*.png")],
+                         ["noise.png"])
 
     def test_krust_hangs(self):
         self.krust.hang = True

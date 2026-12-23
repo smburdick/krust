@@ -57,6 +57,7 @@ mod imp {
         fn syscall(number: c_long, ...) -> c_long;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
+        fn getrusage(who: c_int, usage: *mut c_long) -> c_int;
     }
 
     const SCHED_FIFO: c_int = 1;
@@ -211,6 +212,20 @@ mod imp {
         (c >= 0).then_some(c as usize)
     }
 
+    /// How often the calling thread has been taken off its CPU for another one.
+    pub fn times_preempted() -> u64 {
+        // struct rusage: two struct timeval, then 14 numbers, of which this is the
+        // last. (musl adds 16 that are reserved.)
+        const RUSAGE_THREAD: c_int = 1;
+        const RU_NIVCSW: usize = 17;
+        let mut usage: [c_long; 34] = [0; 34];
+        // Safety: `usage` is at least as large as either C library's struct.
+        match unsafe { getrusage(RUSAGE_THREAD, usage.as_mut_ptr()) } {
+            0 => usage[RU_NIVCSW] as u64,
+            _ => 0,
+        }
+    }
+
     pub fn power_off() -> ! {
         unsafe {
             sync();
@@ -246,6 +261,9 @@ mod imp {
     }
     pub fn current_cpu() -> Option<usize> {
         None
+    }
+    pub fn times_preempted() -> u64 {
+        0
     }
     pub fn power_off() -> ! {
         std::process::exit(0)

@@ -11,6 +11,9 @@
     # sliding windows: rounds of a detector error model, 5 to commit + 5 of buffer
     python3 bench/batch.py run results/pi4/windows --dem d5r50.dem --window 5,5
 
+    # no decoding: does anything ever stop a core? 20 minutes a boot
+    python3 bench/batch.py run results/pi4/noise --noise 1200 --boots 3
+
 With --dem, every decoder core looks after a logical qubit of its own (krust's
 `wstream`), and --periods is the time between rounds, not shots.
 
@@ -53,7 +56,8 @@ import termios
 import time
 from datetime import datetime
 
-import plot  # bench/plot.py: reads the logs
+import noise  # bench/noise.py: reads the logs of --noise
+import plot  # bench/plot.py: reads the other logs
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = "target/aarch64-unknown-linux-musl/release/bench"
@@ -349,6 +353,8 @@ class Console:
 # -- the batch ------------------------------------------------------------
 
 def krust_command(a, period, seed):
+    if a.noise:
+        return f"noise {a.noise}"
     if a.dem:
         cores = f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders
         return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
@@ -357,6 +363,8 @@ def krust_command(a, period, seed):
 
 
 def bench_command(a, period, seed):
+    if a.noise:
+        return f"$HOME/bench --noise {a.noise} --decoders 3"
     if a.dem:
         what = (f"--dem $HOME/{os.path.basename(a.dem)} {a.n} {seed} "
                 f"--window {a.window[0]} {a.window[1]}")
@@ -369,13 +377,15 @@ def bench_command(a, period, seed):
 
 def linux_options(a, setup):
     """The bench's own options in one of the LINUX setups."""
-    if a.decoders < 3:
+    if a.noise or a.decoders < 3:  # --noise has no producer: three cores from core 1 on
         return setup["bench"]
     return setup["bench"].replace("--cpu 1", "--cpu 0")
 
 
 def seconds_for(a, period):
     """Roughly how long a run takes on the Pi."""
+    if a.noise:
+        return a.noise
     if not a.dem:
         return (a.n + WARMUP) * period / 1e9
     with open(a.dem) as f:
@@ -386,6 +396,8 @@ def seconds_for(a, period):
 
 
 def run_name(a, system, period, boot):
+    if a.noise:
+        return f"{system}-noise-{a.noise}s-boot{boot}.txt"
     what = (f"{os.path.basename(a.dem).removesuffix('.dem')}-w{a.window[0]}-{a.window[1]}"
             if a.dem else f"{a.code}-d{a.d}-p{a.p}")
     return f"{system}-{what}-{period}ns-boot{boot}.txt"
@@ -399,9 +411,19 @@ def save(a, system, period, boot, command, text, extra=()):
     with open(path + ".part", "w") as f:
         f.write("".join(f"# {line}\n" for line in head) + text.replace("\r", ""))
     try:
-        runs = plot.parse(path + ".part")
-    except SystemExit as e:  # how plot.py reports a damaged log
+        runs = [noise.parse(path + ".part")] if a.noise else plot.parse(path + ".part")
+    except SystemExit as e:  # how both report a damaged log
         raise Failed(str(e)) from e
+    if a.noise:
+        cores = runs[0]["cores"]
+        if len(cores) != (4 if system == "krust" else 3):
+            raise Failed(f"{path}.part: only cores {sorted(cores)} watched")
+        os.rename(path + ".part", path)
+        core = max(cores, key=lambda c: cores[c]["longest"])
+        say(f"  {sum(c['count'] for c in cores.values()):,} gaps, longest "
+            + (f"{noise.duration(cores[core]['longest'])} on core {core}"
+               if cores[core]["count"] else "none"))
+        return
     expected = set(histograms(a))
     if len(runs) != 1 or set(runs[0]["hists"]) != expected:
         raise Failed(f"{path}.part doesn't hold one complete run")
@@ -424,7 +446,9 @@ def save(a, system, period, boot, command, text, extra=()):
 
 
 def histograms(a):
-    """What a run records: windows, or whole shots."""
+    """What a run records: windows, or whole shots. `noise` prints its own."""
+    if a.noise:
+        return ()
     return ("latency", "ontime", "decode") if a.dem else ("latency", "decoded", "decode")
 
 
@@ -442,7 +466,8 @@ def run_krust(a, pi, boot, periods):
         banner = re.search(r"^krust .*\(.*\).*$", log, re.M)
         for period in periods:
             command = krust_command(a, period, boot)
-            text = console.run(command, 3 * seconds_for(a, period) + 120)
+            seconds = seconds_for(a, period)
+            text = console.run(command, (1 if a.noise else 3) * seconds + 120)
             for hist in histograms(a):
                 text += console.run("hist" + ("" if hist == "decode" else " " + hist), 60)
             save(a, "krust", period, boot, command, text,
@@ -523,13 +548,15 @@ def prepare(a):
         same["count"] = True
     if a.qubits > 1:
         same["qubits"] = a.qubits
+    if a.noise:
+        same = dict(noise=a.noise)
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
         if before.get("core_mhz") != CORE_MHZ:  # not noted before Dec 22, 2026
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
-        for k in ("krust_config", "count", "qubits"):  # left out where they aren't used
+        for k in ("krust_config", "count", "qubits", "noise"):  # left out where they aren't used
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -657,9 +684,16 @@ def run_batch(a):
                     raise
                 say(f"  {e}\n  trying this boot once more")
     pi.write(f"{BOOT}/tryboot.txt", KRUST_CONFIG)
-    pi.restart(tryboot=False)  # back to the Pi's own Linux
+    # Back to the Pi's own Linux, and wait for it: another batch may follow at once.
+    old = pi.boot_id()
+    pi.restart(tryboot=False)
+    try:
+        pi.wait_for_linux(old)
+    except Failed as e:
+        say(f"WARNING: {e}. The results are safe")
     say("done. For a table and figures:\n"
-        f"    python3 bench/batch.py summary {a.dir}\n    python3 bench/compare.py {a.dir}")
+        + (f"    python3 bench/noise.py {a.dir}" if a.noise else
+           f"    python3 bench/batch.py summary {a.dir}\n    python3 bench/compare.py {a.dir}"))
 
 
 # -- the summary ----------------------------------------------------------
@@ -680,6 +714,9 @@ def percentile(run, metric, q):
 
 
 def summary(a):
+    if glob.glob(os.path.join(a.dir, "*-noise-*-boot*.txt")):
+        noise.report(a.dir)
+        return
     groups = {}
     for path in glob.glob(os.path.join(a.dir, "*-boot*.txt")):
         with open(path) as f:
@@ -788,6 +825,9 @@ def main():
                    help="with --dem: count cache misses, mispredicted branches and so on per "
                         "window. Use --periods 100, so that the decoders never wait and only "
                         "decoding is counted")
+    p.add_argument("--noise", type=int, metavar="SECONDS",
+                   help="don't decode: on every decoder core, watch for this long, on each boot, "
+                        "for moments when it wasn't running. See bench/noise.py")
     p.add_argument("--decoders", type=int, choices=[1, 2, 3], default=2,
                    help="decoder cores (default: 2). With 3, what plays the hardware has to "
                         "share core 0 with Linux, so its rounds are sometimes late there: "
@@ -813,6 +853,10 @@ def main():
             ap.error("--qubits needs --dem and --window")
         if a.count and not a.dem:
             ap.error("--count needs --dem and --window")
+        if a.noise is not None:
+            if a.dem or a.count or not 1 <= a.noise <= 86_400:
+                ap.error("--noise takes 1 to 86400 seconds, and no --dem or --count")
+            a.periods = [0]  # one run a boot
         a.n = a.n or (100_000 if a.dem else 1_000_000)
     try:
         if a.what == "run":

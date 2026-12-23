@@ -1,6 +1,7 @@
 use crate::exception::*;
 use crate::jobs::{collect, submit, Job, JobKind, JobResult};
 use crate::mmu::*;
+use crate::noise;
 use crate::pmm::{color_of, PMM};
 use crate::pmu;
 use crate::probe::{probe_read_u32, probe_write_u32};
@@ -14,7 +15,9 @@ use crate::{print, println};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 use decoder::rounds::Report;
-use kcore::args::{decode_args, mstream_args, parse_hex, stream_args, wstream_args, WindowArgs};
+use kcore::args::{
+    decode_args, mstream_args, noise_args, parse_hex, stream_args, wstream_args, WindowArgs,
+};
 
 const BUF_LEN: usize = 128;
 
@@ -70,6 +73,7 @@ impl Shell {
                 println!(
                     "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like)"
                 );
+                println!("\tnoise <seconds> [threshold_ns] (does anything ever stop a core?)");
                 println!("\treboot (restart the machine; on the Pi, back into Linux)");
                 println!("\thist [latency|ontime|decoded] (last run's decode times, or stream latencies, as CSV)");
                 println!();
@@ -424,6 +428,18 @@ impl Shell {
                     }
                 }
             }
+            "noise" => {
+                // noise <seconds> [threshold_ns]: every core reads the clock over
+                // and over, and notes when it had to wait for the next reading.
+                match noise_args(&mut tokens) {
+                    Some((seconds, threshold_ns)) => run_noise(seconds, threshold_ns),
+                    None => {
+                        println!("usage: noise <seconds> [threshold_ns]");
+                        println!("  seconds: 1 to 86400; the console is dead meanwhile");
+                        println!("  threshold_ns: the shortest gap that counts (default 500)");
+                    }
+                }
+            }
             _ => {
                 println!("Unknown command: {}", cmd);
             }
@@ -517,6 +533,7 @@ const DECODE_JOB_ID: u32 = 0xDEC0;
 const STREAM_JOB_ID: u32 = 0x5743;
 const MSTREAM_JOB_ID: u32 = 0x3573;
 const WSTREAM_JOB_ID: u32 = 0x7573;
+const NOISE_JOB_ID: u32 = 0x4015;
 
 /// An `mstream` run: cores 1..=cores decode (core 1 through the job queue,
 /// cores 2 and 3 through qec::start_workers) while this core publishes the
@@ -708,6 +725,45 @@ fn run_wstream(a: WindowArgs) {
             latency: &latency,
             on_time: &on_time,
             decode_time: &decode_time,
+            freq,
+        }
+        .write(w)
+    });
+    println!("ran with interrupts masked on every core");
+}
+
+/// A `noise` run on every core, all with interrupts masked, as they are during a
+/// `wstream` run: core 1 through the job queue, cores 2 and 3 through
+/// qec::start_noise_workers.
+fn run_noise(seconds: u64, threshold_ns: u64) {
+    let freq = read_sysreg!("CNTFRQ_EL0");
+    let threshold = (threshold_ns as u128 * freq as u128 / 1_000_000_000) as u64;
+    let cores = smp::online();
+    noise::prepare(seconds, threshold.max(2)); // a tick apart is no gap
+    let job = Job {
+        id: NOISE_JOB_ID,
+        kind: JobKind::Noise,
+    };
+    if !submit(job) {
+        println!("job queue full");
+        return;
+    }
+    qec::start_noise_workers(cores - 1);
+    let daif = read_sysreg!("DAIF");
+    unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+    noise::run(0);
+    unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+    if !decoders_finished("noise", NOISE_JOB_ID, cores - 1) {
+        return;
+    }
+    let watches = [0, 1, 2, 3].map(|core: usize| noise::WATCHES[core].lock());
+    let seen: [(usize, &decoder::noise::Watch); smp::MAX_CORES] =
+        core::array::from_fn(|core| (core, &*watches[core]));
+    stats::print_with(|w| {
+        decoder::noise::Report {
+            seconds,
+            threshold: threshold.max(2),
+            cores: &seen[..cores],
             freq,
         }
         .write(w)

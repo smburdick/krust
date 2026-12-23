@@ -131,21 +131,25 @@ pub fn use_arena(core: usize, va: u64) {
     ARENA_SCRATCH[core - 1].store(va, Ordering::Release);
 }
 
-/// The `mstream` or `wstream` run cores 2 and 3 should join: core 0 fills it
-/// in and bumps `generation`; each idle core sees the new generation and, if
+/// The `mstream`, `wstream` or `noise` run cores 2 and 3 should join: core 0 fills
+/// it in and bumps `generation`; each idle core sees the new generation and, if
 /// the run uses it, decodes until the run ends, then counts itself `exited`.
 struct Run {
     generation: AtomicU64,
-    windows: AtomicU64, // 1: a `wstream` run, and code and d don't matter
-    code: AtomicU64,    // 0: repetition, 1: surface
+    what: AtomicU64, // one of the three below; code and d are only for MSTREAM
+    code: AtomicU64, // 0: repetition, 1: surface
     d: AtomicU64,
     cores: AtomicU64, // decoder cores in the run: 1..=3
     exited: AtomicU64,
 }
 
+const MSTREAM: u64 = 0;
+const WSTREAM: u64 = 1;
+const NOISE: u64 = 2;
+
 static RUN: Run = Run {
     generation: AtomicU64::new(0),
-    windows: AtomicU64::new(0),
+    what: AtomicU64::new(MSTREAM),
     code: AtomicU64::new(0),
     d: AtomicU64::new(0),
     cores: AtomicU64::new(0),
@@ -184,8 +188,7 @@ fn decode_shots(core: usize, code: Code, d: usize, scratch: &mut Scratch) -> u64
 }
 
 /// Cores 2 and 3, for good: sleep (WFE, no interrupts) until core 0
-/// announces an `mstream` or `wstream` run, join it if it uses this core,
-/// repeat.
+/// announces a run, join it if it uses this core, repeat.
 pub fn worker_loop(core: usize) -> ! {
     let mut seen = RUN.generation.load(Ordering::Acquire);
     loop {
@@ -198,15 +201,17 @@ pub fn worker_loop(core: usize) -> ! {
         }
         seen = g;
         if core as u64 <= RUN.cores.load(Ordering::Relaxed) {
-            if RUN.windows.load(Ordering::Relaxed) == 1 {
-                decode_windows(core);
-            } else {
-                let code = if RUN.code.load(Ordering::Relaxed) == 0 {
-                    Code::Repetition
-                } else {
-                    Code::Surface
-                };
-                pool_decode(core, code, RUN.d.load(Ordering::Relaxed) as usize);
+            match RUN.what.load(Ordering::Relaxed) {
+                WSTREAM => decode_windows(core),
+                NOISE => crate::noise::run(core),
+                _ => {
+                    let code = if RUN.code.load(Ordering::Relaxed) == 0 {
+                        Code::Repetition
+                    } else {
+                        Code::Surface
+                    };
+                    pool_decode(core, code, RUN.d.load(Ordering::Relaxed) as usize);
+                }
             }
             RUN.exited.fetch_add(1, Ordering::Release);
         }
@@ -219,18 +224,22 @@ pub fn start_workers(code: Code, d: usize, cores: usize) {
     RUN.code
         .store((code == Code::Surface) as u64, Ordering::Relaxed);
     RUN.d.store(d as u64, Ordering::Relaxed);
-    RUN.windows.store(0, Ordering::Relaxed);
-    announce(cores);
+    announce(MSTREAM, cores);
 }
 
 /// Announce a `wstream` run to cores 2..=cores.
 pub fn start_window_workers(cores: usize) {
-    RUN.windows.store(1, Ordering::Relaxed);
-    announce(cores);
+    announce(WSTREAM, cores);
+}
+
+/// Announce a `noise` run to cores 2..=cores.
+pub fn start_noise_workers(cores: usize) {
+    announce(NOISE, cores);
 }
 
 /// Send the run described in RUN to cores 2..=cores.
-fn announce(cores: usize) {
+fn announce(what: u64, cores: usize) {
+    RUN.what.store(what, Ordering::Relaxed);
     RUN.cores.store(cores as u64, Ordering::Relaxed);
     RUN.exited.store(0, Ordering::Relaxed);
     RUN.generation.fetch_add(1, Ordering::Release); // publishes the above
