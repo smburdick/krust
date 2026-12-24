@@ -9,6 +9,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use decoder::counters::Counts;
 use decoder::dem::Dem;
+use decoder::load::Load;
 use decoder::moving::{self, Baton};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed, Punctuality, Tally, MAX_FEEDS};
@@ -150,6 +151,11 @@ struct Run {
 const MSTREAM: u64 = 0;
 const WSTREAM: u64 = 1;
 const NOISE: u64 = 2;
+/// WSTREAM, and the core after the last decoder runs LOAD.
+const WSTREAM_BUSY: u64 = 3;
+
+/// What keeps a core busy in a `wstream ... busy` run.
+pub static LOAD: Load = Load::new();
 
 static RUN: Run = Run {
     order: AtomicU64::new(0),
@@ -203,9 +209,13 @@ pub fn worker_loop(core: usize) -> ! {
         }
         seen = order;
         let (what, cores) = (order >> 4 & 0xF, order & 0xF);
+        if what == WSTREAM_BUSY && core as u64 == cores + 1 {
+            LOAD.run(crate::timer::now);
+            continue; // no decoder, so it isn't counted as one
+        }
         if core as u64 <= cores {
             match what {
-                WSTREAM => decode_windows(core),
+                WSTREAM | WSTREAM_BUSY => decode_windows(core),
                 NOISE => crate::noise::run(core),
                 _ => {
                     let code = if RUN.code.load(Ordering::Relaxed) == 0 {
@@ -230,9 +240,10 @@ pub fn start_workers(code: Code, d: usize, cores: usize) {
     announce(MSTREAM, cores);
 }
 
-/// Announce a `wstream` run to cores 2..=cores.
-pub fn start_window_workers(cores: usize) {
-    announce(WSTREAM, cores);
+/// Announce a `wstream` run to cores 2..=cores, and if `busy`, to the core after
+/// them, which gets LOAD to run.
+pub fn start_window_workers(cores: usize, busy: bool) {
+    announce(if busy { WSTREAM_BUSY } else { WSTREAM }, cores);
 }
 
 /// Announce a `noise` run to cores 2..=cores.

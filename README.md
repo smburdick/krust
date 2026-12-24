@@ -111,6 +111,7 @@ Commands (`help` lists the rest):
 | `mstream` | the same with 1 to 3 decoder cores sharing the shots |
 | `wstream` | rounds on a clock, decoded in sliding windows; `3x2` is three cores with two logical qubits each |
 | `wstream ... move` | the cost of moving a logical qubit between cores |
+| `wstream ... busy` | the same decoding next to a core that keeps the L2 cache and the memory busy |
 | `noise` | whether anything ever stops a core |
 | `hist` | the last run's whole histogram, as CSV |
 

@@ -109,9 +109,12 @@ pub struct WindowArgs {
     pub count: bool,
     /// Measure what it costs to move a qubit to another core.
     pub moves: bool,
+    /// Keep the next core after the decoders' busy (decoder/src/load.rs).
+    pub busy: bool,
 }
 
-/// `<n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count]]`,
+/// `<n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy]]`,
+/// or `move` instead of the last two,
 /// with 1..=`max_cores` decoder cores that look after one logical qubit each, or
 /// after `qubits`: `3x2` is three cores with two each. No code, distance or error rate: they are in
 /// the DEM. The rounds need a clock, so the period can't be 0.
@@ -133,14 +136,17 @@ pub fn wstream_args<'a>(
         && buffer <= 1024
         && (1..=max_cores).contains(&cores)
         && (1..=MAX_PER_CORE).contains(&per_core);
-    let (warmup, count, moves) = match [tokens.next(), tokens.next(), tokens.next()] {
-        [None, ..] => (DEFAULT_WARMUP, false, false),
-        [Some(w), None, _] => (w.parse().ok()?, false, false),
-        [Some(w), Some("count"), None] => (w.parse().ok()?, true, false),
+    let warmup = tokens
+        .next()
+        .map_or(Some(DEFAULT_WARMUP), |w| w.parse().ok())?;
+    let (count, moves, busy) = match [tokens.next(), tokens.next(), tokens.next()] {
+        [None, ..] => (false, false, false),
+        [Some("count"), None, _] => (true, false, false),
         // from one core to another, with a qubit for each
-        [Some(w), Some("move"), None] if cores > 1 && per_core == 1 => {
-            (w.parse().ok()?, false, true)
-        }
+        [Some("move"), None, _] if cores > 1 && per_core == 1 => (false, true, false),
+        // it takes a core that doesn't decode
+        [Some("busy"), None, _] if cores < max_cores => (false, false, true),
+        [Some("count"), Some("busy"), None] if cores < max_cores => (true, false, true),
         _ => return None,
     };
     (ok && warmup <= u32::MAX as u64).then_some(WindowArgs {
@@ -154,6 +160,7 @@ pub fn wstream_args<'a>(
         warmup,
         count,
         moves,
+        busy,
     })
 }
 
@@ -272,6 +279,7 @@ mod tests {
             warmup: DEFAULT_WARMUP,
             count: false,
             moves: false,
+            busy: false,
         };
         assert_eq!(wstream("1000 7 2000 5 3 2"), Some(args));
         assert_eq!(wstream("1000 7 2000 5 3 2x1"), Some(args));
@@ -306,6 +314,31 @@ mod tests {
                 ..args
             })
         );
+        let busy = WindowArgs {
+            warmup: 10,
+            busy: true,
+            ..args
+        };
+        assert_eq!(wstream("1000 7 2000 5 3 2 10 busy"), Some(busy));
+        assert_eq!(
+            wstream("1000 7 2000 5 3 2 10 count busy"),
+            Some(WindowArgs {
+                count: true,
+                ..busy
+            })
+        );
+        for wrong in [
+            "3 10 busy", // no core left for it
+            "2 busy",
+            "2 10 busy count",
+            "2 10 busy busy",
+            "2 10 move busy",
+            "2 10 count move",
+            "2 10 count busy 1",
+        ] {
+            let line = format!("1000 7 2000 5 3 {wrong}");
+            assert_eq!(wstream(&line), None, "{line}");
+        }
         assert_eq!(
             wstream("1000 7 2000 5 3 2 0"),
             Some(WindowArgs { warmup: 0, ..args })

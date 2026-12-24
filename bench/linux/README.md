@@ -31,6 +31,7 @@ That puts it next to the Pi's own kernel, which stays the default.
 | `nohz`        | `nohz`    | the tick stopped on cores 1 to 3                          |
 | `nohz-contig` | `nohz`    | the same, with the decoder's tables in one piece of       |
 |               |           | physical memory, as on krust (`bench --contiguous`)       |
+| `nohz-work`   | `nohz`    | `nohz`, with ordinary work on core 0 meanwhile            |
 | `nohz-rt`     | `nohz_rt` | `nohz` with PREEMPT_RT                                    |
 
 If one doesn't boot, unplug the Pi and plug it back in: it comes up with its own

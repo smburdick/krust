@@ -130,6 +130,21 @@ Before each window, at random, the qubits stay where they are or change cores, a
 the two kinds of window are timed apart (`decoder/src/moving.rs`; `wstream ... 1000
 move` on krust and `bench --move`).
 
+A quiet machine flatters the decoders. What if something else runs, too?
+
+```sh
+python3 bench/batch.py run results/pi4/d9-busy --systems krust,nohz \
+    --dem d9r35.dem --window 9,9 --periods 3000,1500 --busy
+python3 bench/batch.py run results/pi4/d9-work --systems krust,nohz,nohz-work \
+    --dem d9r35.dem --window 9,9 --periods 3000,1500
+```
+
+`--busy` gives the core that is left over the worst neighbour we could think of, the
+same one on krust and Linux (`decoder/src/load.rs`): it shows what sharing the L2 cache
+and the memory costs. `nohz-work` is Linux with ordinary programs on core 0 instead,
+which also keep the kernel busy; krust has nothing like it. `--clock 600` runs the cores
+of either system more slowly, but not the memory.
+
 A core that stops for a millisecond once in an hour won't show in a run of a few
 minutes. To look for that, don't decode at all:
 

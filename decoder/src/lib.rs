@@ -4,6 +4,7 @@ use core::fmt;
 pub mod counters;
 pub mod dem;
 pub mod hist;
+pub mod load;
 pub mod moving;
 pub mod noise;
 pub mod pool;

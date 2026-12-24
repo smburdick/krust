@@ -27,6 +27,7 @@ mod sys;
 use decoder::counters::Counts;
 use decoder::dem::{self, Dem};
 use decoder::hist::Histogram;
+use decoder::load::Load;
 use decoder::moving::{self, Baton};
 use decoder::noise::{self, Watch};
 use decoder::pool::{self, Pool, Times};
@@ -70,6 +71,9 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               change over before each window, to see what a move costs
   --qubits Q  with --window and --stream: logical qubits for each decoder
               thread, 1..=4 (default 1)
+  --busy      with --window and --stream: krust's wstream ... busy. An ordinary
+              thread keeps the L2 cache and the memory busy meanwhile, on the CPU
+              before the producer's
   --noise S   krust's noise: --decoders threads, pinned to CPUs N, N+1, ..
               with --cpu N, watch for S seconds for gaps of 500 ns or more in
               which they weren't running
@@ -95,6 +99,7 @@ struct Opts {
     qubits: usize, // for each decoder
     count: bool,
     moves: bool,
+    busy: bool,
     noise: Option<u64>, // seconds
 }
 
@@ -103,7 +108,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
     let (mut qubits, mut noise, mut moves) = (1, None, false);
-    let mut contiguous = false;
+    let (mut contiguous, mut busy) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -122,6 +127,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--dump" => dump = true,
             "--count" => count = true,
             "--move" => moves = true,
+            "--busy" => busy = true,
             "--cpu" => {
                 let v = it.next().ok_or("--cpu needs a CPU number")?;
                 cpu = Some(v.parse().map_err(|_| format!("bad CPU number: {v}"))?);
@@ -171,6 +177,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         return Err("--move needs --window, --stream and 2 or more --decoders, \
                     and doesn't go with --qubits or --count"
             .into());
+    }
+    if busy && (window.is_none() || stream.is_none() || moves || cpu == Some(0)) {
+        return Err(
+            "--busy needs --window, --stream and a free CPU before --cpu, \
+                    and doesn't go with --move"
+                .into(),
+        );
     }
     if window.is_some() && decoders * qubits > rounds::MAX_FEEDS {
         let most = rounds::MAX_FEEDS;
@@ -231,6 +244,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         qubits,
         count,
         moves,
+        busy,
         noise,
     })
 }
@@ -746,6 +760,9 @@ fn settle(cpu: Option<usize>, fifo: bool) -> Vec<String> {
     notes
 }
 
+/// What `--busy` runs.
+static LOAD: Load = Load::new();
+
 /// `--dem`, `--window` and `--stream` together: krust's `wstream`. This thread
 /// publishes the rounds; `o.decoders` threads, each on the next CPU, decode the
 /// windows of `o.qubits` logical qubits each.
@@ -763,6 +780,21 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
     // Why a barrier: see `run_stream`.
     let ready = std::sync::Barrier::new(o.decoders + 1);
     std::thread::scope(|scope| {
+        if o.busy {
+            // Threads begin with their parent's priority and CPU, so both must go.
+            let cpu = o.cpu.map(|c| c - 1);
+            LOAD.prepare();
+            scope.spawn(move || {
+                let mut notes = settle(cpu, false);
+                if let Err(e) = sys::set_ordinary() {
+                    notes.push(format!("ordinary priority FAILED ({e})"));
+                }
+                for n in notes {
+                    println!("bench: load: {n}");
+                }
+                LOAD.run(clock::now);
+            });
+        }
         let decoders: Vec<_> = (0..o.decoders)
             .map(|w| {
                 let (cpu, fifo) = (o.cpu.map(|c| c + 1 + w), o.fifo);
@@ -829,6 +861,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             clock::now,
         );
         let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
+        let load = o.busy.then(|| LOAD.stop(std::thread::yield_now));
         let irq_after = sys::interrupts();
 
         // -- results, as krust prints them --------------------------------
@@ -866,6 +899,13 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         }
         .write(&mut text)
         .expect("formatting to a String");
+        if let Some(done) = load {
+            let who = o
+                .cpu
+                .map_or("a thread".into(), |c| format!("CPU {}", c - 1));
+            done.write(&mut text, &who, freq)
+                .expect("formatting to a String");
+        }
         print!("{text}");
 
         // -- where everything ran, and what the OS did meanwhile ----------
@@ -1154,6 +1194,15 @@ mod tests {
         assert_eq!((o.n, o.seed, o.warmup), (1000, 7, 9));
         assert!(o.dump && o.fifo && o.mlock && o.count && !o.contiguous);
         assert!(opts("surf 5 20000 1000 7 --contiguous").unwrap().contiguous);
+        let line = "--dem x 1000 7 --window 5 5 --stream 1000 --cpu 1 --busy";
+        assert!(opts(line).unwrap().busy);
+        for wrong in ["--cpu 0", "--decoders 2 --move"] {
+            assert!(
+                refused(&format!("{line} {wrong}")).contains("--busy"),
+                "{wrong}"
+            );
+        }
+        assert!(refused("--dem x 1000 7 --busy").contains("--busy"));
     }
 
     #[test]

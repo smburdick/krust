@@ -47,6 +47,10 @@ COMMANDS = {
     f"decode1 {EXPERIMENT} 100": FAILURES,
     f"stream {EXPERIMENT} 200000 100": FAILURES,
     **{f"mstream {EXPERIMENT} 200000 {cores} 100": FAILURES for cores in (2, 1, 3)},
+    # A busy core next to the decoders changes no answer either, and it must be back
+    # for the run on three cores.
+    f"wstream {WINDOWS} 1 100 busy": sum(QUBITS[:1]),
+    f"wstream {WINDOWS} 2 100 busy": sum(QUBITS[:2]),
     # Qubits that change cores: the answers must stay the same.
     f"wstream {WINDOWS} 2 100 move": sum(QUBITS[:2]),
     f"wstream {WINDOWS} 3 100 move": sum(QUBITS[:3]),

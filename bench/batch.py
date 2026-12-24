@@ -72,15 +72,15 @@ DRAW = 10e-9  # rough time for the Pi to draw one error mechanism of a DEM, in s
 # asks the firmware for more, and krust doesn't ask: left alone, it cost krust 4
 # to 6% of its decode time (measured on Dec 22, 2026). 500 MHz is the Pi 4's
 # normal maximum, not overclocking.
-CLOCK_KHZ = 1_500_000
+CLOCK_MHZ = 1500  # --clock changes it
 CORE_MHZ = 500
 WARMUP = 1000
 
 KRUST_CONFIG = f"""enable_uart=1
 dtoverlay=disable-bt
 uart_2ndstage=1
-arm_freq={CLOCK_KHZ // 1000}
-arm_freq_min={CLOCK_KHZ // 1000}
+arm_freq={CLOCK_MHZ}
+arm_freq_min={CLOCK_MHZ}
 core_freq_min={CORE_MHZ}
 kernel=krust.img
 arm_64bit=1
@@ -116,7 +116,13 @@ BARE = [
 ]
 
 
-def linux(cmdline="", bench="", fair_server=True, root=(), kernel=None, proof="true", get=""):
+# Ordinary work, for as long as the Pi is up: read files, compress, checksum, start
+# programs. On core 0, where Linux keeps everything that isn't told otherwise.
+WORK = "while :; do tar c /usr/bin /usr/lib 2>/dev/null | gzip -1 | sha256sum; done"
+
+
+def linux(cmdline="", bench="", fair_server=True, root=(), kernel=None, proof="true", get="",
+          work=None):
     """A way to set up Linux.
 
     cmdline      added to the kernel's command line
@@ -127,9 +133,10 @@ def linux(cmdline="", bench="", fair_server=True, root=(), kernel=None, proof="t
     kernel       another kernel image in /boot/firmware, instead of the usual one
     proof        a command that succeeds only if this setup really came up
     get          how to get the kernel, if it isn't there
+    work         a command that keeps core 0 busy during the runs
     """
     return dict(cmdline=cmdline, bench=bench, fair_server=fair_server, root=root, kernel=kernel,
-                proof=proof, get=get)
+                proof=proof, get=get, work=work)
 
 
 OURS = "see bench/linux/README.md: a kernel of our own"
@@ -157,6 +164,10 @@ LINUX = {
     "nohz-contig": linux(NO_TICK, TUNED + " --contiguous", fair_server=False,
                          kernel="kernel8_nohz.img",
                          proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS),
+    # nohz with something else to do
+    "nohz-work": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz.img",
+                       proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS,
+                       work=WORK),
     "nohz-rt": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz_rt.img",
                      proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full && "
                            "uname -v | grep -q PREEMPT_RT", get=OURS),
@@ -232,8 +243,9 @@ class Pi:
         return dict(temp_c=float(temp[1]) if temp else None,
                     throttled=flags[1] if flags else None)
 
-    def boot_linux(self, setup, settle):
-        """Boot into one of the LINUX setups. Returns a description of it."""
+    def boot_linux(self, setup, settle, clock):
+        """Boot into one of the LINUX setups, and run the cores at `clock` MHz.
+        Returns a description of it."""
         words = self.sh(f"cat {BOOT}/cmdline.txt").split()
         words = [w for w in words if w.split("=")[0] not in ISOLATION_ARGS]
         self.write(f"{BOOT}/cmdline-batch.txt", " ".join(words + setup["cmdline"].split()))
@@ -267,14 +279,20 @@ class Pi:
         self.sh(f"""
             cd /sys/devices/system/cpu/cpufreq/policy0
             echo performance | sudo -n tee scaling_governor >/dev/null
-            echo {CLOCK_KHZ} | sudo -n tee scaling_max_freq >/dev/null""")
+            echo {clock * 1000} | sudo -n tee scaling_max_freq >/dev/null""")
         if not setup["fair_server"]:
             self.sh("""sudo -n sh -c 'for f in /sys/kernel/debug/sched/fair_server/cpu*/runtime
                        do echo 0 > "$f"; done'""")
+        if setup["work"]:
+            self.sh("sudo -n systemd-run -q --unit=batch-work -p CPUAffinity=0 "
+                    f"sh -c '{setup['work']}'")
         say(f"  Linux is up; letting it settle for {settle} s")
         time.sleep(settle)
         other_clocks = self.sh("vcgencmd measure_clock core || true; "
                                "vcgencmd get_config sdram_freq || true").split()
+        khz = self.sh("cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq").strip()
+        if abs(int(khz) / 1000 - clock) > clock / 50:
+            raise Failed(f"the cores run at {int(khz) / 1000:.0f} MHz, not {clock}")
         core = re.search(r"frequency\(\d+\)=(\d+)", " ".join(other_clocks))
         if core and abs(int(core[1]) / 1e6 - CORE_MHZ) > CORE_MHZ / 20:
             say(f"  WARNING: the core clock is at {int(core[1]) / 1e6:.0f} MHz, not {CORE_MHZ}: "
@@ -285,8 +303,7 @@ class Pi:
             ignored=ignored,
             fair_server=self.sh("sudo -n sh -c 'cat /sys/kernel/debug/sched/fair_server/"
                                 "cpu*/runtime' 2>/dev/null || true").split(),
-            clock_khz=self.sh("cat /sys/devices/system/cpu/cpufreq/policy0/"
-                              "scaling_cur_freq").strip(),
+            clock_khz=khz,
             other_clocks=other_clocks,
             kernel_config=self.sh("grep -hE '^CONFIG_(HZ|NO_HZ|PREEMPT|RCU_NOCB|CPU_ISOL)"
                                   "[A-Z_]*=' /boot/config-$(uname -r) || true").split())
@@ -365,7 +382,8 @@ def krust_command(a, period, seed):
     if a.dem:
         cores = f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders
         return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
-                f"{WARMUP}" + (" count" if a.count else "") + (" move" if a.move else ""))
+                f"{WARMUP}" + (" count" if a.count else "") + (" move" if a.move else "")
+                + (" busy" if a.busy else ""))
     return f"mstream {a.code} {a.d} {a.p} {a.n} {seed} {period} {a.decoders} {WARMUP}"
 
 
@@ -380,7 +398,7 @@ def bench_command(a, period, seed):
     return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
             + (f"--qubits {a.qubits} " if a.qubits > 1 else "")
             + f"--warmup {WARMUP} --dump" + (" --count" if a.count else "")
-            + (" --move" if a.move else ""))
+            + (" --move" if a.move else "") + (" --busy" if a.busy else ""))
 
 
 def linux_options(a, setup):
@@ -400,7 +418,7 @@ def seconds_for(a, period):
         lines = f.read().splitlines()
     rounds = 1 + max(int(x.split()[1]) for x in lines if x.startswith("D "))
     draws = sum(x.startswith("M ") for x in lines) * a.decoders * a.qubits
-    return (a.n + WARMUP) * (rounds * period / 1e9 + draws * DRAW)
+    return (a.n + WARMUP) * (rounds * period / 1e9 + draws * DRAW * CLOCK_MHZ / a.clock)
 
 
 def run_name(a, system, period, boot):
@@ -416,12 +434,16 @@ def save(a, system, period, boot, command, text, extra=()):
     path = os.path.join(a.dir, run_name(a, system, period, boot))
     head = [f"system: {system}", f"boot: {boot}", f"date: {datetime.now().isoformat()}",
             f"command: {command}", *extra]
+    if a.clock != CLOCK_MHZ:
+        head.append(f"clock: {a.clock} MHz")
     with open(path + ".part", "w") as f:
         f.write("".join(f"# {line}\n" for line in head) + text.replace("\r", ""))
     try:
         runs = [noise.parse(path + ".part")] if a.noise else plot.parse(path + ".part")
     except SystemExit as e:  # how both report a damaged log
         raise Failed(str(e)) from e
+    if a.busy and "\nload: " not in text:
+        raise Failed(f"{path}.part: nothing kept a core busy")
     if a.noise:
         cores = runs[0]["cores"]
         if len(cores) != (4 if system == "krust" else 3):
@@ -467,7 +489,8 @@ def histograms(a):
 
 
 def krust_config(a):
-    return KRUST_CONFIG + "".join(line + "\n" for line in a.krust_config)
+    return (KRUST_CONFIG.replace(f"={CLOCK_MHZ}\n", f"={a.clock}\n")
+            + "".join(line + "\n" for line in a.krust_config))
 
 
 def run_krust(a, pi, boot, periods):
@@ -500,14 +523,17 @@ def run_krust(a, pi, boot, periods):
 
 def run_linux(a, pi, system, boot, periods):
     setup = LINUX[system]
-    about = pi.boot_linux(setup, a.settle)
+    about = pi.boot_linux(setup, a.settle, a.clock)
     for period in periods:
         root = "sudo -n " if "--fifo" in setup["bench"] else ""
         command = f"{root}{bench_command(a, period, boot)} {linux_options(a, setup)}".strip()
         text = pi.bench(command, seconds_for(a, period))
+        if setup["work"] and pi.try_sh("systemctl is-active -q batch-work")[0]:
+            raise Failed(f"the other work stopped: {setup['work']}")
         h = pi.health()
         save(a, system, period, boot, command, text,
-             [f"temperature after: {h['temp_c']} C", f"throttled: {h['throttled']}"])
+             [f"temperature after: {h['temp_c']} C", f"throttled: {h['throttled']}",
+              *([f"on core 0 meanwhile: {setup['work']}"] if setup["work"] else [])])
         if h["throttled"] not in (None, "0x0"):
             say(f"  WARNING: the firmware reports throttling or low voltage ({h['throttled']})")
     return about
@@ -564,8 +590,12 @@ def prepare(a):
         same["qubits"] = a.qubits
     if a.move:
         same["move"] = True
+    if a.busy:
+        same["busy"] = True
     if a.noise:
         same = dict(noise=a.noise)
+    if a.clock != CLOCK_MHZ:
+        same["clock"] = a.clock
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
@@ -573,7 +603,7 @@ def prepare(a):
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
         # left out where they aren't used
-        for k in ("krust_config", "count", "qubits", "noise", "move"):
+        for k in ("krust_config", "count", "qubits", "noise", "move", "busy", "clock"):
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -846,6 +876,14 @@ def main():
     p.add_argument("--move", action="store_true",
                    help="with --dem: let the logical qubits change cores at random, and measure "
                         "what that costs. See bench/moves.py")
+    p.add_argument("--busy", action="store_true",
+                   help="with --dem: keep the core that is left over busy meanwhile, with the "
+                        "same program on krust and Linux, one that takes the L2 cache and the "
+                        "memory away from the decoders as fast as it can")
+    p.add_argument("--clock", type=int, default=CLOCK_MHZ, metavar="MHZ",
+                   choices=range(600, CLOCK_MHZ + 1, 100),
+                   help=f"run the cores at 600 to {CLOCK_MHZ} MHz, in steps of 100 (default: "
+                        f"{CLOCK_MHZ}). The memory and its bus stay as fast as they are")
     p.add_argument("--noise", type=int, metavar="SECONDS",
                    help="don't decode: on every decoder core, watch for this long, on each boot, "
                         "for moments when it wasn't running. See bench/noise.py")
@@ -877,6 +915,9 @@ def main():
         if a.move and (not a.dem or a.count or a.qubits > 1 or a.decoders < 2):
             ap.error("--move needs --dem and --window and at least 2 decoders, and doesn't go "
                      "with --count or --qubits")
+        if a.busy and (not a.dem or a.move or a.decoders > 2):
+            ap.error("--busy needs --dem and --window and a core that is left over, so at most "
+                     "2 decoders, and doesn't go with --move")
         if a.noise is not None:
             if a.dem or a.count or a.move or not 1 <= a.noise <= 86_400:
                 ap.error("--noise takes 1 to 86400 seconds, and no --dem or --count")

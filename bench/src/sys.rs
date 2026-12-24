@@ -215,6 +215,16 @@ mod imp {
         Ok(())
     }
 
+    /// Make the calling thread an ordinary one again (SCHED_OTHER). A thread
+    /// starts with the policy of the one that made it.
+    pub fn set_ordinary() -> io::Result<()> {
+        let p = SchedParam { sched_priority: 0 };
+        match unsafe { pthread_setschedparam(pthread_self(), 0, &p) } {
+            0 => Ok(()),
+            err => Err(io::Error::from_raw_os_error(err)),
+        }
+    }
+
     pub fn lock_memory() -> io::Result<()> {
         check(unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) })
     }
@@ -334,6 +344,9 @@ mod imp {
         unsupported()
     }
     pub fn set_fifo(_priority: i32) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn set_ordinary() -> io::Result<()> {
         unsupported()
     }
     pub fn lock_memory() -> io::Result<()> {

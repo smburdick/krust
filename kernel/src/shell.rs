@@ -68,10 +68,10 @@ impl Shell {
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
                 println!(
-                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count | move]]"
+                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy] | warmup move]"
                 );
                 println!(
-                    "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like)"
+                    "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like; busy: the next core keeps the L2 cache and the memory busy)"
                 );
                 println!("\tnoise <seconds> [threshold_ns] (does anything ever stop a core?)");
                 println!("\treboot (restart the machine; on the Pi, back into Linux)");
@@ -409,7 +409,7 @@ impl Shell {
                 }
             }
             "wstream" => {
-                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count | move]]:
+                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy] | warmup move]:
                 // core 0 publishes the rounds of all logical qubits, one every
                 // period_ns; each decoder core decodes its own qubits in windows,
                 // as soon as each window's last round is in.
@@ -417,7 +417,7 @@ impl Shell {
                     Some(args) => run_wstream(args),
                     None => {
                         println!(
-                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count | move]]"
+                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy] | warmup move]"
                         );
                         println!("  period_ns: between rounds, at least 1");
                         println!("  commit, buffer: rounds each window keeps, and looks beyond");
@@ -702,6 +702,9 @@ fn run_wstream(a: WindowArgs) {
     }
     // before any decoder core starts
     qec::prepare_windows(a.cores, a.per_core, a.count, a.moves.then_some(a.seed));
+    if a.busy {
+        qec::LOAD.prepare();
+    }
     let job = Job {
         id: WSTREAM_JOB_ID,
         kind: JobKind::Windows,
@@ -710,13 +713,15 @@ fn run_wstream(a: WindowArgs) {
         println!("job queue full");
         return;
     }
-    qec::start_window_workers(a.cores);
+    qec::start_window_workers(a.cores, a.busy);
 
     let daif = read_sysreg!("DAIF");
     unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
     let punctuality = qec::produce_rounds(dem, windows, a.n, a.seed, a.warmup, period);
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
-    if !decoders_finished("wstream", WSTREAM_JOB_ID, a.cores) {
+    let finished = decoders_finished("wstream", WSTREAM_JOB_ID, a.cores);
+    let load = a.busy.then(|| qec::LOAD.stop(core::hint::spin_loop));
+    if !finished {
         return;
     }
 
@@ -776,6 +781,10 @@ fn run_wstream(a: WindowArgs) {
         }
         .write(w)
     });
+    if let Some(done) = load {
+        let who = ["core 2", "core 3"][a.cores - 1];
+        stats::print_with(|w| done.write(w, who, freq));
+    }
     println!("ran with interrupts masked on every core");
 }
 

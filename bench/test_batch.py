@@ -158,6 +158,7 @@ class Krust(threading.Thread):
         self.fake, self.stop, self.commands, self.hang = fake, False, [], False
         self.dem = "small.dem"  # what this krust was built with
         self.gaps = []  # what its `noise` finds
+        self.idle = False  # whether its `busy` does nothing
         self.fd, far = os.openpty()
         tty.setraw(far)
         self.path = os.ttyname(far)
@@ -205,7 +206,9 @@ class Krust(threading.Thread):
                         continue
                     self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
                                         "ran with interrupts masked on every core\n",
-                                        words[8:] == ["count"], cores, each))
+                                        "count" in words[8:], cores, each))
+                    if words[-1] == "busy" and not self.idle:
+                        self.say("load: core 3 changed a word\n")
                 elif words[0] == "noise":
                     self.say(noise_log(int(words[1]), range(4), self.gaps)
                              + "ran with interrupts masked on every core\n")
@@ -228,6 +231,7 @@ class Batch(unittest.TestCase):
                            ("stubs/reboot", REBOOT), ("stubs/vcgencmd", VCGENCMD),
                            ("stubs/sha256sum", SHA256SUM), ("stubs/dmesg", DMESG),
                            ("stubs/sysctl", ROOT), ("stubs/systemctl", ROOT),
+                           ("stubs/systemd-run", ROOT),
                            ("stubs/swapoff", FAILS),
                            ("repo/" + batch.BENCH, BENCH), ("repo/" + batch.KRUST, "krust"),
                            ("boot/firmware/config.txt", "[pi4]\narm_boost=1\n"),
@@ -259,6 +263,8 @@ if sys.argv[1] == "--dem":
         sys.exit()
     print(window_log(os.path.basename(dem), n, seed, period, 600, "", "--count" in sys.argv,
                      cores, each), end="")
+    if "--busy" in sys.argv:
+        print("load: CPU 0 changed a word")
     print("".join(hist_log(h, 10 * cores * each * n, 600)
                   for h in ("latency", "ontime", "decode")), end="")
     sys.exit(0 if os.path.exists(dem) else 1)
@@ -537,6 +543,62 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertIsNone(error)
         self.assertIn("| Event | krust | tuned |\n| --- | --- | --- |\n"
                       "| cycles | 281.00 | 602.00 |\n| L2 cache misses | 3.07 | 3.07 |\n", out)
+
+    def small_dem(self):
+        self.write("small.dem", "detectors 6\n" + "".join(f"D {r}\n" for r in range(6))
+                   + "E 0 1 0.1 0\n" + "M 0.1 0\n" * 9)
+        return ("--dem", os.path.join(self.fake, "small.dem"), "--window", "5,5", "--n", "5000",
+                "--boots", "1", "--periods", "1000")
+
+    def test_busy(self):
+        args = (*self.small_dem(), "--systems", "krust,tuned")
+        out, error = self.batch(*args, "--busy")
+        self.assertIsNone(error, out)
+        self.assertIn("wstream 5000 1 1000 5 5 2 1000 busy", self.krust.commands)
+        self.assertRegex(self.read("bench-args"), r"--dump --busy --cpu 1 --fifo --mlock\n")
+        self.assertIn("different --busy", self.batch(*args)[1])
+        for wrong in ("--move", "--decoders=3"):
+            self.assertEqual(self.batch(*args, "--busy", wrong)[1], "2")
+        # a run that nothing disturbed isn't one of these
+        shutil.rmtree(self.dir)
+        self.krust.idle = True
+        self.assertIn("nothing kept a core busy", self.batch(*args, "--busy")[1])
+
+    def test_work(self):
+        args = (*self.small_dem(), "--systems", "nohz-work")
+        self.write("boot/firmware/kernel8_nohz.img", "")
+        self.write("sys/devices/system/cpu/nohz_full", "1-3\n")
+        out, error = self.batch(*args)
+        self.assertIsNone(error, out)
+        self.assertIn("systemd-run -q --unit=batch-work -p CPUAffinity=0 sh -c " + batch.WORK,
+                      self.read("root"))
+        log, = self.logs()
+        with open(os.path.join(self.dir, log)) as f:
+            self.assertIn("# on core 0 meanwhile: while :; do tar", f.read())
+        shutil.rmtree(self.dir)
+        self.write("stubs/systemctl", FAILS)
+        self.assertIn("the other work stopped", self.batch(*args)[1])
+
+    def test_clock(self):
+        args = (*self.small_dem(), "--systems", "krust,tuned", "--clock", "1000")
+        policy = "sys/devices/system/cpu/cpufreq/policy0/"
+        self.assertIn("the cores run at 1500 MHz, not 1000", self.batch(*args)[1])
+        shutil.rmtree(self.dir)
+        self.write(policy + "scaling_cur_freq", "1000000")
+        asked, write = [], batch.Pi.write
+        batch.Pi.write = lambda pi, path, text: (asked.append(text), write(pi, path, text))
+        self.addCleanup(setattr, batch.Pi, "write", write)
+        out, error = self.batch(*args)
+        self.assertIsNone(error, out)
+        self.assertEqual(self.read(policy + "scaling_max_freq"), "1000000\n")
+        krust, = {text for text in asked[:-1] if "kernel=krust.img" in text}
+        self.assertIn("\narm_freq=1000\narm_freq_min=1000\ncore_freq_min=500\n", krust)
+        self.assertEqual(asked[-1], batch.KRUST_CONFIG)  # what stays on the Pi is the usual
+        self.assertIn("\narm_freq=1500\narm_freq_min=1500\n", batch.KRUST_CONFIG)
+        for log in self.logs():
+            with open(os.path.join(self.dir, log)) as f:
+                self.assertIn("# clock: 1000 MHz\n", f.read())
+        self.assertIn("different --clock", self.batch(*args[:-2])[1])
 
     def test_moves(self):
         dem = os.path.join(self.fake, "small.dem")
