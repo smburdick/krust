@@ -1,355 +1,208 @@
 # Krust
 
-Fault-tolerant quantum computers require real-time decoding via classical
-coprocessing. Software decoders on general-purpose CPUs usually run on Linux,
-which adds unpredictable latency (scheduling, interrupts, page faults); in
-high-performance computing, this kind of OS noise is a known cause of lost
-performance at scale [Petrini et al. 2003]. Krust is a bare-metal AArch64
-kernel for measuring how much of a decoder's tail latency comes from the OS,
-and how much a minimal kernel can remove, on inexpensive off-the-shelf boards.
+A fault-tolerant quantum computer needs a classical computer beside it that
+decodes its errors as they happen. On superconducting qubits a round of
+measurements arrives about every microsecond, and corrections that come late
+hold up the computation. Software decoders usually run under Linux, which now and
+then takes a core away from its program: for a timer tick, an interrupt, or
+another task.
 
-**Research question: How much of a quantum decoder's tail latency can a minimal
-bare-metal kernel remove, compared to tuned Linux?**
+Krust is a small AArch64 kernel that never does. It boots on a Raspberry Pi 4,
+gives three of the four cores to a union-find decoder with interrupts off, and
+measures how long every single correction takes. The same decoder, compiled from the
+same source, runs under Linux on the same board, so whatever differs is the
+operating system's doing.
 
-Recent CPU streaming decoders report p99 feedback delays two to three times the
-mean on a shared Linux host, with deadline misses that don't recur when the same
-syndrome data is replayed [Astra & Li 2026]. Krust asks how much of that tail is
-created by the operating system.
+**The question so far: how much of a decoder's tail latency comes from the
+operating system? The question next: when decoder cores are shared between logical
+qubits, how should they be scheduled?**
 
-The target is superconducting architectures, where syndrome rounds arrive
-about every microsecond, so a decoder must keep pace at that rate with bounded
-tail latency.
+## What we know so far
 
-## Status
+A Raspberry Pi 4 (4x Cortex-A72 at 1.5 GHz, no fan). Rotated surface code memory
+experiments with circuit-level noise of 0.1%, decoded in sliding windows: `d` rounds to
+commit and `d` more to look ahead. One core plays the quantum computer and sends a round
+every period. Two decoder cores look after a logical qubit each. Latency counts from
+when a window's last round was *due*. Every boot has new errors, the same for both
+systems.
 
-The decoder experiment runs on krust and, with the same code on the same
-virtual hardware, under Linux, FreeRTOS and NuttX. For the same arguments all
-report the same number of logical failures (e.g. `surf 13 50000 100000 1`
-$\to$ 893 on every run), so all do identical work: what differs is the
-operating system, and how the code is compiled for it.
+"Linux" is our own build of Raspberry Pi's kernel 6.18 with the timer tick off on the
+decoder cores (`nohz_full`), everything else kept off them (`isolcpus`), real-time
+priority and locked memory ([bench/linux/](bench/linux/)).
 
-Latest comparison, under hardware virtualization (no board yet): QEMU with
-Apple's hypervisor on the Mac (`ACCEL=hvf`), so the decoder runs natively on
-the M1's cores and only the timer and interrupt controller are emulated.
-Rotated surface code $d = 13$, code-capacity noise $p = 5\%$, 100,000 decodes,
-interrupts masked during the run; one run each.
+Latency in µs, averaged over the boots:
 
-|                | krust (core 1) | FreeRTOS (CPU 0) |
-|----------------|----------------|------------------|
-| median         | 1.08 µs        | 1.04 µs          |
-| p99            | 3.4 µs         | 3.2 µs           |
-| p99.9          | 4.8 µs         | 4.5 µs           |
-| p99.99         | 10.8 µs        | 11.1 µs          |
-| slowest decode | 26.7 µs        | 27.0 µs          |
+| Distance | Round every | Core busy | System | Boots | p50 | p99 | p99.9 | p99.99 |
+|----------|-------------|-----------|--------|-------|-----|-----|-------|--------|
+| 5  | 1 µs   | 36% | krust | 10 | 1.8  | 10.5 | 20.2 | 29.6 |
+|    |        |     | Linux | 10 | 1.8  | 10.4 | 20.0 | 29.4 |
+| 7  | 1.5 µs | 43% | krust | 3  | 4.8  | 17.8 | 31.4 | 49.4 |
+|    |        |     | Linux | 3  | 4.7  | 17.5 | 31.0 | 48.4 |
+| 9  | 1.5 µs | 57% | krust | 10 | 10.4 | 32.0 | 51.8 | 76.3 |
+|    |        |     | Linux | 10 | 10.4 | 32.8 | 55.3 | 81.3 |
+| 11 | 3 µs   | 54% | krust | 3  | 23.8 | 51.3 | 77.8 | 106.3 |
+|    |        |     | Linux | 3  | 24.8 | 53.3 | 77.4 | 104.7 |
 
-* The two match to the counter's resolution (42 ns) at the median and within
-  6% elsewhere, trading places: once interrupts are masked, neither kernel
-  adds measurable time to a decode. The decoder machine code is identical
-  (`libqecbench.a` is built from the same source for the same target).
-* So any difference between operating systems lies around the decode: timer
-  ticks, other interrupts, and handing syndromes from the core that
-  receives them to the core that decodes. That is what streaming runs
-  measure (below).
+* **Linux with the tick off is as fast as krust.** At distances 5 to 9 their average decode
+  times are within 2% of each other. At distance 11 Linux takes about 3% longer (slower on all
+  nine boots in two batches), though the tails are still about even.
+* **Most of that 3% is cache misses.** At distance 11 the decoder no longer fits in the 1 MB of L2 cache.
+  Per window, krust misses it 145 times on every boot, Linux 164 to 183 times, and more misses
+  mean slower decoding (`--count`, six boots each). Instructions, TLB misses and mispredicted
+  branches are within 1%. At distance 5 there are no L2 misses to speak of.
+* **Krust repeats itself.** From one boot to the next, krust's average decode time varies by
+  about 0.1%, Linux's by about 1%, ten times as much, at every distance we tried. At distance
+  9 (ten boots) Linux's fastest and slowest boots are 4% apart. We suspect which
+  physical pages the program gets, and so which parts of the cache it uses. Linux decides
+  that anew at every boot, and krust always gives the same ones. Not tested directly yet.
+* **The tick matters, a little.** With the tick on, the same Linux kernel takes a decoder core
+  away 900,000 times an hour, for up to 77 µs, 0.07% of the time in all. With it off: once in
+  an hour, for 9 µs, all three cores together. Krust: never in 40 minutes (`noise`).
+* **Most of the tail is the decoder itself.** Some windows hold more errors than others and
+  take longer, and the ones behind them wait. A model that knows only the decode times
+  predicts p99 and p99.9 within 7% up to a load of 60%, on both systems (`bench/tail.py`).
+* **Moving a logical qubit to another core is cheap**: 85 ns at distance 5, 120 at 7,
+  185 at 9 and about 300 at 11, on both systems. That is 1 to 4% of a window, so
+  cores that help each other out look worthwhile.
+* **One Pi looks after six logical qubits**, two on each of three cores: at distance 5 with a
+  round every 1 µs (p99.99 60 µs on krust, 63 on Linux), at distance 7 every 2 µs (79 and 81).
+  Distance 7 every 1.5 µs works too, but the cores are 86% busy and p99.99 goes to 170 to 190 µs.
+* **One core keeps up with a round every microsecond up to distance 7.** A logical qubit that
+  never stops costs a core 1.16 µs per round at distance 9 and 2.2 µs at distance 11.
 
-### Multicore streaming, krust vs tuned Linux
+What to be careful with:
 
-Syndromes arrive on a clock and several cores decode them: one core plays
-the hardware, publishing a syndrome every period into a pool of 64 shots,
-and three decoder cores pull shots from a shared lock-free queue; the
-corrections are released in order. Latency counts from when each syndrome
-was *due*, so a backlog counts as it would with real hardware. Krust
-(`mstream`) and Linux (`bench --stream`) run the same code
-([decoder/src/pool.rs](decoder/src/pool.rs),
-[decoder/src/queue.rs](decoder/src/queue.rs)). Linux is tuned for its best
-case: 5 CPUs, CPU 0 for its housekeeping, the producer and the three
-decoder threads each on their own isolated CPU, `SCHED_FIFO`, `mlockall`.
+* **Runs close to full load** (distance 9 at 1 µs, distance 11 at 2 µs) have a p99 that is
+  probably too high, on both systems. Shots come in batches, and we think that each batch
+  started with cold caches. Since commit "Warm up at the start of every batch", those shots
+  aren't recorded. The table above is from before, at loads where it makes little difference.
+* **Two builds.** Distances 9 and 11 ran on a build with larger tables than distances 5 and 7. That
+  costs both systems about 2% at distance 9, so compare systems within a row, not times across.
+* **Three decoder cores under Linux** leave no core for the program that sends the rounds: it
+  shares core 0 with Linux and is up to 3.3 ms late. Compare `ontime` there, not `latency`, as
+  the numbers for six qubits above do.
+* **One board, one decoder, simulated errors.** Union-find also makes more logical errors than
+  matching: 1.6, 2.1 and 2.7 times as many as PyMatching at distances 5, 7 and 9 (200,000
+  shots, 0.3% noise).
 
-Hardware virtualization, $d = 13$, $p = 5\%$, one syndrome every 4 µs,
-100,000 shots, two alternating runs each:
+Earlier comparisons in QEMU, with FreeRTOS and NuttX too, are in [results/](results/). They came
+to the same: once interrupts are off, nobody adds measurable time to a decode.
 
-|                       | krust             | tuned Linux        |
-|-----------------------|-------------------|--------------------|
-| latency, median       | 1.25 µs, 1.25 µs  | 1.25 µs, 1.58 µs   |
-| latency, p99          | 4.2 µs, 4.4 µs    | 3.9 µs, 13.0 µs    |
-| decode time, median   | 1.13 µs, 1.13 µs  | 1.13 µs, 1.21 µs   |
-| interrupts on decoder cores | none (masked) | 1–3 per CPU per run |
+## What's in krust
 
-* Krust and tuned Linux can't be told apart here. Linux's second run was
-  slower throughout, but so was its decode time, pure computation on an
-  isolated core that only 1–3 interrupts reached: the host, not Linux.
-  Linux's isolation works: its timer ticked only on CPU 0.
-* Tails (p99.9 and beyond) are not reported: under hardware virtualization
-  they are dominated by macOS pausing QEMU's virtual CPUs, for up to
-  several milliseconds, on every platform and with interrupts masked.
-  They wait for the Raspberry Pi, along with long runs, where Linux's
-  remaining interrupts and rare stalls would show if they matter.
-* Handing a shot to another core through the queue costs about 0.1 µs (the
-  latency median minus the decode median: 2–3 counter ticks). Two decoder cores double the
-  throughput of one (emulated); three kept up with one syndrome per
-  microsecond at $d = 13$ on average (hardware virtualization), with
-  backlogs whenever the host paused a core.
+* Boots in QEMU (`virt`, `raspi4b`) and on a Raspberry Pi 4, with a shell on the serial port
+* Identity-mapped MMU with caches, no page both writable and executable, a guard page under
+  the boot core's stack, and a page allocator that can color pages by L2 cache set (coloring
+  has been off in every result above: `kernel/src/kernel.rs`)
+* GICv2 and GICv3, found at boot; a 1 Hz tick on core 0; none on cores 1 to 3, which wait
+  for work with interrupts masked
+* The decoder: union-find [Delfosse & Nickerson 2021] for repetition and rotated surface codes,
+  and for any detector error model exported from Stim, whole or in sliding windows. The work
+  follows the number of errors, not the size of the graph. No allocation, and no floating
+  point while decoding
+* Lock-free queues between cores, and latency histograms with percentiles up to p99.99
 
-### Earlier comparison, emulated
+Commands (`help` lists the rest):
 
-Before hardware virtualization, QEMU emulated the CPU (TCG), with an older
-version of the decoder: three runs of 100,000 decodes on each platform.
+| Command | What it measures |
+|---------|------------------|
+| `decode`, `decode1` | decoding alone, shot by shot, on core 0 or 1 |
+| `stream` | shots on a clock, core 0 to core 1 |
+| `mstream` | the same with 1 to 3 decoder cores sharing the shots |
+| `wstream` | rounds on a clock, decoded in sliding windows; `3x2` is three cores with two logical qubits each |
+| `wstream ... move` | the cost of moving a logical qubit between cores |
+| `noise` | whether anything ever stops a core |
+| `hist` | the last run's whole histogram, as CSV |
 
-![Decode-time histogram and tail, krust vs tuned Linux](results/d13_sparse_decode_latency.png)
+## Layout
 
-|                | krust (core 1, interrupts masked) | tuned Linux (isolated CPU 1) |
-|----------------|-----------------------------------|------------------------------|
-| mean           | 7.7 µs                            | 8.8–9.4 µs                   |
-| p99            | 15.0 µs                           | 18.2–19.2 µs                 |
-| p99.9          | 19–20 µs                          | 24–25 µs                     |
-| p99.99         | 33–43 µs                          | 37–44 µs                     |
-| slowest decode | 61–70 µs                          | 50, 852, 961 µs              |
-
-* Krust is faster from the median to p99.9, in every run: tuned Linux takes
-  about 20% longer on average and 19–31% longer at p99.9.
-* Two of the three Linux runs stalled for 0.5–1 ms; krust never took more
-  than 70 µs. In every Linux run, 4 interrupts still reached the isolated
-  CPU (1 timer tick, 3 inter-processor interrupts); krust's decoder core
-  takes none.
-* From p99.99 on, apart from those stalls, both platforms are dominated by
-  emulator noise.
-
-Sparse cluster growth made the decoder 2.3x faster (median 16–17 µs $\to$ 7 µs in
-QEMU, with identical corrections), and that is what made the gap visible:
-Linux adds roughly the same 1–2 µs per decode either way, which was lost in
-the noise when a decode took 16 µs.
-
-These are emulated microseconds, so the sizes may not carry over to
-hardware. Part of the 1–2 µs per-decode gap could come from differences
-between the two builds or from how QEMU emulates Linux's memory mappings
-rather than from the OS, and QEMU probably inflates the cost of the
-interrupts behind Linux's stalls. The Raspberry Pi 4 port is for measuring
-both on real hardware.
-
-Since these runs, the decoder got faster again: each decode now touches only
-the state near its defects instead of resetting whole-graph arrays. In QEMU,
-alternating old and new runs, krust's mean went from 7.4–8.8 µs to 5.4 µs,
-the median from 7–8 µs to 5 µs and p99 from 15–16 µs to 14 µs, with the same
-893 failures; the fastest decode, with nothing to correct, from 3.3 to
-0.5 µs.
-
-Under emulation, comparisons stopped being able to tell platforms apart: at
-$d = 31$ every platform had a median of 27–28 µs, and millisecond stalls
-showed up even with interrupts masked, which no OS can cause. That is what
-moved the measurements to hardware virtualization.
-
-An earlier comparison, with the previous decoder, found stock Linux's p99.9
-at 3–7x its median, against about 2.5x for tuned Linux and krust, so tuned
-Linux is the baseline to beat.
-
-Setup: QEMU `virt` on an M1 Mac. Emulated: GICv2, 2× Cortex-A57, the counter
-advancing in 1 µs steps, so every time is rounded to a microsecond. Hardware
-virtualization: GICv3 (the only one QEMU emulates under Apple's
-hypervisor), the host's cores, a 24 MHz counter (42 ns per tick). Both:
-1,000 untimed warm-up decodes before each run; Linux is Debian 13's 6.12
-kernel with the
-benchmark as `/init`, CPU 1 isolated (`isolcpus`, `nohz_full`, `rcu_nocbs`),
-`SCHED_FIFO` and `mlockall`. Raw data in [results/](results/), plotted by
-[bench/plot.py](bench/plot.py); details and caveats in
-[bench/README.md](bench/README.md).
-
-### Correctness
-
-The decoder's answers are checked independently of the timing (commands
-under [Building and running](#building-and-running)):
-
-* Every shot of the published run was re-decoded by an exact minimum-weight
-  decoder, written separately in Python from the textbook definition of the
-  code ([bench/mwpm_check.py](bench/mwpm_check.py)). All 100,000 union-find
-  corrections are valid and their logical outcomes match. Union-find fails
-  about twice as often (893 vs 468 failures), the known price of its speed.
-* Every error of up to (d − 1)/2 qubits is corrected, as union-find
-  guarantees: all errors of up to 3 qubits at distances up to 13, and every
-  straight run of errors plus 300,000 tightly packed ones at distances 5 to
-  31 ([bench/examples/lowweight.rs](bench/examples/lowweight.rs)).
-* The threshold is between 9.5% and 10%, close to the 9.9% that Delfosse and
-  Nickerson report for the toric code.
-* Sparse growth is checked shot by shot against the original full-scan
-  growth, and the whole decode against the original full-graph method
-  (fresh workspace, full-scan growth, peeling over the whole graph); both
-  originals are kept in the tests as references.
-
-### Next
-
-1. Real hardware: the same experiments on a Raspberry Pi 4 (Cortex-A72),
-   krust against tuned Linux (and `PREEMPT_RT`), in long runs, reported as
-   the fastest sustainable round rate, how often a correction misses a
-   latency budget (1, 2, 5, 10 µs after its syndrome was due), and the
-   worst stall, with its cause.
-2. Measurement errors and sliding windows: syndromes as rounds, decoded in
-   overlapping windows spread over the decoder cores. Plan:
-   [docs/windows.md](docs/windows.md).
-3. Syndromes in from a peripheral (SPI/GPIO) and decisions out on a pin,
-   timed from outside with a logic analyzer.
-4. PyMatching (sparse blossom) on krust, which needs a heap, floating point
-   and a C++ runtime.
-
-
-## Features
-
-### Working:
-
-* Exception handling
-* GICv2 and GICv3 interrupt handling (timer, UART receive), the version
-  detected at boot
-* Timer tick on the EL1 virtual timer (as Linux and FreeRTOS), which runs
-  natively under a hypervisor
-* Memory management unit with identity mapping and caches
-* Per-section memory permissions (W^X)
-* Stack guard page
-* Page allocator
-* Dedicated decoder cores (1, 2 and 3, interrupts masked); cores 2 and 3
-  wait with WFE between runs and are started only if the machine has them
-* Shell commands:
-    * Address peeking, poking, and translation
-    * Memory layout
-    * Allocate/free page
-    * SMP info
-    * Cross-core job round trip (`ping`)
-    * Decoding runs (`decode`, `decode1`) and their histograms (`hist`)
-    * Streaming runs (`stream`): core 0 publishes a syndrome every period,
-      core 1 decodes them as they arrive; latency from when each syndrome
-      was due to its correction (so a backlog counts, as it would with real
-      hardware), decode time, and whether the producer kept to schedule
-      (`hist latency`)
-    * Multicore streaming runs (`mstream`): the same with 1–3 decoder
-      cores pulling shots from a shared lock-free queue, and core 0
-      releasing the corrections in order (`hist decoded`)
-    * Sliding-window runs (`wstream`): core 0 publishes the rounds of a
-      detector error model on a clock, and 1–3 decoder cores decode them
-      window by window, each looking after 1–4 logical qubits (`3x2`: three
-      cores with two each); latency from when a window's last round was due,
-      and what it would have been with every round on time (`hist ontime`)
-* Spin locks
-* Job queue
-* Union-find decoder [Delfosse & Nickerson 2021] for repetition and rotated
-  surface codes (d ≤ 31), code-capacity noise, with sparse growth: each
-  round touches only the frontiers of odd clusters, not the whole graph;
-  and each decode touches only the state near its defects, putting back
-  just that afterwards, so its cost follows the number of defects rather
-  than the size of the graph
-* Latency histograms (min, p50, p99, p99.9, p99.99, max), with a full
-  CSV dump for plotting (`hist`)
-* Untimed warm-up before every timed run
-* Linux benchmark: the same decoder code under stock and tuned Linux
-  ([bench/](bench/)), including multicore streaming (`--stream NS
-  --decoders K`, the producer and each decoder thread on its own CPU)
-* FreeRTOS benchmark: the same decoder machine code under FreeRTOS, in the
-  same virtual machine, with a 1 kHz tick or interrupts masked, and
-  streaming with a bare-metal producer on CPU 1
-  ([bench/freertos/](bench/freertos/))
-* Hardware virtualization on the Mac (`ACCEL=hvf`) for krust, Linux and
-  FreeRTOS
-* NuttX benchmark: the same decoder machine code under NuttX (SMP, decoder
-  pinned to CPU 1, with a 1 kHz tick, tickless, or interrupts masked), in the
-  same virtual machine ([bench/nuttx/](bench/nuttx/)); tested, not yet run on
-  the Mac
-
-### In progress:
-
-* Raspberry Pi 4 port: entry at EL2, board addresses and timer frequency,
-  cache maintenance when starting core 1
-* Decoder: a more compact data layout (16-bit indices), which matters most
-  on hardware, where it halves the cache footprint
-* Measurement: one shared clock routine for both platforms, and cycle-counter
-  timing for real hardware
-
-### Planned:
-
-* Streaming decoding: measurement errors and sliding windows
-  ([docs/windows.md](docs/windows.md))
-* Tracing the interrupts that still reach Linux's isolated CPU
-* `PREEMPT_RT` Linux comparison
-* Syndrome input from an external source (GPIO/SPI)
-* Heap allocation
-* C++ stdlib + pymatching port
-* Weighted growth and smarter peeling, for accuracy closer to matching
-
-## Repository layout
-
-* `kernel/`: krust itself (`no_std`; linked into `bin/kernel.elf`)
-* `decoder/`: union-find decoder, codes, noise simulation and latency
-  histogram (`no_std`; shared by the kernel and the bench)
-* `bench/`: the same experiment as a Linux program, a script that boots it in
-  QEMU under stock or tuned Linux, the correctness checks (`examples/`,
-  `mwpm_check.py`) and the plotting script (`plot.py`)
-* `bench/freertos/`: the same experiment under FreeRTOS in QEMU
-* `bench/nuttx/`: the same experiment under NuttX in QEMU
-* `qecbench/`: the experiment as a C library (`libqecbench.a`), so other
-  operating systems run the decoder krust runs
-* `results/`: raw logs and figures
+* `kernel/`: krust itself. `kernel/smoke.py` and `kernel/integ.py` test it in QEMU
+* `kcore/`: the parts of the kernel that can be tested on the host
+* `decoder/`: the decoder, the codes, the noise and the streaming runs (`no_std`, shared by
+  everything below)
+* `bench/`: the same experiments as a Linux program, and the scripts that run batches on the Pi,
+  plot them and predict them. [bench/README.md](bench/README.md) has the details
+* `bench/linux/`: our Linux kernels. `bench/freertos/`, `bench/nuttx/`: the same under FreeRTOS
+  and NuttX, with the decoder as a C library from `qecbench/`
+* `tools/dem_export.py`: from Stim to a file that the decoder reads
+* `results/`: figures and logs of the QEMU runs. Logs from the Pi aren't in the repository
 
 ## Building and running
 
-Requirements:
+You need `rustc` with the `aarch64-unknown-none-softfloat` target, `clang` (for `boot.S`),
+`aarch64-elf-gcc` and `aarch64-elf-binutils` (Homebrew has them) and `qemu-system-aarch64`. The
+bench needs the target `aarch64-unknown-linux-musl`, and the scripts Python 3 with the
+packages in `requirements.txt`.
 
-* `rustc` with the `aarch64-unknown-none-softfloat` target (`rustup target add aarch64-unknown-none-softfloat`) (FP/SIMD not touched)
-* `clang` (for boot.S)
-* `aarch64-elf-binutils` and `aarch64-elf-gcc` (for linking; on macOS via Homebrew)
-* `qemu-system-aarch64`
-* For the Linux benchmark: the `aarch64-unknown-linux-musl` target and Python 3
-* For the checks and plots: Python 3 with `networkx`, `matplotlib` and `numpy`
-
-`make qemu` builds krust and boots it. At the shell:
-
-```
-decode1 surf 13 50000 100000 1  # code, distance, error rate (ppm), shots, seed; on core 1
-hist                            # the last run's full histogram, as CSV
-decode surf 13 50000 100000 1   # the same on core 0, with timer interrupts on
-stream surf 13 50000 100000 1 10000   # streaming: one syndrome every 10 µs, core 0 -> core 1
-mstream surf 13 50000 100000 1 4000 3 # the same with 3 decoder cores (SMP=4 bench/krust.sh)
-```
-
-These are the figure's arguments: every run must report 893 logical
-failures.
-Each run starts with 1,000 untimed warm-up shots (an optional sixth
-argument changes the number).
-
-The same experiment under Linux, in the same virtual machine:
+In QEMU:
 
 ```sh
-bench/run.sh tuned surf 13 50000 100000 1 --dump | tee results/tuned-1.txt   # or stock, pinned, native
-SMP=5 bench/run.sh tuned surf 13 50000 100000 1 --stream 4000 --decoders 3       # multicore streaming
+make qemu
 ```
 
-And under FreeRTOS (the first run fetches FreeRTOS-Kernel):
+```
+krust> decode1 surf 13 50000 100000 1     # code, distance, errors per million, shots, seed
+krust> mstream surf 13 50000 100000 1 4000 3    # a shot every 4 µs, three decoder cores
+```
+
+Both must report 893 logical failures. So must every other platform: the same arguments
+always mean the same errors. QEMU's times mean nothing.
+
+Sliding windows need an experiment, which is built into the kernel:
 
 ```sh
-bench/freertos/run.sh irqoff surf 13 50000 100000 1 --dump | tee results/freertos-irqoff-1.txt   # or tick
-bench/freertos/run.sh tick surf 13 50000 100000 1 --stream 10000   # streaming
+python3 tools/dem_export.py --distance 5 --rounds 50 --p 0.001 -o d5r50.dem
+KRUST_DEM=d5r50.dem make qemu
 ```
 
-Under hardware virtualization on a Mac (QEMU with Apple's hypervisor:
-the host's cores, and a GICv3, which krust detects at boot), prefix
-`ACCEL=hvf` to any of the scripts; for krust, `bench/krust.sh` is
-`make qemu` with that option:
+```
+krust> wstream 1000 1 30000 5 5 2       # shots, seed, ns per round, commit, look ahead, cores
+```
+
+On the Raspberry Pi, one script builds everything, boots krust and Linux in turn, and collects
+the logs. The Pi's own system stays as it is. What it needs is in
+[bench/README.md](bench/README.md#batches-on-the-raspberry-pi):
 
 ```sh
-ACCEL=hvf bench/krust.sh                                         # boot log: "GICv3 initialized."
-ACCEL=hvf bench/freertos/run.sh irqoff surf 13 50000 100000 1    # "counter 24000000 Hz"
+python3 bench/batch.py check
+python3 bench/batch.py run results/pi4/d9 --dem d9r35.dem --window 9,9 \
+    --periods 3000,1500 --systems krust,nohz --boots 3
+python3 bench/batch.py summary results/pi4/d9     # a table
+python3 bench/compare.py results/pi4/d9           # figures
+python3 bench/tail.py results/pi4/d9              # what the model says
 ```
 
-And under NuttX (the first run fetches and builds NuttX; setup in
-[bench/nuttx/README.md](bench/nuttx/README.md)):
+## Tests
 
 ```sh
-bench/nuttx/run.sh irqoff surf 13 50000 100000 1 --dump | tee results/nuttx-irqoff-1.txt   # or pinned, tickless, default
+cargo test --workspace --exclude krust            # decoder, bench, kcore
+python3 -m unittest discover -s bench             # the scripts
+make && python3 kernel/smoke.py                   # krust in QEMU, every command
+
+# krust and the bench on the same experiment: must agree on every logical failure
+cargo run --release -p bench --example surface_dem -- 5 14 0.02 > small.dem
+KRUST_DEM=small.dem make && cargo build --release -p bench
+python3 kernel/integ.py small.dem
 ```
 
-Checking and plotting, on the host (Python needs `networkx`, `matplotlib`
-and `numpy`):
+Checks of the decoder that don't share its code:
 
-```sh
-cargo test -p decoder        # unit tests, including sparse vs full-scan growth
-cargo run --release -p bench --example replay -- 13 50000 100000 1 shots.txt   # 893 failures, 0 invalid
-python3 bench/mwpm_check.py 13 shots.txt                    # independent minimum-weight check, ~4 min
-cargo run --release -p bench --example lowweight -- 13 3 300000                 # 0 failures expected
-python3 bench/plot.py results/krust.txt results/tuned-sparse*.txt -o results/d13_sparse_decode_latency.png
-```
+* An exact minimum-weight decoder, written separately from the textbook definition
+  ([bench/mwpm_check.py](bench/mwpm_check.py)), went over all 100,000 shots of `surf 13 50000`.
+  Every union-find correction was valid. It failed 893 times, the exact decoder 468.
+* Every pattern of up to (d − 1)/2 errors is corrected, as union-find guarantees: all of them at
+  small distances, hundreds of thousands of the worst at larger ones
+  ([bench/examples/lowweight.rs](bench/examples/lowweight.rs)). The same holds with measurement
+  errors, in windows of several shapes (`decoder/src/window.rs`).
+* The threshold is between 9.5% and 10%, close to the 9.9% that Delfosse and Nickerson report for
+  the toric code.
+
+## Next
+
+1. Run distance 9 at 1 µs with and without the new warm-up, to settle the cold start.
+2. A qubit that never stops, in place of batches of shots.
+3. A shared scheduler: any decoder core takes whichever qubit's window is most urgent. Compare it
+   with fixed cores, on krust and on Linux.
 
 ## AI usage disclosure
 
@@ -359,14 +212,16 @@ This work was conducted with assistance from Claude Code and ChatGPT.
 
 Licensed under the Apache License, Version 2.0. See LICENSE.
 
-## References and further reading
+## References
 
 * GPT-6.2-Astra and R. Li, "Practical Streaming Decoding of Surface Codes on a Single CPU," [arXiv:2612.16049](https://arxiv.org/abs/2612.16049) (2026).
+* M. Ye, A. Maksymov and N. Delfosse, "Real-Time Decoder for a MegaQuOp Quantum Computer Using a Single CPU," [arXiv:2608.25027](https://arxiv.org/abs/2608.25027) (2026).
 * L. Lao et al., "Real-time decoding of quantum error correction codes using high-performance computing," [arXiv:2608.03948](https://arxiv.org/abs/2608.03948) (2026).
 * Y. Chen et al., "Real-Time Quantum Error Correction System Stack: Architecture, Algorithms, and Engineering Practice," [arXiv:2605.30765](https://arxiv.org/abs/2605.30765) (2026).
-* M. Ye, A. Maksymov and N. Delfosse, "Real-Time Decoder for a MegaQuOp Quantum Computer Using a Single CPU," [arXiv:2608.25027](https://arxiv.org/abs/2608.25027) (2026).
-* F. Battistel et al., "Real-Time Decoding for Fault-Tolerant Quantum Computing: Progress, Challenges and Outlook," [arXiv:2303.00054](https://arxiv.org/abs/2303.00054) (2023).
 * Google Quantum AI and Collaborators, "Quantum error correction below the surface code threshold," Nature (2025), [arXiv:2408.13687](https://arxiv.org/abs/2408.13687).
-* O. Higgott and C. Gidney, "Sparse Blossom: correcting a million errors per core second with minimum-weight matching," Quantum 9, 1600 (2025) [arXiv:2303.15933](https://arxiv.org/abs/2303.15933).
-* N. Delfosse and N. H. Nickerson, "Almost-linear time decoding algorithm for topological codes," Quantum 5, 595 (2021) [arXiv:1709.06218](https://arxiv.org/abs/1709.06218).
+* L. Skoric et al., "Parallel window decoding enables scalable fault tolerant quantum computation," Nature Communications (2023), [arXiv:2209.08552](https://arxiv.org/abs/2209.08552).
+* F. Battistel et al., "Real-Time Decoding for Fault-Tolerant Quantum Computing: Progress, Challenges and Outlook," [arXiv:2303.00054](https://arxiv.org/abs/2303.00054) (2023).
+* O. Higgott and C. Gidney, "Sparse Blossom: correcting a million errors per core second with minimum-weight matching," Quantum 9, 1600 (2025), [arXiv:2303.15933](https://arxiv.org/abs/2303.15933).
+* N. Delfosse and N. H. Nickerson, "Almost-linear time decoding algorithm for topological codes," Quantum 5, 595 (2021), [arXiv:1709.06218](https://arxiv.org/abs/1709.06218).
+* N. Delfosse, "Hierarchical decoding to reduce hardware requirements for quantum computing," [arXiv:2001.11427](https://arxiv.org/abs/2001.11427) (2020).
 * F. Petrini, D. J. Kerbyson, and S. Pakin, "The Case of the Missing Supercomputer Performance: Achieving Optimal Performance on the 8,192 Processors of ASCI Q," SC '03, p. 55, 2003.
