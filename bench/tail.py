@@ -182,15 +182,16 @@ class Queue:
         """The rate r, per microsecond, at which the tail falls off: the solution of
         E[exp(2 r X)] = exp(r T), or of E[exp(r X)]^2 = exp(r T) if neighbours
         shared nothing. None if the decoder can't keep up."""
-        x = np.arange(self.n) * self.step
+        some = np.flatnonzero(self.group)
+        group, x = self.group[some], some * self.step
         t = commit * period - self.gap
-        if 2 * (self.group @ x) >= t:
+        if 2 * (group @ x) >= t:
             return None
 
         def excess(r):
             a = (1 if independent else 2) * r * x
             top = a.max()
-            log = top + math.log(self.group @ np.exp(a - top))
+            log = top + math.log(group @ np.exp(a - top))
             return (2 if independent else 1) * log - r * t
         low, high = 0.0, 1.0
         while excess(high) < 0:

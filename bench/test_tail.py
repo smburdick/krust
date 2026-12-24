@@ -88,7 +88,15 @@ class Tail(unittest.TestCase):
         a, b = np.searchsorted(-beyond, [-1e-2, -1e-4])
         rate = math.log(beyond[a] / beyond[b]) / ((b - a) * STEP)
         self.assertAlmostEqual(rate / q.decay(5, 0.8), 1, delta=0.03)
-        self.assertIsNone(q.decay(5, 0.5))  # 2.6 us of work every 2.5 us
+        self.assertIsNone(q.decay(5, 0.5))  # 2.7 us of work every 2.5 us
+        # An easy case by hand: X is 0 or 1 us with even odds, T = 1.5 us, so with
+        # z = exp(2 r / 4): (1 + z^4) / 2 = z^3
+        coin = np.zeros(N)
+        coin[[0, round(1 / STEP)]] = 0.5
+        q = tail.Queue(coin, STEP, model.layout(50, 5, 5), 50)
+        z = math.exp(q.decay(5, 0.3) / 2)
+        self.assertAlmostEqual((1 + z ** 4) / 2, z ** 3, 5)
+        self.assertGreater(z, 1.01)
 
     def test_a_cold_start_and_a_gap(self):
         warm = self.queue().latency(0.6, 100)
