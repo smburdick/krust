@@ -92,6 +92,7 @@ SYSTEMS = {
     "rt": "RT Linux",
     "nohz-off": "our build, tick on",
     "nohz": "no-tick Linux",
+    "nohz-bare": "no-tick Linux, nothing else running",
     "nohz-contig": "no-tick Linux, contiguous memory",
     "nohz-work": "no-tick Linux with other work",
     "nohz-rt": "no-tick RT Linux",

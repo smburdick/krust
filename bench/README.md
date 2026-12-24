@@ -142,7 +142,9 @@ python3 bench/batch.py run results/pi4/d9-work --systems krust,nohz,nohz-work \
 `--busy` gives the core that is left over the worst neighbour we could think of, the
 same one on krust and Linux (`decoder/src/load.rs`): it shows what sharing the L2 cache
 and the memory costs. `nohz-work` is Linux with ordinary programs on core 0 instead,
-which also keep the kernel busy; krust has nothing like it. `--clock 600` runs the cores
+which also keep the kernel busy; krust has nothing like it. `nohz-bare` is the opposite:
+no desktop, services or timers either. Before and after the runs of each boot,
+`boots.jsonl` notes what else was running (`others`). `--clock 600` runs the cores
 of either system more slowly, but not the memory.
 
 A core that stops for a millisecond once in an hour won't show in a run of a few

@@ -105,6 +105,9 @@ QUIET = [
     "sysctl -w vm.compact_unevictable_allowed=0",  # leave locked memory where it is
     "swapoff -a",
 ]
+# timer_migration=0 leaves a timer on the core that set it. Without a tick, the kernel
+# moves timers away from the decoder cores by itself, and this would stop it.
+NO_TICK_QUIET = [command for command in QUIET if "timer_migration" not in command]
 # Things that run now and then, and share the L2 cache and memory with us. Each
 # may not be installed, so failing to stop one is fine.
 SERVICES = ("apt-daily.timer apt-daily-upgrade.timer man-db.timer fstrim.timer "
@@ -113,6 +116,8 @@ SERVICES = ("apt-daily.timer apt-daily-upgrade.timer man-db.timer fstrim.timer "
 BARE = [
     "systemctl isolate multi-user.target",  # no desktop
     f"for s in {SERVICES}; do systemctl stop $s 2>/dev/null; done; true",
+    'systemctl stop "*.timer"; true',  # and whatever else would start by the clock
+    "! systemctl -q is-active graphical.target",  # did the desktop go?
 ]
 
 
@@ -160,6 +165,11 @@ LINUX = {
                             "/sys/devices/system/cpu/nohz_full", get=OURS),
     "nohz": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz.img",
                   proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS),
+    # nohz with as little else running as we know how: Linux at its best
+    "nohz-bare": linux(NO_TICK + " rcupdate.rcu_normal_after_boot=1 mitigations=off nokaslr",
+                       TUNED, fair_server=False, root=NO_TICK_QUIET + BARE,
+                       kernel="kernel8_nohz.img",
+                       proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS),
     # nohz with the decoder's memory in one piece, as krust has it
     "nohz-contig": linux(NO_TICK, TUNED + " --contiguous", fair_server=False,
                          kernel="kernel8_nohz.img",
@@ -243,6 +253,19 @@ class Pi:
         return dict(temp_c=float(temp[1]) if temp else None,
                     throttled=flags[1] if flags else None)
 
+    def others(self):
+        """What else this Linux runs, to explain a bad run with. Asking is work for
+        the Pi too, so never during a run."""
+        def lines(command):
+            return [line.strip() for line in self.try_sh(command)[1].splitlines()]
+        return dict(
+            image=lines("cat /etc/rpi-issue"),  # stage2 is the one without a desktop
+            desktop=lines("systemctl is-active graphical.target"),
+            services=[line.split()[0] for line in lines(
+                "systemctl list-units --type=service --state=running --no-legend --plain") if line],
+            timers=lines("systemctl list-timers --all --no-legend --no-pager"),
+            busiest=lines("ps -eo cputimes,comm --sort=-cputimes | head -n 15"))
+
     def boot_linux(self, setup, settle, clock):
         """Boot into one of the LINUX setups, and run the cores at `clock` MHz.
         Returns a description of it."""
@@ -286,6 +309,7 @@ class Pi:
         if setup["work"]:
             self.sh("sudo -n systemd-run -q --unit=batch-work -p CPUAffinity=0 "
                     f"sh -c '{setup['work']}'")
+        others = self.others()
         say(f"  Linux is up; letting it settle for {settle} s")
         time.sleep(settle)
         other_clocks = self.sh("vcgencmd measure_clock core || true; "
@@ -301,6 +325,7 @@ class Pi:
             uname=self.sh("uname -a").strip(),
             cmdline=" ".join(running),
             ignored=ignored,
+            others=others,
             fair_server=self.sh("sudo -n sh -c 'cat /sys/kernel/debug/sched/fair_server/"
                                 "cpu*/runtime' 2>/dev/null || true").split(),
             clock_khz=khz,
@@ -536,6 +561,7 @@ def run_linux(a, pi, system, boot, periods):
               *([f"on core 0 meanwhile: {setup['work']}"] if setup["work"] else [])])
         if h["throttled"] not in (None, "0x0"):
             say(f"  WARNING: the firmware reports throttling or low voltage ({h['throttled']})")
+    about["others_after"] = pi.others()
     return about
 
 

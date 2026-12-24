@@ -579,6 +579,41 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.write("stubs/systemctl", FAILS)
         self.assertIn("the other work stopped", self.batch(*args)[1])
 
+    def test_bare(self):
+        args = (*self.small_dem(), "--systems", "nohz-bare")
+        self.write("boot/firmware/kernel8_nohz.img", "")
+        self.write("sys/devices/system/cpu/nohz_full", "1-3\n")
+        self.write("stubs/systemctl", """#!/bin/sh
+echo "systemctl $*" >>FAKE/root
+case "$*" in
+  "-q is-active graphical.target") exit 3;;
+  "is-active graphical.target") echo inactive; exit 3;;
+  list-units*) echo "ssh.service loaded active running OpenBSD Secure Shell server";;
+  list-timers*) echo "- - Thu 2026-12-24 00:00:03 logrotate.timer logrotate.service";;
+esac
+""".replace("FAKE", self.fake))
+        out, error = self.batch(*args)
+        self.assertIsNone(error, out)
+        did = self.read("root")
+        self.assertIn("systemctl isolate multi-user.target", did)
+        self.assertIn("systemctl stop *.timer", did)
+        self.assertIn("vm.stat_interval=3600", did)
+        self.assertNotIn("timer_migration", did)
+        self.assertNotIn("is-active graphical.target", out)  # the desktop is gone
+        for word in batch.NO_TICK.split() + ["mitigations=off", "nokaslr"]:
+            self.assertIn(word, self.read("boot/firmware/cmdline-batch.txt").split())
+        boot = json.loads(self.read("results/boots.jsonl"))
+        for when in ("others", "others_after"):
+            self.assertEqual(boot[when]["desktop"], ["inactive"])
+            self.assertEqual(boot[when]["services"], ["ssh.service"])
+            self.assertIn("logrotate.timer", boot[when]["timers"][0])
+        # and if it stays, the batch says so
+        shutil.rmtree(self.dir)
+        self.write("stubs/systemctl", "#!/bin/sh\n")
+        out, error = self.batch(*args)
+        self.assertIn("had no effect here", out)
+        self.assertIn("is-active graphical.target", out)
+
     def test_clock(self):
         args = (*self.small_dem(), "--systems", "krust,tuned", "--clock", "1000")
         policy = "sys/devices/system/cpu/cpufreq/policy0/"
