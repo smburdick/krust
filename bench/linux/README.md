@@ -24,12 +24,14 @@ ssh -t sam@pauli.lan 'tar xf nohz.tar.xz && sudo nohz/install.sh'
 That puts it next to the Pi's own kernel, which stays the default.
 `bench/batch.py` boots it, one boot at a time:
 
-| `--systems` | Kernel    |                                                         |
-|-------------|-----------|---------------------------------------------------------|
-| `nohz-off`  | `nohz`    | set up like `tuned`, without `nohz_full=`. The control: |
-|             |           | `tuned` against this is what *our build* changes        |
-| `nohz`      | `nohz`    | the tick stopped on cores 1 to 3                        |
-| `nohz-rt`   | `nohz_rt` | the same, with PREEMPT_RT                               |
+| `--systems`   | Kernel    |                                                           |
+|---------------|-----------|-----------------------------------------------------------|
+| `nohz-off`    | `nohz`    | set up like `tuned`, without `nohz_full=`. The control:   |
+|               |           | `tuned` against this is what *our build* changes          |
+| `nohz`        | `nohz`    | the tick stopped on cores 1 to 3                          |
+| `nohz-contig` | `nohz`    | the same, with the decoder's tables in one piece of       |
+|               |           | physical memory, as on krust (`bench --contiguous`)       |
+| `nohz-rt`     | `nohz_rt` | `nohz` with PREEMPT_RT                                    |
 
 If one doesn't boot, unplug the Pi and plug it back in: it comes up with its own
 kernel. `sudo nohz/install.sh --remove` takes a kernel off the Pi again.

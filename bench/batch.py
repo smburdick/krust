@@ -153,6 +153,10 @@ LINUX = {
                             "/sys/devices/system/cpu/nohz_full", get=OURS),
     "nohz": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz.img",
                   proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS),
+    # nohz with the decoder's memory in one piece, as krust has it
+    "nohz-contig": linux(NO_TICK, TUNED + " --contiguous", fair_server=False,
+                         kernel="kernel8_nohz.img",
+                         proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full", get=OURS),
     "nohz-rt": linux(NO_TICK, TUNED, fair_server=False, kernel="kernel8_nohz_rt.img",
                      proof="grep -q 1-3 /sys/devices/system/cpu/nohz_full && "
                            "uname -v | grep -q PREEMPT_RT", get=OURS),

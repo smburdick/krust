@@ -33,6 +33,7 @@ use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed};
 use decoder::sim::{self, Code, Scratch};
 use decoder::window::{self, Windows};
+use std::sync::Mutex;
 
 const USAGE: &str = "\
 usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
@@ -50,6 +51,10 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   --cpu N     pin to CPU N            (Linux)
   --fifo      SCHED_FIFO priority 50, RT throttling off  (Linux, root)
   --mlock     lock all memory          (Linux, root)
+  --contiguous  the tables and each thread's working memory in one contiguous
+              piece of physical memory, as on krust. Usually Linux gives a
+              program pages from anywhere, and which ones decides what the L2
+              cache can hold at once     (Linux, root)
   --stream NS krust's mstream: a syndrome every NS ns (0: as fast as
               they're taken), decoded by --decoders threads as they arrive
               With --dem and --window, krust's wstream: a round every NS ns
@@ -84,6 +89,7 @@ struct Opts {
     cpu: Option<usize>,
     fifo: bool,
     mlock: bool,
+    contiguous: bool,
     stream: Option<u64>, // period in ns
     decoders: usize,
     qubits: usize, // for each decoder
@@ -97,6 +103,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
     let (mut qubits, mut noise, mut moves) = (1, None, false);
+    let mut contiguous = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -121,6 +128,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--fifo" => fifo = true,
             "--mlock" => mlock = true,
+            "--contiguous" => contiguous = true,
             "--stream" => {
                 let v = it.next().ok_or("--stream needs a period in ns")?;
                 stream = Some(v.parse().map_err(|_| format!("bad period: {v}"))?);
@@ -217,6 +225,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         cpu,
         fifo,
         mlock,
+        contiguous,
         stream,
         decoders,
         qubits,
@@ -259,37 +268,87 @@ mod clock {
     }
 }
 
-/// A `T` on the heap, built in place by `init_at`. `Box::new(T::new())` may
-/// build it on the stack first, and the decoder's structs are over a megabyte
-/// each, which overflows a thread's stack.
+/// The large structs that `placed` made: where each is and its size, for
+/// `print_memory`.
+static PLACED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// With --contiguous, what is left of the one piece: from where to where.
+static PIECE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+/// Each struct starts on a page of its own, whatever the size of a page is.
+const PLACE_ALIGN: usize = 16384;
+
+/// Room for `--contiguous`: the tables, and working memory for `threads` threads.
+fn reserve_contiguous(threads: usize) -> Result<(), String> {
+    let room = |size: usize| size.next_multiple_of(PLACE_ALIGN);
+    let len =
+        room(size_of::<Dem>()) + room(size_of::<Windows>()) + threads * room(size_of::<Scratch>());
+    let start = sys::contiguous(len + PLACE_ALIGN)
+        .map_err(|e| format!("--contiguous: no {} KB in one piece: {e}", len / 1024))?;
+    *PIECE.lock().unwrap() = Some((start as usize, start as usize + len + PLACE_ALIGN));
+    Ok(())
+}
+
+/// A `T` built in place by `init_at`, for the rest of the program.
+/// `Box::new(T::new())` may build it on the stack first, and the decoder's
+/// structs are over a megabyte each, which overflows a thread's stack.
 ///
 /// # Safety
 /// `init_at` must initialize the whole `T` it is given.
-unsafe fn boxed<T>(init_at: impl FnOnce(*mut T)) -> Box<T> {
+unsafe fn placed<T>(init_at: impl FnOnce(*mut T)) -> &'static mut T {
     let layout = std::alloc::Layout::new::<T>();
-    let p = std::alloc::alloc(layout) as *mut T;
+    let p = match PIECE.lock().unwrap().as_mut() {
+        Some((next, end)) => {
+            let p = next.next_multiple_of(PLACE_ALIGN.max(layout.align()));
+            *next = p + layout.size();
+            assert!(*next <= *end, "--contiguous: more structs than expected");
+            p as *mut T
+        }
+        None => std::alloc::alloc(layout) as *mut T,
+    };
     if p.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
     init_at(p);
-    Box::from_raw(p)
+    PLACED.lock().unwrap().push((p as usize, layout.size()));
+    &mut *p
 }
 
-fn boxed_scratch() -> Box<Scratch> {
+/// How the large structs lie in physical memory. Without --contiguous it's up to
+/// Linux, and differs from boot to boot.
+fn print_memory() {
+    let placed = PLACED.lock().unwrap();
+    let pieces = if PIECE.lock().unwrap().is_some() {
+        Some(1) // what Linux promised: it doesn't let a program look at this memory
+    } else {
+        placed
+            .iter()
+            .map(|&(at, len)| sys::physical_pieces(at, len))
+            .sum()
+    };
+    if let Some(pieces) = pieces {
+        println!(
+            "bench: memory: {} structs, {} KB, in {pieces} contiguous piece{}",
+            placed.len(),
+            placed.iter().map(|&(_, len)| len).sum::<usize>() / 1024,
+            if pieces == 1 { "" } else { "s" }
+        );
+    }
+}
+
+fn placed_scratch() -> &'static mut Scratch {
     // Safety: init_at initializes all of it.
     unsafe {
-        boxed(|p| {
+        placed(|p| {
             Scratch::init_at(p);
         })
     }
 }
 
 /// Read and parse a DEM file.
-fn load_dem(path: &str) -> Result<Box<Dem>, String> {
+fn load_dem(path: &str) -> Result<&'static mut Dem, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     // Safety: init_at initializes all of it.
-    let mut dem = unsafe {
-        boxed(|p| {
+    let dem = unsafe {
+        placed(|p| {
             Dem::init_at(p);
         })
     };
@@ -298,10 +357,10 @@ fn load_dem(path: &str) -> Result<Box<Dem>, String> {
 }
 
 /// Cut a DEM into windows.
-fn cut(dem: &Dem, commit: usize, buffer: usize) -> Result<Box<Windows>, String> {
+fn cut(dem: &Dem, commit: usize, buffer: usize) -> Result<&'static mut Windows, String> {
     // Safety: init_at initializes all of it.
-    let mut windows = unsafe {
-        boxed(|p| {
+    let windows = unsafe {
+        placed(|p| {
             Windows::init_at(p);
         })
     };
@@ -312,9 +371,12 @@ fn cut(dem: &Dem, commit: usize, buffer: usize) -> Result<Box<Windows>, String> 
 }
 
 /// The files and tables that the options ask for.
-type Loaded = (Option<Box<Dem>>, Option<Box<Windows>>);
+type Loaded = (Option<&'static mut Dem>, Option<&'static mut Windows>);
 
 fn load(o: &Opts) -> Result<Loaded, String> {
+    if o.contiguous {
+        reserve_contiguous(o.decoders + 1)?;
+    }
     let dem = o.dem.as_deref().map(load_dem).transpose()?;
     let windows = match (&dem, o.window) {
         (Some(dem), Some((commit, buffer))) => Some(cut(dem, commit, buffer)?),
@@ -346,6 +408,7 @@ fn main() {
         Ok(opts) => match load(&opts) {
             Ok((dem, windows)) => {
                 run(&opts, dem.as_deref(), windows.as_deref());
+                print_memory();
                 0
             }
             Err(e) => {
@@ -394,6 +457,9 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
         report("mlockall", sys::lock_memory());
         config.push("mlock".into());
     }
+    if o.contiguous {
+        config.push("contiguous".into());
+    }
     if o.fifo {
         report("RT throttling off", sys::disable_rt_throttling());
         // Decoder threads set their own priority (`settle`). This thread is the
@@ -428,7 +494,7 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
     let cs_before = sys::context_switches();
     let cpu_before = sys::current_cpu();
 
-    let mut scratch = boxed_scratch();
+    let scratch = placed_scratch();
     let mut hist = Box::new(Histogram::new());
     let fails = match (dem, windows) {
         (Some(dem), Some(windows)) => window::run(
@@ -437,19 +503,11 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
             o.n,
             o.seed,
             o.warmup,
-            &mut scratch,
+            scratch,
             &mut hist,
             clock::now,
         ),
-        (Some(dem), None) => dem::run(
-            dem,
-            o.n,
-            o.seed,
-            o.warmup,
-            &mut scratch,
-            &mut hist,
-            clock::now,
-        ),
+        (Some(dem), None) => dem::run(dem, o.n, o.seed, o.warmup, scratch, &mut hist, clock::now),
         (None, _) => sim::run(
             o.code,
             o.d,
@@ -457,7 +515,7 @@ fn run(o: &Opts, dem: Option<&Dem>, windows: Option<&Windows>) {
             o.n,
             o.seed,
             o.warmup,
-            &mut scratch,
+            scratch,
             &mut hist,
             clock::now,
         ),
@@ -546,14 +604,14 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
             let ready = ready.clone();
             std::thread::spawn(move || {
                 let notes = settle(cpu, fifo);
-                let mut scratch = boxed_scratch();
+                let scratch = placed_scratch();
                 ready.wait();
                 let before = sys::current_cpu();
                 let count = pool::decode_worker(
                     code,
                     d,
                     w,
-                    &mut scratch,
+                    scratch,
                     &POOL,
                     clock::now,
                     std::hint::spin_loop,
@@ -563,7 +621,7 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
         })
         .collect();
 
-    let mut scratch = boxed_scratch();
+    let scratch = placed_scratch();
     let (mut lat, mut dec, mut dt) = (
         Box::new(Histogram::new()),
         Box::new(Histogram::new()),
@@ -580,7 +638,7 @@ fn run_stream(o: &Opts, period_ns: u64, freq: u64) {
         o.seed,
         o.warmup,
         period,
-        &mut scratch,
+        scratch,
         &POOL,
         Times {
             latency: &mut lat,
@@ -716,7 +774,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                     let counters = count.then(sys::arm_counters).transpose();
                     let mut failed = counters.as_ref().err().map(|e| e.to_string());
                     let counters = counters.ok().flatten();
-                    let mut scratch = boxed_scratch();
+                    let scratch = placed_scratch();
                     let mut latency = Box::new(Histogram::new());
                     let mut on_time = Box::new(Histogram::new());
                     let mut decode_time = Box::new(Histogram::new());
@@ -729,7 +787,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                         w,
                         o.decoders,
                         clock,
-                        &mut scratch,
+                        scratch,
                         &mut latency,
                         &mut on_time,
                         &mut decode_time,
@@ -753,7 +811,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             })
             .collect();
 
-        let mut scratch = boxed_scratch();
+        let scratch = placed_scratch();
         ready.wait(); // every decoder on its own CPU
         let irq_before = sys::interrupts();
         let producer_cpu = sys::current_cpu();
@@ -767,7 +825,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             o.seed,
             o.warmup,
             period,
-            &mut scratch,
+            scratch,
             clock::now,
         );
         let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
@@ -859,7 +917,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
                 let (feeds, batons, clock, ready) = (&feeds, &batons, &clock, &ready);
                 scope.spawn(move || {
                     let notes = settle(cpu, fifo);
-                    let mut scratch = boxed_scratch();
+                    let scratch = placed_scratch();
                     let mut stayed = Box::new(Histogram::new());
                     let mut moved = Box::new(Histogram::new());
                     ready.wait();
@@ -872,7 +930,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
                         w,
                         clock,
                         seed,
-                        &mut scratch,
+                        scratch,
                         &mut stayed,
                         &mut moved,
                         clock::now,
@@ -883,7 +941,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
             })
             .collect();
 
-        let mut scratch = boxed_scratch();
+        let scratch = placed_scratch();
         ready.wait(); // every decoder on its own CPU
         let irq_before = sys::interrupts();
         let producer_cpu = sys::current_cpu();
@@ -897,7 +955,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
             o.seed,
             o.warmup,
             period,
-            &mut scratch,
+            scratch,
             clock::now,
         );
         let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
@@ -1094,7 +1152,8 @@ mod tests {
         assert_eq!((o.window, o.stream), (Some((5, 4)), Some(2000)));
         assert_eq!((o.decoders, o.qubits, o.cpu), (3, 2, Some(0)));
         assert_eq!((o.n, o.seed, o.warmup), (1000, 7, 9));
-        assert!(o.dump && o.fifo && o.mlock && o.count);
+        assert!(o.dump && o.fifo && o.mlock && o.count && !o.contiguous);
+        assert!(opts("surf 5 20000 1000 7 --contiguous").unwrap().contiguous);
     }
 
     #[test]

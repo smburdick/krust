@@ -8,6 +8,8 @@ use std::io;
 mod imp {
     use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
     use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
 
     #[repr(C)]
     struct SchedParam {
@@ -58,6 +60,16 @@ mod imp {
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
         fn getrusage(who: c_int, usage: *mut c_long) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
     }
 
     const SCHED_FIFO: c_int = 1;
@@ -207,6 +219,74 @@ mod imp {
         check(unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) })
     }
 
+    /// `struct dma_heap_allocation_data`, see linux/dma-heap.h.
+    #[repr(C)]
+    struct HeapAllocation {
+        len: u64,
+        fd: u32,
+        fd_flags: u32,
+        heap_flags: u64,
+    }
+
+    /// `len` bytes of contiguous physical memory, for the rest of the program.
+    /// They come from the area that Linux keeps for devices that need such
+    /// memory, through the heap that hands it out to programs. It's ordinary
+    /// cached memory in ordinary pages, so only the place differs.
+    pub fn contiguous(len: usize) -> io::Result<*mut u8> {
+        const NAMES: [&str; 3] = ["linux,cma", "default_cma_region", "reserved"];
+        const DMA_HEAP_IOCTL_ALLOC: c_ulong = 0xC018_4800; // _IOWR('H', 0, HeapAllocation)
+        const O_RDWR_CLOEXEC: u32 = 0o2 | 0o2000000;
+        const PROT_READ_WRITE: c_int = 1 | 2;
+        const MAP_SHARED: c_int = 1;
+
+        let heap = NAMES
+            .iter()
+            .map(|name| std::fs::File::open(format!("/dev/dma_heap/{name}")))
+            .reduce(|found, next| found.or(next))
+            .unwrap()?;
+        let mut data = HeapAllocation {
+            len: len as u64,
+            fd: 0,
+            fd_flags: O_RDWR_CLOEXEC,
+            heap_flags: 0,
+        };
+        // Safety: the struct is the one that the request takes, and the file
+        // descriptor stays open, as the memory is for the whole program.
+        unsafe {
+            check(ioctl(heap.as_raw_fd(), DMA_HEAP_IOCTL_ALLOC, &mut data))?;
+            let (none, fd) = (std::ptr::null_mut(), data.fd as c_int);
+            let p = mmap(none, len, PROT_READ_WRITE, MAP_SHARED, fd, 0);
+            if p as isize == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // Write to every page now. mlockall doesn't do that for this memory, and
+            // the run must not stop for a page fault.
+            std::ptr::write_bytes(p as *mut u8, 0, len);
+            Ok(p as *mut u8)
+        }
+    }
+
+    /// How many contiguous pieces of physical memory the pages of `at..at + len`
+    /// lie in. `None` if Linux doesn't tell (only root may know).
+    pub fn physical_pieces(at: usize, len: usize) -> Option<usize> {
+        const SC_PAGESIZE: c_int = 30;
+        let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
+        let (first, last) = (at / page, (at + len - 1) / page);
+        let mut entries = vec![0u8; (last - first + 1) * 8]; // one u64 per page
+        let map = std::fs::File::open("/proc/self/pagemap").ok()?;
+        map.read_exact_at(&mut entries, first as u64 * 8).ok()?;
+        let frame = |e: &[u8]| {
+            let e = u64::from_le_bytes(e.try_into().unwrap());
+            // bit 63: in memory; bits 0 to 54: the page frame's number, 0 if hidden
+            (e >> 63 == 1)
+                .then_some(e & ((1 << 55) - 1))
+                .filter(|&f| f != 0)
+        };
+        let frames: Option<Vec<u64>> = entries.chunks_exact(8).map(frame).collect();
+        let frames = frames?;
+        Some(1 + frames.windows(2).filter(|w| w[1] != w[0] + 1).count())
+    }
+
     pub fn current_cpu() -> Option<usize> {
         let c = unsafe { sched_getcpu() };
         (c >= 0).then_some(c as usize)
@@ -258,6 +338,12 @@ mod imp {
     }
     pub fn lock_memory() -> io::Result<()> {
         unsupported()
+    }
+    pub fn contiguous(_len: usize) -> io::Result<*mut u8> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    pub fn physical_pieces(_at: usize, _len: usize) -> Option<usize> {
+        None
     }
     pub fn current_cpu() -> Option<usize> {
         None

@@ -503,11 +503,15 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertTrue(runs("nohz-off"))
         self.assertFalse(runs("nohz") or runs("nohz-rt") or runs("rt"))
         self.write(no_tick, "1-3\n")
-        self.assertTrue(runs("nohz"))
+        self.assertTrue(runs("nohz") and runs("nohz-contig"))
+        contiguous = [log for log in self.logs() if "nohz-contig" in log]
+        self.assertEqual(len(contiguous), 1)
+        with open(os.path.join(self.dir, contiguous[0])) as f:
+            self.assertRegex(f.read(), "# command: .* --mlock --contiguous")
         self.assertFalse(runs("nohz-rt"))
         uname("6.18.65-v8-nohz-rt", "#1 SMP PREEMPT_RT")
         self.assertTrue(runs("nohz-rt"))
-        self.assertEqual(len(self.logs()), 3)
+        self.assertEqual(len(self.logs()), 4)
 
     def test_krust_config(self):
         args = ("--boots", "1", "--periods", "1000", "--systems", "krust")
