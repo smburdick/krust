@@ -193,7 +193,7 @@ impl Shell {
                 match tokens.next().and_then(parse_hex) {
                     Some(mask) => match PMM.alloc_page_colored(mask as u32) {
                         Some(addr) => {
-                            println!("page {:#010x}, color {}", addr, color_of(addr as u64))
+                            println!("page {:#010x}, color {}", addr, color_of(addr))
                         }
                         None => println!("Failed."),
                     },
