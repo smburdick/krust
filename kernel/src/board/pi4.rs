@@ -8,7 +8,7 @@ pub const PM_BASE: usize = 0xFE10_0000; // power manager: watchdog and reset
 
 pub const DEVICE_BASE: u64 = 0xC000_0000; // fourth GB: flash, GIC, UART
 pub const RAM_BASE: u64 = 0x0;
-pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // 128 MB
+pub const RAM_SIZE: u64 = if decoder::LARGE { 512 } else { 128 } * 1024 * 1024;
 
 pub const UART0_IRQ: u32 = 153;
 

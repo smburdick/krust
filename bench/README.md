@@ -145,7 +145,8 @@ and the memory costs. `nohz-work` is Linux with ordinary programs on core 0 inst
 which also keep the kernel busy; krust has nothing like it. `nohz-bare` is the opposite:
 no desktop, services or timers either. Before and after the runs of each boot,
 `boots.jsonl` notes what else was running (`others`). `--clock 600` runs the cores
-of either system more slowly, but not the memory.
+of either system more slowly, but not the memory. `--large` builds both with
+tables eight times as large, for up to distance 25.
 
 A core that stops for a millisecond once in an hour won't show in a run of a few
 minutes. To look for that, don't decode at all:

@@ -587,9 +587,13 @@ def git_version():
     return r.stdout.strip() or "unknown"
 
 
-def build(dem):
-    say("building krust and the bench" + (f", with {dem} in krust" if dem else ""))
+def build(dem, large=False):
+    say("building krust and the bench" + (f", with {dem} in krust" if dem else "")
+        + (" and large tables" if large else ""))
     env = dict(os.environ, KRUST_DEM=os.path.abspath(dem) if dem else "")
+    env.pop("KRUST_LARGE", None)  # the decoder looks only at whether it's there
+    if large:
+        env["KRUST_LARGE"] = "1"
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
     for command in (["make", "-s", "BOARD=pi4", "all"],
                     ["aarch64-elf-objcopy", "-O", "binary", "bin/kernel.elf", KRUST],
@@ -622,6 +626,8 @@ def prepare(a):
         same = dict(noise=a.noise)
     if a.clock != CLOCK_MHZ:
         same["clock"] = a.clock
+    if a.large:
+        same["large"] = True
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
@@ -629,7 +635,8 @@ def prepare(a):
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
         # left out where they aren't used
-        for k in ("krust_config", "count", "qubits", "noise", "move", "busy", "clock"):
+        for k in ("krust_config", "count", "qubits", "noise", "move", "busy", "clock",
+                  "large"):
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -644,7 +651,7 @@ def prepare(a):
         return krust, bench
 
     if not a.no_build:
-        build(a.dem)
+        build(a.dem, a.large)
     git = git_version()
     if git.endswith("-dirty") or git == "unknown":
         say("WARNING: there are uncommitted changes, so these results can't be traced to a "
@@ -910,6 +917,9 @@ def main():
                    choices=range(600, CLOCK_MHZ + 1, 100),
                    help=f"run the cores at 600 to {CLOCK_MHZ} MHz, in steps of 100 (default: "
                         f"{CLOCK_MHZ}). The memory and its bus stay as fast as they are")
+    p.add_argument("--large", action="store_true",
+                   help="build both with tables eight times as large, for up to distance 25. That "
+                        "can change decode times: compare only batches that all have it")
     p.add_argument("--noise", type=int, metavar="SECONDS",
                    help="don't decode: on every decoder core, watch for this long, on each boot, "
                         "for moments when it wasn't running. See bench/noise.py")

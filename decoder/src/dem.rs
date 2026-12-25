@@ -21,8 +21,8 @@ use crate::{decode, defects, flip, words, DecodingGraph};
 use core::fmt;
 
 /// Most error mechanisms a DEM may have. A d = 11, 43-round circuit-level
-/// surface code memory has 116,634.
-pub const MAX_MECHANISMS: usize = 131072;
+/// surface code memory has 116,634; d = 25 over 74 rounds, 1,100,261.
+pub const MAX_MECHANISMS: usize = if crate::LARGE { 5 << 18 } else { 1 << 17 };
 /// Most edge references across all mechanisms (each mechanism flips one or
 /// more edges; decomposed hyperedges flip two or three).
 pub const MAX_MECHANISM_EDGES: usize = 2 * MAX_MECHANISMS;
@@ -504,7 +504,7 @@ M 0.01 7
             ("detectors 2\nD 0\n", Incomplete),                     // a D line short
             ("detectors 2\nD 0\nD 0\nD 1\n", BadIndex { line: 4 }), // one too many
             (
-                "detectors 99999\n",
+                "detectors 9999999\n",
                 TooLarge {
                     line: 1,
                     what: "detectors",

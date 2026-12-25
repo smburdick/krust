@@ -6,9 +6,10 @@ use kcore::paging::{page_desc, table_desc, KERNEL_RW};
 
 const ARENA_SLOT: usize = 2; // L1 slot 2: virtual 0x8000_0000..0xBFFF_FFFF
 const ARENA_BASE: u64 = (ARENA_SLOT as u64) << L1_SHIFT;
-/// L3 tables (so L2 entries, of 2 MB each) per core. Two hold a decoder's working
-/// memory (`Scratch`) for graphs of up to 32768 edges: 3.3 MB.
-const TABLES_PER_CORE: usize = 2;
+/// L3 tables (so L2 entries, of 2 MB each) per core: enough for a decoder's working
+/// memory. Two for the usual 3.3 MB, 14 if `decoder::LARGE`.
+const TABLES_PER_CORE: usize =
+    core::mem::size_of::<decoder::sim::Scratch>().div_ceil(L2_BLOCK_SIZE as usize);
 const ARENA_STRIDE: u64 = TABLES_PER_CORE as u64 * L2_BLOCK_SIZE;
 
 // Slot 2 must be unused by the identity map on every board.

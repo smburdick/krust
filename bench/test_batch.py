@@ -20,6 +20,7 @@ import threading
 import time
 import tty
 import unittest
+from unittest import mock
 
 import batch
 import plot
@@ -634,6 +635,20 @@ esac
             with open(os.path.join(self.dir, log)) as f:
                 self.assertIn("# clock: 1000 MHz\n", f.read())
         self.assertIn("different --clock", self.batch(*args[:-2])[1])
+
+    def test_large(self):
+        args = (*self.small_dem(), "--systems", "krust")
+        self.assertIsNone(self.batch(*args, "--large")[1])
+        self.assertTrue(json.loads(self.read("results/batch.json"))["large"])
+        self.assertIn("different --large", self.batch(*args)[1])
+        # what the two builds are told; the shell might have it set from before
+        told = []
+        with mock.patch.object(batch.subprocess, "run",
+                               lambda command, cwd, env: (told.append(env), mock.Mock(returncode=0))[1]), \
+                mock.patch.dict(os.environ, KRUST_LARGE="1"):
+            batch.build(None)
+            batch.build(None, large=True)
+        self.assertEqual(["KRUST_LARGE" in env for env in told], [False] * 3 + [True] * 3)
 
     def test_moves(self):
         dem = os.path.join(self.fake, "small.dem")

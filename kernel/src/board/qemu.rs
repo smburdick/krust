@@ -6,7 +6,7 @@ pub const GICR_BASE: usize = 0x80A_0000; // GICv3 redistributors (core 0 first)
 
 pub const DEVICE_BASE: u64 = 0x0000_0000; // first GB: flash, GIC, UART
 pub const RAM_BASE: u64 = 0x4000_0000; // second GB: RAM
-pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // 128 MB
+pub const RAM_SIZE: u64 = if decoder::LARGE { 512 } else { 128 } * 1024 * 1024;
 
 pub const UART0_IRQ: u32 = 33;
 

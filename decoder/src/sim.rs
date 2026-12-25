@@ -17,8 +17,8 @@ use crate::{decode, defects, flip, words, DecodingGraph, Workspace};
 /// graphs, one per qubit). Covers the repetition code up to d = 32768, the
 /// rotated surface code up to d = 181, circuit-level noise over 43 rounds at
 /// d = 11, and space-time windows such as
-/// d = 13 circuit-level noise over 26 rounds.
-pub const MAX_QUBITS: usize = 32768;
+/// d = 13 circuit-level noise over 26 rounds. Eight times as many if `LARGE`.
+pub const MAX_QUBITS: usize = if crate::LARGE { 262144 } else { 32768 };
 /// Vertices: the repetition code has d + 1, the surface code (d^2 + 3) / 2.
 pub const MAX_VERTICES: usize = MAX_QUBITS + 2;
 /// Enough for any graph within those limits.
@@ -384,10 +384,12 @@ mod tests {
         assert_eq!(Code::parse("rep"), Some(Code::Repetition));
         assert_eq!(Code::parse("surf"), Some(Code::Surface));
         assert_eq!(Code::parse("toric"), None);
-        assert!(Code::Repetition.valid(32768) && !Code::Repetition.valid(32769));
-        assert!(Code::Surface.valid(181) && !Code::Surface.valid(183) && !Code::Surface.valid(4));
-        assert_eq!(Code::Repetition.max_d(), 32768);
-        assert_eq!(Code::Surface.max_d(), 181);
+        assert!(Code::Repetition.valid(MAX_QUBITS) && !Code::Repetition.valid(MAX_QUBITS + 1));
+        let most = if crate::LARGE { 511 } else { 181 };
+        assert!(Code::Surface.valid(most) && !Code::Surface.valid(most + 2));
+        assert!(!Code::Surface.valid(4));
+        assert_eq!(Code::Repetition.max_d(), MAX_QUBITS);
+        assert_eq!(Code::Surface.max_d(), most);
     }
 
     // TODO(test, P2): the limits went up to d = 181 (surface) and d = 32768
