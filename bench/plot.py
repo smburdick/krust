@@ -173,7 +173,7 @@ def parse(path):
             if hist:
                 break  # cut short: reported below
             cur = dict(file=path, system=system[1] if system else None, core=None,
-                       period_ns=None, decoders=None, qubits=1, window=None,
+                       period_ns=None, decoders=None, qubits=1, logical=None, window=None,
                        waited=None, hists={}, summaries={}, counts={})
             counting = False
             starts.append(start)
@@ -206,6 +206,9 @@ def parse(path):
             cur["decoders"] = int(k[1]) if k else 1
             k = re.search(r", (\d+) logical qubits each", line)
             cur["qubits"] = int(k[1]) if k else 1  # for each decoder
+            cur["logical"] = cur["decoders"] * cur["qubits"]
+            if k := re.search(r", (\d+) logical qubits in all", line):
+                cur["qubits"], cur["logical"] = None, int(k[1])  # not the same for each
         elif m := re.match(r"(\w+): \d+ samples", line):
             summary = m[1]
         elif m := re.match(r"\s+(min|p50|p99|p99\.9|p99\.99|max)\s+~?\s*(\d+) ticks", line):
@@ -237,10 +240,10 @@ def parse(path):
 
 def qubits_of(run):
     """How many logical qubits a sliding-window run had, in words."""
-    k, each = run["decoders"] or 1, run["qubits"]
-    if each == 1:
+    k, n = run["decoders"] or 1, run["logical"]
+    if n == k:
         return f"{k} logical qubit{'s' if k > 1 else ''}"
-    return f"{k * each} logical qubits on {k} core{'s' if k > 1 else ''}"
+    return f"{n} logical qubits on {k} core{'s' if k > 1 else ''}"
 
 
 def select(runs, metric):
@@ -306,7 +309,7 @@ def main():
     for r in runs:
         groups.setdefault(r["label"], []).append(r)
     keys = {(r["code"], r["d"], r["p"], r["n"], r["warmup"], r["period_ns"],
-             r["decoders"], r["qubits"], r["window"]) for r in runs}
+             r["decoders"], r["logical"], r["window"]) for r in runs}
     if len(keys) != 1:
         print("warning: the runs are not all the same experiment:", keys, file=sys.stderr)
     # runs with the same seed decoded the same shots (bench/batch.py gives each

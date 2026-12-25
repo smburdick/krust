@@ -67,17 +67,10 @@ fn windowed(dem: &Dem, commit: usize, buffer: usize, n: u64) -> u64 {
     fails
 }
 
-/// Logical failures on each of `cores` threads, with `per_core` qubits each and a
+/// Logical failures on each of `cores` threads, which share out `qubits` qubits, with a
 /// round every `period` ns.
-fn streamed(
-    dem: &Dem,
-    w: &Windows,
-    cores: usize,
-    per_core: usize,
-    n: u64,
-    period: u64,
-) -> Vec<u64> {
-    let feeds: Vec<Feed> = (0..cores * per_core).map(|_| Feed::new()).collect();
+fn streamed(dem: &Dem, w: &Windows, cores: usize, qubits: usize, n: u64, period: u64) -> Vec<u64> {
+    let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
     let rounds = Clock::new();
     rounds.prepare();
     let now = clock();
@@ -104,7 +97,8 @@ fn streamed(
                         std::thread::yield_now,
                         || decoder::counters::Counts::ZERO,
                     );
-                    let windows = per_core as u64 * n * w.n_windows() as u64;
+                    let mine = (core..qubits).step_by(cores).count();
+                    let windows = (mine * w.n_windows()) as u64 * n;
                     assert_eq!(tally.windows, windows);
                     assert!(hists.iter().all(|h| h.count() as u64 == windows));
                     tally.fails
@@ -235,25 +229,24 @@ fn the_same_failures_however_it_is_run() {
     let w = cut(&dem, 5, 5);
     let n = 2_000;
     let alone = windowed(&dem, 5, 5, n);
-    let mut each = streamed(&dem, &w, 3, 1, n, 2_000);
+    let mut each = streamed(&dem, &w, 3, 3, n, 2_000);
     assert_eq!(each[0], alone, "qubit 0 has the shots of window::run");
-    each.extend(&streamed(&dem, &w, 6, 1, n, 2_000)[3..]);
+    each.extend(&streamed(&dem, &w, 6, 6, n, 2_000)[3..]);
     assert!(each.iter().all(|&f| f > 20), "nothing to compare: {each:?}");
-    for (cores, per_core, period) in [
+    for (cores, qubits, period) in [
         (1, 1, 1),
         (1, 4, 1_000),
-        (2, 2, 1),
-        (3, 2, 1_000),
-        (2, 3, 1),
+        (2, 4, 1),
+        (3, 6, 1_000),
+        (2, 6, 1),
+        (3, 4, 1),
+        (2, 5, 1_000),
     ] {
-        let got = streamed(&dem, &w, cores, per_core, n, period);
+        let got = streamed(&dem, &w, cores, qubits, n, period);
         let want: Vec<u64> = (0..cores)
-            .map(|c| (0..per_core).map(|k| each[c + k * cores]).sum())
+            .map(|c| (c..qubits).step_by(cores).map(|q| each[q]).sum())
             .collect();
-        assert_eq!(
-            got, want,
-            "{cores} threads with {per_core} each, {period} ns"
-        );
+        assert_eq!(got, want, "{qubits} qubits on {cores} threads, {period} ns");
     }
     for (cores, period) in [(2, 1), (3, 1_000), (4, 1)] {
         let want: u64 = each[..cores].iter().sum();

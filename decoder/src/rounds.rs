@@ -728,9 +728,9 @@ pub struct Report<'a> {
     pub warmup: u64,
     pub period_ns: u64,
     pub period: u64,
-    /// Decoder cores, and logical qubits for each.
+    /// Decoder cores, and logical qubits in all.
     pub decoders: usize,
-    pub per_core: usize,
+    pub qubits: usize,
     /// What this platform calls the two sides, such as "core 0" and "core".
     pub producer: &'a str,
     pub decoder: &'a str,
@@ -749,7 +749,7 @@ impl Report<'_> {
     pub fn write(&self, w: &mut dyn fmt::Write) -> fmt::Result {
         let ns = |ticks: u64| (ticks as u128 * 1_000_000_000 / self.freq as u128) as u64;
         let (t, p) = (&self.tally, &self.punctuality);
-        let shots = self.n * (self.decoders * self.per_core) as u64;
+        let shots = self.n * self.qubits as u64;
         writeln!(
             w,
             "{}: {} detectors, {} edges, {} mechanisms n={} seed={} warmup={}",
@@ -773,9 +773,10 @@ impl Report<'_> {
             self.decoder,
             if self.decoders > 1 { "s" } else { "" }
         )?;
-        match self.per_core {
-            1 => writeln!(w, "a logical qubit each")?,
-            k => writeln!(w, "{k} logical qubits each")?,
+        match (self.qubits / self.decoders, self.qubits % self.decoders) {
+            (1, 0) => writeln!(w, "a logical qubit each")?,
+            (each, 0) => writeln!(w, "{each} logical qubits each")?,
+            _ => writeln!(w, "{} logical qubits in all", self.qubits)?,
         }
         write!(w, "{}", options::Chosen)?;
         writeln!(
@@ -891,7 +892,7 @@ mod tests {
         warmup: u64,
         period: u64,
     ) -> (Vec<Tally>, Histogram, Histogram) {
-        let (tallies, lat, on_time, dec) = stream_on(dem, ws, (k, 1), n, seed, warmup, period);
+        let (tallies, lat, on_time, dec) = stream_on(dem, ws, (k, k), n, seed, warmup, period);
         // Each window counted on both timelines, and never slower on the one
         // where the rounds are never late.
         assert_eq!(on_time.count(), lat.count());
@@ -900,19 +901,19 @@ mod tests {
         (tallies, lat, dec)
     }
 
-    /// The same with `per_core` qubits on each of `cores` cores, and with the
+    /// The same with `qubits` qubits on `cores` cores, and with the
     /// latency on both timelines.
     #[allow(clippy::type_complexity)]
     fn stream_on(
         dem: &Dem,
         ws: &Windows,
-        (cores, per_core): (usize, usize),
+        (cores, qubits): (usize, usize),
         n: u64,
         seed: u64,
         warmup: u64,
         period: u64,
     ) -> (Vec<Tally>, Histogram, Histogram, Histogram) {
-        let feeds: Vec<Feed> = (0..cores * per_core).map(|_| Feed::new()).collect();
+        let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
         let clock = Clock::new();
         clock.prepare();
         let t0 = Instant::now();
@@ -1019,19 +1020,77 @@ mod tests {
             .map(|q| windowed_seed(&dem, 5, 5, n, feed_seed(1, q)))
             .collect();
         assert!(alone.iter().any(|&f| f != alone[0]), "{alone:?}");
-        for (cores, per_core) in [(1, 2), (1, 4), (2, 2), (3, 2), (2, 3), (3, 1)] {
-            let (t, lat, on_time, dec) = stream_on(&dem, &ws, (cores, per_core), n, 1, 50, 400);
+        for (cores, qubits) in [
+            (1, 2),
+            (1, 4),
+            (2, 4),
+            (3, 6),
+            (2, 6),
+            (3, 3),
+            (2, 3),
+            (3, 5),
+        ] {
+            let (t, lat, on_time, dec) = stream_on(&dem, &ws, (cores, qubits), n, 1, 50, 400);
             for (core, t) in t.iter().enumerate() {
-                let qubits = (core..cores * per_core).step_by(cores);
-                let expected: u64 = qubits.map(|q| alone[q]).sum();
-                assert_eq!(t.fails, expected, "core {core} of {cores}, {per_core} each");
-                assert_eq!(t.windows, per_core as u64 * n * ws.n_windows() as u64);
+                let mine: Vec<usize> = (core..qubits).step_by(cores).collect();
+                let expected: u64 = mine.iter().map(|&q| alone[q]).sum();
+                assert_eq!(t.fails, expected, "core {core} of {cores}, {mine:?}");
+                assert_eq!(t.windows, (mine.len() * ws.n_windows()) as u64 * n);
             }
-            let all = (cores * per_core) as u64 * n * ws.n_windows() as u64;
+            let all = qubits as u64 * n * ws.n_windows() as u64;
             for h in [&lat, &on_time, &dec] {
                 assert_eq!(h.count() as u64, all);
             }
         }
+    }
+
+    /// How the report says who has how many qubits; plot.py reads this line.
+    #[test]
+    fn the_report_counts_the_qubits() {
+        let dem = repetition(3, 5, 0.01);
+        let ws = windows(&dem, 3, 3);
+        let h = Histogram::new();
+        let line = |decoders, qubits| {
+            let mut text = String::new();
+            Report {
+                name: "x.dem",
+                dem: &dem,
+                windows: &ws,
+                n: 100,
+                seed: 1,
+                warmup: 0,
+                period_ns: 1000,
+                period: 54,
+                decoders,
+                qubits,
+                producer: "core 0",
+                decoder: "core",
+                punctuality: Punctuality::default(),
+                tally: Tally {
+                    fails: qubits as u64,
+                    ..Tally::default()
+                },
+                latency: &h,
+                on_time: &h,
+                decode_time: &h,
+                reaction: &h,
+                freq: 54_000_000,
+            }
+            .write(&mut text)
+            .unwrap();
+            // one failure in 100 shots of each qubit, however many there are
+            assert!(
+                text.contains(&format!("failures: {qubits} (10000 ppm)")),
+                "{text}"
+            );
+            let line = text.lines().find(|l| l.starts_with("wstream: ")).unwrap();
+            line.split("-> ").nth(1).unwrap().to_string()
+        };
+        assert_eq!(line(1, 1), "1 decoder core, a logical qubit each");
+        assert_eq!(line(3, 3), "3 decoder cores, a logical qubit each");
+        assert_eq!(line(3, 6), "3 decoder cores, 2 logical qubits each");
+        assert_eq!(line(3, 7), "3 decoder cores, 7 logical qubits in all");
+        assert_eq!(line(2, 3), "2 decoder cores, 3 logical qubits in all");
     }
 
     /// The producer's side with a clock made for the purpose: how late it says each
@@ -1248,7 +1307,7 @@ mod tests {
             period_ns: 1000,
             period: 54,
             decoders: 2,
-            per_core: 1,
+            qubits: 2,
             producer: "core 0",
             decoder: "core",
             punctuality: Punctuality {

@@ -101,9 +101,9 @@ pub struct WindowArgs {
     /// Rounds each window commits, and how many more it looks at.
     pub commit: usize,
     pub buffer: usize,
-    /// Decoder cores, and logical qubits for each of them.
+    /// Decoder cores, and the logical qubits that they share out between them.
     pub cores: usize,
-    pub per_core: usize,
+    pub qubits: usize,
     pub warmup: u64,
     /// Count cache misses and the like.
     pub count: bool,
@@ -127,15 +127,22 @@ pub fn wstream_args<'a>(
     let mut size = || usize::try_from(number(tokens)?).ok();
     let (commit, buffer) = (size()?, size()?);
     let token = tokens.next()?;
-    let (cores, per_core) = token.split_once('x').unwrap_or((token, "1"));
-    let (cores, per_core): (usize, usize) = (cores.parse().ok()?, per_core.parse().ok()?);
+    // 3 is a qubit for each of three cores, 3x2 two for each, and 3:7 seven in all
+    let size = |s: &str| s.parse::<usize>().ok();
+    let (cores, qubits) = if let Some((cores, each)) = token.split_once('x') {
+        (size(cores)?, size(cores)?.checked_mul(size(each)?)?)
+    } else if let Some((cores, all)) = token.split_once(':') {
+        (size(cores)?, size(all)?)
+    } else {
+        (size(token)?, size(token)?)
+    };
     let ok = (1..=u32::MAX as u64).contains(&n)
         && seed != 0
         && period_ns > 0
         && (1..=1024).contains(&commit)
         && buffer <= 1024
         && (1..=max_cores).contains(&cores)
-        && (1..=MAX_PER_CORE).contains(&per_core);
+        && (cores..=cores * MAX_PER_CORE).contains(&qubits);
     let warmup = tokens
         .next()
         .map_or(Some(DEFAULT_WARMUP), |w| w.parse().ok())?;
@@ -143,7 +150,7 @@ pub fn wstream_args<'a>(
         [None, ..] => (false, false, false),
         [Some("count"), None, _] => (true, false, false),
         // from one core to another, with a qubit for each
-        [Some("move"), None, _] if cores > 1 && per_core == 1 => (false, true, false),
+        [Some("move"), None, _] if cores > 1 && qubits == cores => (false, true, false),
         // it takes a core that doesn't decode
         [Some("busy"), None, _] if cores < max_cores => (false, false, true),
         [Some("count"), Some("busy"), None] if cores < max_cores => (true, false, true),
@@ -156,7 +163,7 @@ pub fn wstream_args<'a>(
         commit,
         buffer,
         cores,
-        per_core,
+        qubits,
         warmup,
         count,
         moves,
@@ -275,7 +282,7 @@ mod tests {
             commit: 5,
             buffer: 3,
             cores: 2,
-            per_core: 1,
+            qubits: 2,
             warmup: DEFAULT_WARMUP,
             count: false,
             moves: false,
@@ -287,13 +294,57 @@ mod tests {
             wstream("1000 7 2000 5 3 3x4 10"),
             Some(WindowArgs {
                 cores: 3,
-                per_core: 4,
+                qubits: 12,
                 warmup: 10,
                 ..args
             })
         );
+        // the same shapes, by the number in all; and those that have no `x`
+        for (shape, cores, qubits) in [
+            ("2:2", 2, 2),
+            ("3:12", 3, 12),
+            ("1:4", 1, 4),
+            ("3:4", 3, 4),
+            ("3:7", 3, 7),
+            ("2:3", 2, 3),
+            ("1:1", 1, 1),
+            ("2:8", 2, 8),
+        ] {
+            let line = format!("1000 7 2000 5 3 {shape}");
+            let want = WindowArgs {
+                cores,
+                qubits,
+                ..args
+            };
+            assert_eq!(wstream(&line), Some(want), "{line}");
+        }
         for wrong in [
-            "2x", "x2", "2x0", "0x2", "2x5", "4x1", "2x2x2", "2 x2", "2X2", "-1x2",
+            "2x",
+            "x2",
+            "2x0",
+            "0x2",
+            "2x5",
+            "4x1",
+            "2x2x2",
+            "2 x2",
+            "2X2",
+            "-1x2",
+            // more than four for a core, fewer than one, and neither one thing nor the other
+            "3:13",
+            "2:9",
+            "3:2",
+            "2:0",
+            "0:0",
+            "4:4",
+            "3:",
+            ":3",
+            ":",
+            "2:2:2",
+            "2x2:4",
+            "2:4x1",
+            "2: 4",
+            "2:-4",
+            "9223372036854775808x2",
         ] {
             let line = format!("1000 7 2000 5 3 {wrong}");
             assert_eq!(wstream(&line), None, "{line}");
@@ -320,6 +371,14 @@ mod tests {
             ..args
         };
         assert_eq!(wstream("1000 7 2000 5 3 2 10 busy"), Some(busy));
+        assert_eq!(
+            wstream("1000 7 2000 5 3 2:5 10 busy"),
+            Some(WindowArgs { qubits: 5, ..busy })
+        );
+        assert!(
+            wstream("1000 7 2000 5 3 3:3 0 move").is_some(),
+            "one a core"
+        );
         assert_eq!(
             wstream("1000 7 2000 5 3 2 10 count busy"),
             Some(WindowArgs {
@@ -364,6 +423,7 @@ mod tests {
             "1000 7 2000 5 3 2 0 move 0",
             "1000 7 2000 5 3 1 0 move",   // no other core to move to
             "1000 7 2000 5 3 2x2 0 move", // one qubit a core
+            "1000 7 2000 5 3 2:3 0 move",
         ] {
             assert_eq!(wstream(bad), None, "{bad:?}");
         }

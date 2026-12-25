@@ -68,7 +68,7 @@ impl Shell {
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
                 println!(
-                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy] | warmup move]"
+                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] | warmup move]"
                 );
                 println!(
                     "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like; busy: the next core keeps the L2 cache and the memory busy)"
@@ -412,7 +412,7 @@ impl Shell {
                 }
             }
             "wstream" => {
-                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy] | warmup move]:
+                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] | warmup move]:
                 // core 0 publishes the rounds of all logical qubits, one every
                 // period_ns; each decoder core decodes its own qubits in windows,
                 // as soon as each window's last round is in.
@@ -420,12 +420,12 @@ impl Shell {
                     Some(args) => run_wstream(args),
                     None => {
                         println!(
-                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy] | warmup move]"
+                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] | warmup move]"
                         );
                         println!("  period_ns: between rounds, at least 1");
                         println!("  commit, buffer: rounds each window keeps, and looks beyond");
                         println!(
-                            "  cores: decoder cores (1 to {}); qubits: logical qubits for each (1 to {}; default 1)",
+                            "  cores: decoder cores (1 to {}); each: logical qubits for each of them (1 to {}; default 1); qubits: in all, such as 3:7",
                             smp::online() - 1,
                             decoder::rounds::MAX_PER_CORE
                         );
@@ -686,7 +686,7 @@ fn run_wstream(a: WindowArgs) {
     let Some((dem, windows)) = qec::load(a.commit, a.buffer) else {
         return;
     };
-    if a.n * (windows.n_windows() * a.cores * a.per_core) as u64 > u32::MAX as u64 {
+    if a.n * (windows.n_windows() * a.qubits) as u64 > u32::MAX as u64 {
         println!("too many windows to count: at most 4294967295");
         return;
     }
@@ -704,7 +704,7 @@ fn run_wstream(a: WindowArgs) {
         return;
     }
     // before any decoder core starts
-    qec::prepare_windows(a.cores, a.per_core, a.count, a.moves.then_some(a.seed));
+    qec::prepare_windows(a.cores, a.qubits, a.count, a.moves.then_some(a.seed));
     if a.busy {
         qec::LOAD.prepare();
     }
@@ -779,7 +779,7 @@ fn run_wstream(a: WindowArgs) {
             period_ns: a.period_ns,
             period,
             decoders: a.cores,
-            per_core: a.per_core,
+            qubits: a.qubits,
             producer: "core 0",
             decoder: "core",
             punctuality,

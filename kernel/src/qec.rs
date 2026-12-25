@@ -380,15 +380,15 @@ pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Wind
 }
 
 /// Before a `wstream` run, and before any of its `cores` decoder cores starts.
-/// Each will look after `per_core` logical qubits, unless `moves` holds the run's
+/// They share out `qubits` logical qubits between them, unless `moves` holds the run's
 /// seed: then each has one, and which one changes at random.
-pub fn prepare_windows(cores: usize, per_core: usize, count: bool, moves: Option<u64>) {
+pub fn prepare_windows(cores: usize, qubits: usize, count: bool, moves: Option<u64>) {
     // published with the run, like DEM
     COUNT.store(count, Ordering::Relaxed);
     MOVES.store(moves.unwrap_or(0), Ordering::Relaxed);
     BATONS.iter().for_each(Baton::reset);
     CORES.store(cores, Ordering::Relaxed);
-    QUBITS.store(cores * per_core, Ordering::Relaxed);
+    QUBITS.store(qubits, Ordering::Relaxed);
     CLOCK.prepare();
 }
 

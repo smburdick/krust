@@ -54,10 +54,11 @@ COMMANDS = {
     # Qubits that change cores: the answers must stay the same.
     f"wstream {WINDOWS} 2 100 move": sum(QUBITS[:2]),
     f"wstream {WINDOWS} 3 100 move": sum(QUBITS[:3]),
-    # Cores, and logical qubits for each. In an order that makes cores 2 and 3
+    # Cores, and logical qubits for each, or in all. In an order that makes cores 2 and 3
     # sit out a run between two that they are in.
     **{f"wstream {WINDOWS} {shape} 100": sum(QUBITS[:n])
-       for shape, n in (("3", 3), ("1", 1), ("3x2", 6), ("1x4", 4), ("2", 2), ("2x3", 6))},
+       for shape, n in (("3", 3), ("1", 1), ("3x2", 6), ("1x4", 4), ("2", 2), ("2x3", 6),
+                        ("3:4", 4), ("2:5", 5), ("3:5", 5), ("2:3", 3))},
     # The code and the distance change from one run to the next; and the largest
     # distance a stream may have, with every shot full of defects.
     "mstream rep 9 200000 1000 1 100000 3 10": 16,
@@ -74,6 +75,7 @@ COMMANDS = {
     "stream surf 47 20000 10 1 1000": None,  # refused: a shot could be too big
     "mstream rep 1026 20000 10 1 1000 3": None,
     "wstream 1000 1 1000 5 5 4": None,  # there is no fourth decoder core
+    "wstream 1000 1 1000 5 5 3:2": None,  # nothing for the third core
     "reboot": None,  # comes back to the prompt of the next boot
 }
 TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be generous
@@ -189,8 +191,10 @@ def main():
     # Everything a window run measures: each window once, on all three histograms.
     for cmd in COMMANDS:
         if cmd.startswith("wstream") and COMMANDS[cmd]:
-            shots, (cores, _, each) = int(cmd.split()[1]), cmd.split()[6].partition("x")
-            windows = 5 * shots * int(cores) * int(each or 1)  # 30 rounds: 5 windows
+            shots, shape = int(cmd.split()[1]), cmd.split()[6]
+            cores, _, each = shape.partition("x")
+            qubits = int(shape.split(":")[1]) if ":" in shape else int(cores) * int(each or 1)
+            windows = 5 * shots * qubits  # 30 rounds: 5 windows
             if cmd.endswith("move"):  # a shot's first window is left out
                 kinds = re.findall(r"^  (?:stay|mov)ed .*\((\d+) windows\)", outputs[cmd], re.M)
                 if len(kinds) != 2 or sum(map(int, kinds)) != windows * 4 // 5:

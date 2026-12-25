@@ -406,7 +406,8 @@ def krust_command(a, period, seed):
     if a.noise:
         return f"noise {a.noise}"
     if a.dem:
-        cores = f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders
+        cores = (f"{a.decoders}:{a.all_qubits}" if a.all_qubits else
+                 f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders)
         return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
                 f"{WARMUP}" + (" count" if a.count else "") + (" move" if a.move else "")
                 + (" busy" if a.busy else ""))
@@ -423,6 +424,7 @@ def bench_command(a, period, seed):
         what = f"{a.code} {a.d} {a.p} {a.n} {seed}"
     return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
             + (f"--qubits {a.qubits} " if a.qubits > 1 else "")
+            + (f"--all-qubits {a.all_qubits} " if a.all_qubits else "")
             + f"--warmup {WARMUP} --dump" + (" --count" if a.count else "")
             + (" --move" if a.move else "") + (" --busy" if a.busy else ""))
 
@@ -443,7 +445,7 @@ def seconds_for(a, period):
     with open(a.dem) as f:
         lines = f.read().splitlines()
     rounds = 1 + max(int(x.split()[1]) for x in lines if x.startswith("D "))
-    draws = sum(x.startswith("M ") for x in lines) * a.decoders * a.qubits
+    draws = sum(x.startswith("M ") for x in lines) * (a.all_qubits or a.decoders * a.qubits)
     return (a.n + WARMUP) * (rounds * period / 1e9 + draws * DRAW * CLOCK_MHZ / a.clock)
 
 
@@ -627,6 +629,8 @@ def prepare(a):
         same["count"] = True
     if a.qubits > 1:
         same["qubits"] = a.qubits
+    if a.all_qubits:
+        same["all_qubits"] = a.all_qubits
     if a.move:
         same["move"] = True
     if a.busy:
@@ -643,7 +647,7 @@ def prepare(a):
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
         # left out where they aren't used
-        for k in ("krust_config", "count", "qubits", "noise", "move", "busy", "clock",
+        for k in ("krust_config", "count", "qubits", "all_qubits", "noise", "move", "busy", "clock",
                   *OPTIONS):
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
@@ -948,6 +952,8 @@ def main():
                         "compare with --metric ontime")
     p.add_argument("--qubits", type=int, choices=[1, 2, 3, 4], default=1,
                    help="with --dem: logical qubits for each decoder core (default: 1)")
+    p.add_argument("--all-qubits", type=int, metavar="N",
+                   help="or this many in all, 1 to 4 for each decoder core, such as 7 for 3 cores")
     p.add_argument("--krust-config", action="append", default=[], metavar="LINE",
                    help="another line for krust's config.txt, such as core_freq_min=200, to "
                         "see what it changes; may be repeated")
@@ -966,11 +972,15 @@ def main():
     if a.what == "run":
         if bool(a.dem) != bool(a.window) or (a.window and len(a.window) != 2):
             ap.error("--dem and --window COMMIT,BUFFER go together")
-        if a.qubits > 1 and not a.dem:
+        if (a.qubits > 1 or a.all_qubits) and not a.dem:
             ap.error("--qubits needs --dem and --window")
+        if a.all_qubits and (a.qubits > 1
+                             or not a.decoders <= a.all_qubits <= 4 * a.decoders):
+            ap.error("--all-qubits takes 1 to 4 for each decoder core, and not --qubits too")
         if a.count and not a.dem:
             ap.error("--count needs --dem and --window")
-        if a.move and (not a.dem or a.count or a.qubits > 1 or a.decoders < 2):
+        if a.move and (not a.dem or a.count or a.qubits > 1 or a.all_qubits
+                       or a.decoders < 2):
             ap.error("--move needs --dem and --window and at least 2 decoders, and doesn't go "
                      "with --count or --qubits")
         if (a.sched or a.noisy) and (not a.dem or a.move):

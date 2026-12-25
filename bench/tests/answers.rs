@@ -51,5 +51,11 @@ fn sliding_windows() {
             "{decoders} decoders, {qubits} each"
         );
     }
+    // and shared out unevenly
+    for (decoders, qubits) in [(3, 4), (2, 5), (3, 5), (2, 3)] {
+        let line = format!("{base} --stream 5000 --decoders {decoders} --all-qubits {qubits}");
+        let expected: u64 = QUBITS[..qubits].iter().sum();
+        assert_eq!(failures(&line), expected, "{qubits} on {decoders}");
+    }
     std::fs::remove_file(&path).unwrap();
 }

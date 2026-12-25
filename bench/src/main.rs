@@ -73,6 +73,7 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
               change over before each window, to see what a move costs
   --qubits Q  with --window and --stream: logical qubits for each decoder
               thread, 1..=4 (default 1)
+  --all-qubits Q  or that many in all, at least one for each thread
   --busy      with --window and --stream: krust's wstream ... busy. An ordinary
               thread keeps the L2 cache and the memory busy meanwhile, on the CPU
               before the producer's
@@ -98,7 +99,7 @@ struct Opts {
     contiguous: bool,
     stream: Option<u64>, // period in ns
     decoders: usize,
-    qubits: usize, // for each decoder
+    qubits: usize, // in all
     count: bool,
     moves: bool,
     busy: bool,
@@ -109,7 +110,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut pos, mut cpu, mut fifo, mut mlock) = (Vec::new(), None, false, false);
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
-    let (mut qubits, mut noise, mut moves) = (1, None, false);
+    let (mut each, mut in_all, mut noise, mut moves) = (1, None, None, false);
     let (mut contiguous, mut busy) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -160,10 +161,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--qubits" => {
                 let v = it.next().ok_or("--qubits needs a number")?;
-                qubits = v.parse().map_err(|_| format!("bad qubit count: {v}"))?;
-                if !(1..=rounds::MAX_PER_CORE).contains(&qubits) {
+                each = v.parse().map_err(|_| format!("bad qubit count: {v}"))?;
+                if !(1..=rounds::MAX_PER_CORE).contains(&each) {
                     return Err(format!("--qubits must be 1..={}", rounds::MAX_PER_CORE));
                 }
+            }
+            "--all-qubits" => {
+                let v = it.next().ok_or("--all-qubits needs a number")?;
+                in_all = Some(v.parse().map_err(|_| format!("bad qubit count: {v}"))?);
             }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}")),
             s => pos.push(s),
@@ -172,10 +177,22 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     if count && (window.is_none() || stream.is_none()) {
         return Err("--count needs --window and --stream".into());
     }
-    if qubits > 1 && (window.is_none() || stream.is_none()) {
+    if (each > 1 || in_all.is_some()) && (window.is_none() || stream.is_none()) {
         return Err("--qubits needs --window and --stream".into());
     }
-    if moves && (window.is_none() || stream.is_none() || decoders < 2 || qubits > 1 || count) {
+    if each > 1 && in_all.is_some() {
+        return Err("--qubits is for each decoder, --all-qubits in all: say one of them".into());
+    }
+    let qubits = in_all.unwrap_or(decoders * each);
+    if !(decoders..=decoders * rounds::MAX_PER_CORE).contains(&qubits) {
+        return Err(format!(
+            "--all-qubits must be 1 to {} for each decoder",
+            rounds::MAX_PER_CORE
+        ));
+    }
+    if moves
+        && (window.is_none() || stream.is_none() || decoders < 2 || qubits != decoders || count)
+    {
         return Err("--move needs --window, --stream and 2 or more --decoders, \
                     and doesn't go with --qubits or --count"
             .into());
@@ -187,7 +204,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 .into(),
         );
     }
-    if window.is_some() && decoders * qubits > rounds::MAX_FEEDS {
+    if window.is_some() && qubits > rounds::MAX_FEEDS {
         let most = rounds::MAX_FEEDS;
         return Err(format!("at most {most} logical qubits over all decoders"));
     }
@@ -401,7 +418,7 @@ fn load(o: &Opts) -> Result<Loaded, String> {
     if let Some(w) = &windows {
         // the histograms count in a u32
         let k = match o.stream {
-            Some(_) => o.decoders * o.qubits,
+            Some(_) => o.qubits,
             None => 1,
         };
         if o.n.saturating_mul((w.n_windows() * k) as u64) > u32::MAX as u64 {
@@ -767,16 +784,15 @@ static LOAD: Load = Load::new();
 
 /// `--dem`, `--window` and `--stream` together: krust's `wstream`. This thread
 /// publishes the rounds; `o.decoders` threads, each on the next CPU, decode the
-/// windows of `o.qubits` logical qubits each.
+/// windows of `o.qubits` logical qubits in all.
 fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64) {
     let period = (period_ns as u128 * freq as u128 / 1_000_000_000) as u64;
     if period == 0 {
         println!("bench: the period is shorter than a tick of the {freq} Hz counter");
         return;
     }
-    let qubits = o.decoders * o.qubits;
-    let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
-    let batons: Vec<Baton> = (0..qubits).map(|_| Baton::new()).collect();
+    let feeds: Vec<Feed> = (0..o.qubits).map(|_| Feed::new()).collect();
+    let batons: Vec<Baton> = (0..o.qubits).map(|_| Baton::new()).collect();
     let clock = Clock::new();
     clock.prepare(); // before any decoder starts
 
@@ -917,7 +933,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             period_ns,
             period,
             decoders: o.decoders,
-            per_core: o.qubits,
+            qubits: o.qubits,
             producer: "producer",
             decoder: "thread",
             punctuality,
@@ -1224,7 +1240,7 @@ mod tests {
         .unwrap();
         assert_eq!(o.dem.as_deref(), Some("x.dem"));
         assert_eq!((o.window, o.stream), (Some((5, 4)), Some(2000)));
-        assert_eq!((o.decoders, o.qubits, o.cpu), (3, 2, Some(0)));
+        assert_eq!((o.decoders, o.qubits, o.cpu), (3, 6, Some(0)));
         assert_eq!((o.n, o.seed, o.warmup), (1000, 7, 9));
         assert!(o.dump && o.fifo && o.mlock && o.count && !o.contiguous);
         assert!(opts("surf 5 20000 1000 7 --contiguous").unwrap().contiguous);
@@ -1251,6 +1267,7 @@ mod tests {
             "--stream",
             "--decoders",
             "--qubits",
+            "--all-qubits",
         ] {
             let error = refused(&format!("surf 5 20000 1000 7 {option}"));
             assert!(error.contains(" needs "), "{option}: {error}");
@@ -1310,6 +1327,29 @@ mod tests {
         }
     }
 
+    /// However many qubits are asked for, `Opts` has them all.
+    #[test]
+    fn qubits_in_all() {
+        let qubits = |options: &str| {
+            let line = format!("--dem x 1000 7 --window 5 5 --stream 9 {options}");
+            let o = parse(
+                &line
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            (o.decoders, o.qubits)
+        };
+        assert_eq!(qubits(""), (1, 1));
+        assert_eq!(qubits("--decoders 3"), (3, 3));
+        assert_eq!(qubits("--decoders 3 --qubits 2"), (3, 6));
+        assert_eq!(qubits("--qubits 2 --decoders 3"), (3, 6), "in any order");
+        assert_eq!(qubits("--decoders 3 --all-qubits 7"), (3, 7));
+        assert_eq!(qubits("--all-qubits 4"), (1, 4));
+        assert_eq!(qubits("--decoders 3 --all-qubits 3 --move"), (3, 3));
+    }
+
     /// Options that make no sense without another one, or together.
     #[test]
     fn combinations() {
@@ -1320,6 +1360,27 @@ mod tests {
             (&format!("{windows} --stream 0"), "needs a period"),
             (&format!("{windows} --count"), "--count needs"),
             (&format!("{windows} --qubits 2"), "--qubits needs"),
+            (&format!("{windows} --all-qubits 2"), "--qubits needs"),
+            (
+                &format!("{windows} --stream 9 --decoders 2 --qubits 2 --all-qubits 4"),
+                "say one of them",
+            ),
+            (
+                &format!("{windows} --stream 9 --decoders 3 --all-qubits 2"),
+                "1 to 4 for each",
+            ),
+            (
+                &format!("{windows} --stream 9 --decoders 2 --all-qubits 9"),
+                "1 to 4 for each",
+            ),
+            (
+                &format!("{windows} --stream 9 --decoders 4 --all-qubits 13"),
+                "at most 12",
+            ),
+            (
+                &format!("{windows} --stream 9 --decoders 2 --all-qubits 3 --move"),
+                "--move needs",
+            ),
             (&format!("{windows} --decoders 2 --move"), "--move needs"),
             (&format!("{windows} --stream 9 --move"), "--move needs"),
             (

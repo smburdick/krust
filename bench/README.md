@@ -97,6 +97,8 @@ python3 bench/batch.py run results/pi4/3x2 --systems krust,nohz --boots 1 \
     --dem d5r50.dem --window 5,5 --decoders 3 --qubits 2
 ```
 
+`--all-qubits 7` is for numbers that the cores can't share out evenly.
+
 With three decoder cores, the program that sends the rounds has to share core 0
 with Linux, and can't be given priority over it (it never sleeps, so Linux would
 stop). On krust it has core 0 to itself. Rounds are therefore late on Linux now
