@@ -111,6 +111,17 @@ class Parse(unittest.TestCase):
                             "logical failures: 0 (0 ppm)\n" + hist("decode", DECODE))
         self.assertEqual((run["code"], run["d"], run["n"]), ("d5.dem", None, 4))
 
+    def test_choices_made_when_building(self):
+        head = ("x.dem: 6 detectors, 9 edges, 9 mechanisms n=9 seed=1 warmup=5\n"
+                "wstream: one round every 1000 ns (54 ticks), core 0 -> 3 decoder cores, "
+                "2 logical qubits each\n")
+        r, = self.parse(head)
+        self.assertEqual((r["sched"], r["stagger"], r["noisy"]), (None, False, 1))
+        r, = self.parse(head + "scheduling: urgent (as shared, but windows of urgent shots go "
+                        "first)\nnoise: qubit 0 has 3 times the errors\n"
+                        "stagger: the qubits begin at round 0, 1, 2, 3, 4, 5\n")
+        self.assertEqual((r["sched"], r["stagger"], r["noisy"]), ("urgent", True, 3))
+
     def test_replay(self):
         head = ("x.dem: 6 detectors, 9 edges, 9 mechanisms n=9 seed=1 warmup=5\n"
                 "wstream: one round every 1000 ns (54 ticks), core 0 -> 1 decoder core, "

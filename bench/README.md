@@ -232,6 +232,16 @@ plugged in with its lid open. `bench/test_batch.py` tests it without a Pi.
 p99.99 and slowest sample of every system) and, for each period,
 `latency-<period>ns.png`: a histogram per system and all their tails.
 
+`bench/sharing.py` compares ways to share the decoder cores. Give it a directory for
+each `--sched`, and if you like, several for different numbers of qubits:
+
+```sh
+python3 bench/sharing.py results/pi4/pool/*
+```
+
+It prints a table, and draws the tail of all windows and that of urgent shots, and how both
+grow with the number of qubits. `bench/test_sharing.py` tests it.
+
 ## Warm-up
 
 Both krust and the bench run 1000 untimed shots before the timed ones

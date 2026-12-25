@@ -178,7 +178,8 @@ def parse(path):
             cur = dict(file=path, system=system[1] if system else None, core=None,
                        period_ns=None, decoders=None, qubits=1, logical=None, window=None,
                        waited=None, hists={}, summaries={}, counts={},
-                       stalls=None, stalls_left_out=0, streamed_s=None)
+                       stalls=None, stalls_left_out=0, streamed_s=None,
+                       sched=None, stagger=False, noisy=1)
             counting = False
             starts.append(start)
             if m:
@@ -213,6 +214,12 @@ def parse(path):
             cur["logical"] = cur["decoders"] * cur["qubits"]
             if k := re.search(r", (\d+) logical qubits in all", line):
                 cur["qubits"], cur["logical"] = None, int(k[1])  # not the same for each
+        elif m := re.match(r"scheduling: (\w+)", line):
+            cur["sched"] = m[1]
+        elif line.startswith("stagger: "):
+            cur["stagger"] = True
+        elif m := re.match(r"noise: qubit 0 has (\d+) times the errors", line):
+            cur["noisy"] = int(m[1])
         elif m := re.match(r"stalls: (?:over )?(\d+) of more than \d+ us in (\d+\.\d+) s", line):
             cur.update(stalls=[], streamed_s=float(m[2]), listed=int(m[1]))
         elif cur["stalls"] is not None and (m := re.fullmatch(
