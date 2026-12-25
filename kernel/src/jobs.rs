@@ -11,7 +11,7 @@ pub enum JobKind {
     PrintTest(u32),
     /// A whole `decode` run on core 1 (the shell's `decode1`): the same
     /// experiment as `decode`, on the core that never takes interrupts.
-    /// Per-decode times go to stats::DECODE; the failure count comes back
+    /// Per-decode times go to stats::TIMES; the failure count comes back
     /// in JobResult::value.
     Decode {
         code: Code,
@@ -23,7 +23,7 @@ pub enum JobKind {
     },
     /// The decoder side of a `stream` run: decode shots from
     /// qec::CHANNEL as core 0 publishes them. Due-to-correction times
-    /// go to stats::LATENCY, decode times to stats::DECODE; the failure
+    /// and decode times go to stats::TIMES; the failure
     /// count comes back in JobResult::value.
     Stream {
         code: Code,
@@ -96,7 +96,7 @@ pub fn run(kind: JobKind) -> u64 {
             seed,
             warmup,
         } => {
-            let mut h = stats::DECODE.lock();
+            let h = &mut stats::TIMES.lock().decode;
             h.reset();
             qec::run(
                 code,
@@ -105,7 +105,7 @@ pub fn run(kind: JobKind) -> u64 {
                 n as u64,
                 seed,
                 warmup as u64,
-                &mut h,
+                h,
             )
         }
         JobKind::PoolDecode { code, d } => qec::pool_decode(1, code, d as usize),
@@ -118,17 +118,16 @@ pub fn run(kind: JobKind) -> u64 {
             0
         }
         JobKind::Stream { code, d, n, warmup } => {
-            let mut lat = stats::LATENCY.lock();
-            let mut dec = stats::DECODE.lock();
-            lat.reset();
-            dec.reset();
+            let times = &mut *stats::TIMES.lock();
+            times.latency.reset();
+            times.decode.reset();
             qec::consume(
                 code,
                 d as usize,
                 n as u64,
                 warmup as u64,
-                &mut lat,
-                &mut dec,
+                &mut times.latency,
+                &mut times.decode,
             )
         }
     }

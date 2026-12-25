@@ -39,6 +39,8 @@ EXPERIMENT = "surf 5 20000 2000 1"  # code, distance, p in ppm, shots, seed
 FAILURES = 6  # of those 2000 shots
 WINDOWS = "2000 1 20000 5 5"  # shots, seed, ns between rounds, commit, buffer
 QUBITS = [102, 104, 105, 113, 82, 111]  # failures of each logical qubit
+# In a replay of 8000 shots, by the number of qubits. bench/tests/answers.rs has them too.
+REPLAYED = {3: 1251, 4: 1660}
 # Each command, and how many logical failures it must report (None: it's not a
 # decoding command).
 COMMANDS = {
@@ -59,6 +61,11 @@ COMMANDS = {
     **{f"wstream {WINDOWS} {shape} 100": sum(QUBITS[:n])
        for shape, n in (("3", 3), ("1", 1), ("3x2", 6), ("1x4", 4), ("2", 2), ("2x3", 6),
                         ("3:4", 4), ("2:5", 5), ("3:5", 5), ("2:3", 3))},
+    # A replay: 6453 shots, and then the first 1547 of them again. Which other work a
+    # core has changes nothing.
+    "wstream 8000 1 20000 5 5 3:4 100 replay": REPLAYED[4],
+    "wstream 8000 1 20000 5 5 2:3 100 replay busy": REPLAYED[3],
+    "hist excess": None,
     # The code and the distance change from one run to the next; and the largest
     # distance a stream may have, with every shot full of defects.
     "mstream rep 9 200000 1000 1 100000 3 10": 16,
@@ -246,6 +253,13 @@ def main():
                     print(f"smoke: FAIL: {cmd!r}: timed {kinds} windows")
                     ok = False
                 continue
+            if "replay" in cmd:  # the first 6453 shots have nothing to be compared with
+                again = 5 * (shots - 6453) * qubits
+                if (f"\nexcess: {again} samples" not in outputs[cmd].replace("\r", "")
+                        or not re.search(r"^stalls: \d+ of more than 100 us in 4\.800 s",
+                                         outputs[cmd], re.M)):
+                    print(f"smoke: FAIL: {cmd!r}: not {again} windows compared")
+                    ok = False
             for label in ("latency", "ontime", "decode"):
                 if f"\n{label}: {windows} samples" not in outputs[cmd].replace("\r", ""):
                     print(f"smoke: FAIL: {cmd!r}: not {windows} {label} samples")

@@ -57,5 +57,17 @@ fn sliding_windows() {
         let expected: u64 = QUBITS[..qubits].iter().sum();
         assert_eq!(failures(&line), expected, "{qubits} on {decoders}");
     }
+    // A replay goes through 6453 shots, and then through the first 1547 again.
+    let base = format!("--dem {} 8000 1 --window 5 5", path.display());
+    for (decoders, qubits, expected) in [(1, 1, 413), (2, 3, 1251), (3, 4, 1660)] {
+        let line = format!(
+            "{base} --stream 5000 --decoders {decoders} --all-qubits {qubits} --warmup 100 --replay"
+        );
+        assert_eq!(
+            failures(&line),
+            expected,
+            "replayed, {qubits} on {decoders}"
+        );
+    }
     std::fs::remove_file(&path).unwrap();
 }

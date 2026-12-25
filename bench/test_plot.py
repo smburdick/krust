@@ -111,6 +111,30 @@ class Parse(unittest.TestCase):
                             "logical failures: 0 (0 ppm)\n" + hist("decode", DECODE))
         self.assertEqual((run["code"], run["d"], run["n"]), ("d5.dem", None, 4))
 
+    def test_replay(self):
+        head = ("x.dem: 6 detectors, 9 edges, 9 mechanisms n=9 seed=1 warmup=5\n"
+                "wstream: one round every 1000 ns (54 ticks), core 0 -> 1 decoder core, "
+                "a logical qubit each\n")
+        listed = ("  at 1.500000 s: up to 2345 us late, 812 windows, over after 9876 us\n"
+                  "  at 70.250000 s: up to 130 us late, 1 window, over after 170 us\n")
+        r, = self.parse(head + "stalls: 2 of more than 100 us in 90.000 s\n" + listed)
+        self.assertEqual(r["stalls"], [
+            dict(at_s=1.5, late_us=2345, windows=812, over_us=9876),
+            dict(at_s=70.25, late_us=130, windows=1, over_us=170)])
+        self.assertEqual((r["streamed_s"], r["stalls_left_out"]), (90, 0))
+        self.assertEqual(plot.stalls_of(r), "2 stalls in 1.5 minutes, the longest 2.35 ms")
+        r, = self.parse(head + "stalls: over 2 of more than 100 us in 90.000 s\n" + listed
+                        + "  and more, with 77 windows\n")
+        self.assertEqual(r["stalls_left_out"], 77)
+        self.assertTrue(plot.stalls_of(r).startswith("over 2 stalls"))
+        r, = self.parse(head + "stalls: 0 of more than 100 us in 90.000 s\n")
+        self.assertEqual(r["stalls"], [])
+        self.assertEqual(plot.stalls_of(r), "no stalls in 1.5 minutes")
+        r, = self.parse(head)
+        self.assertIsNone(r["stalls"], "no replay")
+        with self.assertRaises(SystemExit):  # a line is missing
+            self.parse(head + "stalls: 3 of more than 100 us in 90.000 s\n" + listed)
+
     def test_histogram_printed_twice(self):
         """`hist` typed twice shows the same run again; it isn't more data."""
         (run,) = self.parse(HEADER + hist("decode", DECODE) * 2)

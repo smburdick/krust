@@ -85,7 +85,12 @@ def describe(run, systems, metric):
         means = {"latency": "from when a window's last round is due until its correction is "
                             "committed", "decode": "of decoding a window",
                  "ontime": "from when a window's last round is due until its correction would "
-                           "be committed, had every round been sent when it was due"}
+                           "be committed, had every round been sent when it was due",
+                 "reaction": "from when an urgent shot's last round is due until its last "
+                             "correction would be committed, had every round been sent when it "
+                             "was due",
+                 "excess": "that a window took beyond the shortest it had taken before, as the "
+                           "same shots were streamed over and over"}
     else:
         what = (f"{run['code']}, d = {run['d']}, p = {run['p'] / 1e4:g}%, "
                 f"{k} decoder core{'s' if k > 1 else ''}")

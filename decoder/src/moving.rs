@@ -49,12 +49,11 @@ use core::fmt;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::dem::Dem;
 use crate::hist::Histogram;
 use crate::rng::XorShift64;
-use crate::rounds::{masks, Batches, Clock, Feed, Punctuality};
+use crate::rounds::{masks, Punctuality, Run};
 use crate::sim::{Scratch, VERTEX_WORDS};
-use crate::window::{decode_window, Windows};
+use crate::window::decode_window;
 use crate::words;
 
 /// What goes with a logical qubit from core to core.
@@ -262,20 +261,17 @@ impl Tally {
 }
 
 /// A decoder core's side of the run, in place of `rounds::decode_feeds`: core
-/// `core` (counting from 0) of `feeds.len()` decodes a window of whichever qubit
-/// the coin gives it, until the producer (`rounds::produce`, with as many cores as
-/// feeds) says stop. Reset the batons first.
+/// `core` (counting from 0) decodes a window of whichever qubit the coin gives it, until
+/// the producer (`rounds::produce`) says stop. There are as many qubits as cores, in
+/// step, and it's no replay. Reset the batons first.
 ///
 /// `stayed` and `moved` get each window's time, from finding it complete to
 /// putting the baton back.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_moving<F: FnMut() -> u64, I: FnMut()>(
-    dem: &Dem,
-    windows: &Windows,
-    feeds: &[Feed],
+    run: Run,
     batons: &[Baton],
     core: usize,
-    clock: &Clock,
     seed: u64,
     scratch: &mut Scratch,
     stayed: &mut Histogram,
@@ -283,7 +279,16 @@ pub fn decode_moving<F: FnMut() -> u64, I: FnMut()>(
     mut now: F,
     mut idle: I,
 ) -> Tally {
-    let cores = feeds.len();
+    let Run {
+        dem,
+        windows,
+        feeds,
+        clock,
+        cores,
+        ..
+    } = run;
+    assert!(feeds.len() == cores, "a qubit for each core");
+    assert!(!run.stagger && run.replay.is_none(), "not for this");
     assert!(cores >= 2 && core < cores, "nowhere to move to");
     assert!(batons.len() == cores, "a baton for each qubit");
     let n_words = words(dem.n_detectors());
@@ -366,15 +371,12 @@ pub fn decode_moving<F: FnMut() -> u64, I: FnMut()>(
 /// bench. It begins like `rounds::Report`.
 pub struct Report<'a> {
     pub name: &'a str,
-    pub dem: &'a Dem,
-    pub windows: &'a Windows,
+    pub run: Run<'a>,
     pub n: u64,
     pub seed: u64,
     pub warmup: u64,
     pub period_ns: u64,
     pub period: u64,
-    /// Decoder cores, and as many logical qubits.
-    pub decoders: usize,
     pub producer: &'a str,
     pub decoder: &'a str,
     pub punctuality: Punctuality,
@@ -388,25 +390,26 @@ pub struct Report<'a> {
 impl Report<'_> {
     pub fn write(&self, w: &mut dyn fmt::Write) -> fmt::Result {
         let t = &self.tally;
+        let (dem, cores) = (self.run.dem, self.run.cores);
         writeln!(
             w,
             "{}: {} detectors, {} edges, {} mechanisms n={} seed={} warmup={}",
             self.name,
-            self.dem.n_detectors(),
-            self.dem.n_edges(),
-            self.dem.n_mechanisms(),
+            dem.n_detectors(),
+            dem.n_edges(),
+            dem.n_mechanisms(),
             self.n,
             self.seed,
             self.warmup
         )?;
-        writeln!(w, "{}", self.windows)?;
-        writeln!(w, "{}", Batches::new(self.dem.n_detectors(), self.warmup))?;
+        writeln!(w, "{}", self.run.windows)?;
+        writeln!(w, "{}", self.run.batches(self.warmup))?;
         writeln!(
             w,
             "wstream: one round every {} ns ({} ticks), {} -> {} decoder {}s, a logical qubit each",
-            self.period_ns, self.period, self.producer, self.decoders, self.decoder
+            self.period_ns, self.period, self.producer, cores, self.decoder
         )?;
-        let shots = self.n * self.decoders as u64;
+        let shots = self.n * cores as u64;
         writeln!(
             w,
             "logical failures: {} ({} ppm)",
@@ -464,8 +467,10 @@ impl Report<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rounds::{feed_seed, produce};
+    use crate::dem::Dem;
+    use crate::rounds::{feed_seed, produce, Clock, Feed};
     use crate::window::tests::{repetition, windowed_seed, windows};
+    use crate::window::Windows;
     use std::string::String;
     use std::time::Instant;
     use std::vec::Vec;
@@ -485,23 +490,21 @@ mod tests {
         let batons: Vec<Baton> = (0..cores).map(|_| Baton::new()).collect();
         let clock = Clock::new();
         clock.prepare();
+        let run = Run::new(dem, ws, &feeds, &clock, cores);
         let t0 = Instant::now();
         let now = || t0.elapsed().as_nanos() as u64;
         std::thread::scope(|scope| {
             let decoders: Vec<_> = (0..cores)
                 .map(|core| {
-                    let (clock, feeds, batons) = (&clock, &feeds, &batons);
+                    let batons = &batons;
                     scope.spawn(move || {
                         let mut s = Scratch::boxed();
                         let (mut stayed, mut moved) = (Histogram::new(), Histogram::new());
                         let idle = std::thread::yield_now;
                         let tally = decode_moving(
-                            dem,
-                            ws,
-                            feeds,
+                            run,
                             batons,
                             core,
-                            clock,
                             seed,
                             &mut s,
                             &mut stayed,
@@ -513,10 +516,7 @@ mod tests {
                     })
                 })
                 .collect();
-            let mut s = Scratch::boxed();
-            produce(
-                dem, ws, &feeds, cores, &clock, n, seed, warmup, period, &mut s, now,
-            );
+            produce(run, n, seed, warmup, period, &mut Scratch::boxed(), now);
             let mut all = (Tally::default(), Histogram::new(), Histogram::new());
             for d in decoders {
                 let (tally, stayed, moved) = d.join().unwrap();
@@ -629,14 +629,12 @@ mod tests {
         let mut text = String::new();
         Report {
             name: "x.dem",
-            dem: &dem,
-            windows: &ws,
+            run: Run::new(&dem, &ws, &[], &Clock::new(), 2),
             n: 60,
             seed: 1,
             warmup: 0,
             period_ns: 1000,
             period: 500,
-            decoders: 2,
             producer: "core 0",
             decoder: "core",
             punctuality: Punctuality::default(),

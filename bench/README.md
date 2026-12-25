@@ -155,6 +155,23 @@ python3 bench/batch.py summary results/pi4/d7-shared --metric reaction
 decoder cores a quarter of the L2 cache. To build krust alone, `make` takes the same
 choices: `make pi4 DEM=d7r50.dem SCHED=shared NOISY=3 COLORS=1 LARGE=1`.
 
+`--stagger` lets each qubit begin a few rounds after the one before, so that their
+windows fall due one after the other. By default all fall due at once, the worst case.
+
+`--replay MINUTES`, instead of `--n`, looks for the rarest delays. It draws only a few
+thousand shots and streams them over and over:
+
+```sh
+python3 bench/batch.py run results/pi4/soak --systems krust,nohz-bare --decoders 3 \
+    --qubits 2 --dem d7r48.dem --window 7,7 --periods 2575 --replay 60
+python3 bench/batch.py summary results/pi4/soak
+```
+
+Every window comes back thousands of times. The shortest it ever took is what decoding
+it needs, and what it takes beyond that is the system's doing. Whatever holds a window up
+for over 0.1 ms is listed as a stall, with the time it happened. The number of logical
+failures means nothing in a replay, but must still be the same on both systems.
+
 Two systems a few per cent apart may differ only in where their tables happen to lie in
 memory. Linux gives the bench new pages on every boot, so its boots show how much that
 matters. krust has the same layout each time, unless it's told otherwise:

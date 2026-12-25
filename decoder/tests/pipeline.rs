@@ -6,9 +6,10 @@
 use decoder::dem::{self, Dem, DemError};
 use decoder::hist::Histogram;
 use decoder::moving::{decode_moving, Baton};
-use decoder::rounds::{decode_feeds, produce, Clock, Feed};
+use decoder::rounds::{decode_feeds, produce, Clock, Feed, Run};
 use decoder::shared::decode_shared;
 use decoder::sim::Scratch;
+use decoder::times::Times;
 use decoder::window::{self, Windows};
 use std::alloc::{alloc, handle_alloc_error, Layout};
 use std::time::Instant;
@@ -70,29 +71,37 @@ fn windowed(dem: &Dem, commit: usize, buffer: usize, n: u64) -> u64 {
 /// Logical failures on each of `cores` threads, which share out `qubits` qubits, with a
 /// round every `period` ns.
 fn streamed(dem: &Dem, w: &Windows, cores: usize, qubits: usize, n: u64, period: u64) -> Vec<u64> {
+    streamed_as(dem, w, (cores, qubits), n, period, (false, None))
+}
+
+/// The same with the qubits out of step, or as a replay.
+fn streamed_as(
+    dem: &Dem,
+    w: &Windows,
+    (cores, qubits): (usize, usize),
+    n: u64,
+    period: u64,
+    (stagger, replay): (bool, Option<u64>),
+) -> Vec<u64> {
     let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
     let rounds = Clock::new();
     rounds.prepare();
+    let run = Run {
+        stagger,
+        replay,
+        ..Run::new(dem, w, &feeds, &rounds, cores)
+    };
     let now = clock();
     std::thread::scope(|s| {
         let decoders: Vec<_> = (0..cores)
             .map(|core| {
-                let (feeds, rounds) = (&feeds, &rounds);
                 s.spawn(move || {
-                    let mut hists = [(); 3].map(|()| Histogram::new());
-                    let [latency, on_time, decode] = &mut hists;
+                    let mut times = Times::new();
                     let tally = decode_feeds(
-                        dem,
-                        w,
-                        feeds,
+                        run,
                         core,
-                        cores,
-                        rounds,
                         &mut scratch(),
-                        latency,
-                        on_time,
-                        decode,
-                        &mut Histogram::new(),
+                        &mut times,
                         now,
                         std::thread::yield_now,
                         || decoder::counters::Counts::ZERO,
@@ -100,24 +109,14 @@ fn streamed(dem: &Dem, w: &Windows, cores: usize, qubits: usize, n: u64, period:
                     let mine = (core..qubits).step_by(cores).count();
                     let windows = (mine * w.n_windows()) as u64 * n;
                     assert_eq!(tally.windows, windows);
-                    assert!(hists.iter().all(|h| h.count() as u64 == windows));
+                    for h in [&times.latency, &times.on_time, &times.decode] {
+                        assert_eq!(h.count() as u64, windows);
+                    }
                     tally.fails
                 })
             })
             .collect();
-        produce(
-            dem,
-            w,
-            &feeds,
-            cores,
-            &rounds,
-            n,
-            1,
-            10,
-            period,
-            &mut scratch(),
-            now,
-        );
+        produce(run, n, 1, 10, period, &mut scratch(), now);
         decoders.into_iter().map(|d| d.join().unwrap()).collect()
     })
 }
@@ -128,22 +127,20 @@ fn moved(dem: &Dem, w: &Windows, cores: usize, n: u64, period: u64) -> u64 {
     let batons: Vec<Baton> = (0..cores).map(|_| Baton::new()).collect();
     let rounds = Clock::new();
     rounds.prepare();
+    let run = Run::new(dem, w, &feeds, &rounds, cores);
     let now = clock();
     std::thread::scope(|s| {
         let decoders: Vec<_> = (0..cores)
             .map(|core| {
-                let (feeds, batons, rounds) = (&feeds, &batons, &rounds);
+                let batons = &batons;
                 s.spawn(move || {
                     let (mut stayed, mut moved) = (Histogram::new(), Histogram::new());
                     let idle = std::thread::yield_now;
                     let (s, seed) = (&mut scratch(), 1);
                     decode_moving(
-                        dem,
-                        w,
-                        feeds,
+                        run,
                         batons,
                         core,
-                        rounds,
                         seed,
                         s,
                         &mut stayed,
@@ -155,19 +152,7 @@ fn moved(dem: &Dem, w: &Windows, cores: usize, n: u64, period: u64) -> u64 {
                 })
             })
             .collect();
-        produce(
-            dem,
-            w,
-            &feeds,
-            cores,
-            &rounds,
-            n,
-            1,
-            10,
-            period,
-            &mut scratch(),
-            now,
-        );
+        produce(run, n, 1, 10, period, &mut scratch(), now);
         decoders.into_iter().map(|d| d.join().unwrap()).sum()
     })
 }
@@ -185,28 +170,20 @@ fn shared(
     let batons: Vec<Baton> = (0..qubits).map(|_| Baton::new()).collect();
     let rounds = Clock::new();
     rounds.prepare();
+    let run = Run::new(dem, w, &feeds, &rounds, cores);
     let now = clock();
     std::thread::scope(|s| {
         let decoders: Vec<_> = (0..cores)
             .map(|core| {
-                let (feeds, batons, rounds) = (&feeds, &batons, &rounds);
+                let batons = &batons;
                 s.spawn(move || {
-                    let mut hists = [(); 4].map(|()| Histogram::new());
-                    let [latency, on_time, decode, reaction] = &mut hists;
                     decode_shared(
-                        dem,
-                        w,
-                        feeds,
+                        run,
                         batons,
                         core,
-                        cores,
                         urgent_first,
-                        rounds,
                         &mut scratch(),
-                        latency,
-                        on_time,
-                        decode,
-                        reaction,
+                        &mut Times::new(),
                         now,
                         std::thread::yield_now,
                         || decoder::counters::Counts::ZERO,
@@ -215,8 +192,7 @@ fn shared(
                 })
             })
             .collect();
-        let s = &mut scratch();
-        produce(dem, w, &feeds, cores, &rounds, n, 1, 10, period, s, now);
+        produce(run, n, 1, 10, period, &mut scratch(), now);
         decoders.into_iter().map(|d| d.join().unwrap()).sum()
     })
 }
@@ -247,6 +223,11 @@ fn the_same_failures_however_it_is_run() {
             .map(|c| (c..qubits).step_by(cores).map(|q| each[q]).sum())
             .collect();
         assert_eq!(got, want, "{qubits} qubits on {cores} threads, {period} ns");
+        // n shots fit in a batch, so once through a replay is the same run
+        for how in [(true, None), (false, Some(1)), (true, Some(1))] {
+            let got = streamed_as(&dem, &w, (cores, qubits), n, period, how);
+            assert_eq!(got, want, "{qubits} on {cores}, {how:?}");
+        }
     }
     for (cores, period) in [(2, 1), (3, 1_000), (4, 1)] {
         let want: u64 = each[..cores].iter().sum();
@@ -287,6 +268,9 @@ fn the_largest_experiments() {
     let dem = parse(&surface_dem(21, 40, 0.002)).unwrap(); // 26881 edges of 32768
     assert_eq!(windowed(&dem, 21, 19, 20), 0);
     assert_eq!(windowed(&dem, 21, 0, 20), 0);
+    if decoder::LARGE {
+        return; // it isn't too large then
+    }
     match parse(&surface_dem(21, 60, 0.002)).err() {
         Some(DemError::TooLarge { what, .. }) => assert_eq!(what, "edges"),
         other => panic!("{other:?}"),

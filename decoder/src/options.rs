@@ -2,7 +2,7 @@
 //! environment, or as arguments to `make`, which hands them on.
 //!
 //! ```sh
-//! make pi4 SCHED=shared NOISY=3 LAYOUT=shift LARGE=1 DEM=d7r50.dem
+//! make pi4 SCHED=shared STAGGER=1 NOISY=3 LAYOUT=shift LARGE=1 DEM=d7r50.dem
 //! KRUST_SCHED=shared KRUST_NOISY=3 cargo build -p bench --release
 //! python3 bench/batch.py run DIR --sched shared --noisy 3 ...   # builds both
 //! ```
@@ -46,6 +46,11 @@ pub const NOISY: u32 = match option_env!("KRUST_NOISY") {
         _ => panic!("KRUST_NOISY is a number from 1 to 9"),
     },
 };
+
+/// Every qubit's rounds begin a little after the last one's, so that their windows
+/// don't all fall due at once (KRUST_STAGGER=1; see "Out of step" in rounds.rs). Not for
+/// `wstream ... move`.
+pub const STAGGER: bool = on(option_env!("KRUST_STAGGER"));
 
 /// Each decoder core's working memory gets a quarter of the L2 cache to itself
 /// (KRUST_COLORS=1). Only krust can do that: Linux doesn't let a program choose where

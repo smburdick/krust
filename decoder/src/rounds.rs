@@ -76,6 +76,28 @@
 //! delays the next); if it's most of them, the decoder can't keep up, and the
 //! latencies say more about the length of a batch than about it.
 //!
+//! # Out of step
+//!
+//! With one clock for all, every qubit's window falls due at the same moment, and all
+//! but the first few wait for a core each time. That's the worst case, and hardware
+//! doesn't have to be like that. With KRUST_STAGGER, or `Run::stagger`, each qubit's
+//! experiment begins a few rounds after the one before, so that their windows fall due
+//! one after the other, evenly spread over the time between a qubit's windows:
+//!
+//! ```text
+//!   in step     q0 |-----|-----|-----|        staggered   q0 |-----|-----|-----|
+//!               q1 |-----|-----|-----|                    q1   |-----|-----|-----|
+//!               q2 |-----|-----|-----|                    q2     |-----|-----|-----|
+//! ```
+//!
+//! # Replay
+//!
+//! The rarest delays take hours to find, and most of the time of a run goes into
+//! drawing errors. A replay (`Run::replay`) draws one batch and streams it again and
+//! again, so the decoders are hardly ever idle, and since every window returns, it can
+//! tell a slow window from a slow system (see times.rs). What it can't do is find the
+//! logical error rate: a thousand times the same shots are still the same shots.
+//!
 //! # When the hardware is late
 //!
 //! Here the hardware is a program on a core, and an operating system can stop
@@ -98,10 +120,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::counters::Counts;
 use crate::dem::Dem;
-use crate::hist::Histogram;
 use crate::options::{self, urgent, NOISY, SCHED};
 use crate::rng::XorShift64;
 use crate::sim::{warmup_seed, Scratch, VERTEX_WORDS};
+use crate::times::{Stall, Times};
 use crate::window::{decode_window, Windows};
 use crate::words;
 
@@ -118,8 +140,11 @@ const FEED_WORDS: usize = 32768;
 /// being sent and a decoder that was waiting for it looking it up.
 const LATE_ROUNDS: usize = 1024;
 
+/// Most windows of one qubit in a replay's batch.
+const REPLAY_WINDOWS: usize = 32768;
+
 /// The rounds of one logical qubit, on their way from the producer to its
-/// decoder core. About half a megabyte, all zero bytes to begin with.
+/// decoder core. About 0.7 MB, all zero bytes to begin with.
 pub struct Feed {
     /// What the decoder reads: each shot's syndrome, `words(n_detectors)` words,
     /// one shot after another. The producer adds a round's detectors when the
@@ -132,6 +157,9 @@ pub struct Feed {
     /// Whether each shot's errors flipped the logical, a bit per shot. A real
     /// decoder never learns this. Here it's how failures are counted.
     truth: [AtomicU64; FEED_WORDS / 64],
+    /// In a replay, the shortest that each window of the batch has taken so far, in
+    /// ticks. Only the core that has just decoded the window looks at it.
+    best: [AtomicU32; REPLAY_WINDOWS],
 }
 
 // Why there is no `unsafe` here, unlike in `stream` and `pool`: every shared
@@ -145,6 +173,7 @@ impl Feed {
             arrived: [const { AtomicU64::new(0) }; FEED_WORDS],
             drawn: [const { AtomicU64::new(0) }; FEED_WORDS],
             truth: [const { AtomicU64::new(0) }; FEED_WORDS / 64],
+            best: [const { AtomicU32::new(0) }; REPLAY_WINDOWS],
         }
     }
 
@@ -171,6 +200,13 @@ impl Feed {
         let old = truth.load(Ordering::Relaxed);
         let new = if flipped { old | bit } else { old & !bit };
         truth.store(new, Ordering::Relaxed);
+    }
+
+    /// Producer, before a batch that is the last one again: hide the first `shots` shots.
+    fn rewind(&self, shots: usize, n_words: usize) {
+        for word in &self.arrived[..shots * n_words] {
+            word.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Producer, when a round is due: let the decoder see these detectors of
@@ -202,6 +238,17 @@ impl Feed {
 
     pub(crate) fn truth(&self, s: usize) -> bool {
         (self.truth[s / 64].load(Ordering::Relaxed) >> (s % 64)) & 1 == 1
+    }
+
+    /// Decoder, in a replay: window number `at` of the batch took `ticks`. How much
+    /// longer is that than the shortest so far? None the first time.
+    fn excess(&self, at: usize, ticks: u64, first_time: bool) -> Option<u32> {
+        let ticks = ticks.min(u32::MAX as u64) as u32;
+        let best = self.best[at].load(Ordering::Relaxed);
+        if first_time || ticks < best {
+            self.best[at].store(ticks, Ordering::Relaxed);
+        }
+        (!first_time).then(|| ticks.saturating_sub(best))
     }
 }
 
@@ -297,15 +344,20 @@ impl Clock {
         })
     }
 
+    /// How many of the batch's rounds are out.
+    pub(crate) fn ready(&self) -> u64 {
+        self.ready.0.load(Ordering::Acquire)
+    }
+
     /// Whether round `r` of the batch, counting from 0, is out.
     pub(crate) fn has(&self, r: u64) -> bool {
-        self.ready.0.load(Ordering::Acquire) > r
+        self.ready() > r
     }
 
     /// How long after it was due round `r`, which is out, was sent. 0 if so many have
     /// gone by since that it's forgotten.
     pub(crate) fn lateness(&self, r: u64) -> u64 {
-        if self.ready.0.load(Ordering::Acquire) > r + LATE_ROUNDS as u64 {
+        if self.ready() > r + LATE_ROUNDS as u64 {
             return 0;
         }
         self.late[r as usize % LATE_ROUNDS].load(Ordering::Relaxed) as u64
@@ -317,8 +369,7 @@ impl Clock {
     }
 }
 
-/// What `moving` and `shared` need to know about a batch. `decode_feeds` looks it up
-/// itself.
+/// What a decoder core needs to know about a batch.
 pub(crate) struct Batch {
     /// Counter value at which round 0 is due, and ticks between rounds.
     pub start: u64,
@@ -331,6 +382,90 @@ pub(crate) struct Batch {
 impl Default for Clock {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One run: what its producer and all of its decoder cores have to agree on.
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    pub dem: &'a Dem,
+    pub windows: &'a Windows,
+    /// The rounds of each logical qubit.
+    pub feeds: &'a [Feed],
+    pub clock: &'a Clock,
+    /// Decoder cores.
+    pub cores: usize,
+    /// Whether the qubits are out of step (see the top of the file).
+    pub stagger: bool,
+    /// Draw one batch, and stream it over and over. The number is how much longer than
+    /// at its best a window may take, in ticks, before it counts as a stall.
+    pub replay: Option<u64>,
+}
+
+impl<'a> Run<'a> {
+    /// All qubits in step, and new shots all the time.
+    pub fn new(
+        dem: &'a Dem,
+        windows: &'a Windows,
+        feeds: &'a [Feed],
+        clock: &'a Clock,
+        cores: usize,
+    ) -> Self {
+        Self {
+            dem,
+            windows,
+            feeds,
+            clock,
+            cores,
+            stagger: false,
+            replay: None,
+        }
+    }
+
+    /// How many rounds after qubit 0 qubit `q` begins. Less than a window commits.
+    pub(crate) fn offset(&self, q: usize) -> u64 {
+        match self.stagger {
+            true => (q * self.windows.commit() / self.feeds.len()) as u64,
+            false => 0,
+        }
+    }
+
+    /// How its shots are cut into batches, with up to `warmup` more in front of each.
+    pub fn batches(&self, warmup: u64) -> Batches {
+        let mut room = FEED_WORDS / words(self.dem.n_detectors());
+        if self.replay.is_some() {
+            room = room.min(REPLAY_WINDOWS / self.windows.n_windows());
+        }
+        Batches::new(room, warmup)
+    }
+
+    /// In a replay, compare a window with what it took before: window `k` of shot `s`
+    /// of the batch, of qubit `q`. It was due at `due`, counted from the run's first
+    /// round, and was done `latency` later, or on time (see `OnTime`) `on_time`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare(
+        &self,
+        times: &mut Times,
+        (q, s, k): (usize, usize, usize),
+        first_time: bool,
+        due: u64,
+        latency: u64,
+        on_time: u64,
+    ) {
+        let Some(stall) = self.replay else { return };
+        let at = s * self.windows.n_windows() + k;
+        let Some(excess) = self.feeds[q].excess(at, on_time, first_time) else {
+            return;
+        };
+        times.excess.record(excess as u64);
+        if excess as u64 > stall {
+            times.stalls.add(Stall {
+                begin: due,
+                end: due + latency,
+                worst: excess,
+                windows: 1,
+            });
+        }
     }
 }
 
@@ -359,10 +494,9 @@ pub struct Batches {
 }
 
 impl Batches {
-    /// For an experiment with this many detectors: `warmup` shots to warm up, or a
-    /// quarter of the batch if that is less.
-    pub fn new(n_detectors: usize, warmup: u64) -> Self {
-        let room = FEED_WORDS / words(n_detectors);
+    /// With room for so many shots, `warmup` of them to warm up, or a quarter if that is
+    /// less.
+    fn new(room: usize, warmup: u64) -> Self {
         let warm = warmup.min(room as u64 / 4) as usize;
         Self { room, warm }
     }
@@ -380,15 +514,10 @@ impl fmt::Display for Batches {
 
 /// The hardware's side: `n` shots for each feed, in batches that each begin with
 /// up to `warmup` more (see `Batches`), a round due every `period` ticks of `now`.
-/// Returns once every window is decoded, having told the `cores` decoder cores to
-/// stop. Call `clock.prepare()` first, before starting them.
-#[allow(clippy::too_many_arguments)]
+/// Returns once every window is decoded, having told the decoder cores to stop. Call
+/// `clock.prepare()` first, before starting them.
 pub fn produce<F: FnMut() -> u64>(
-    dem: &Dem,
-    windows: &Windows,
-    feeds: &[Feed],
-    cores: usize,
-    clock: &Clock,
+    run: Run,
     n: u64,
     seed: u64,
     warmup: u64,
@@ -396,6 +525,14 @@ pub fn produce<F: FnMut() -> u64>(
     scratch: &mut Scratch,
     mut now: F,
 ) -> Punctuality {
+    let Run {
+        dem,
+        windows,
+        feeds,
+        clock,
+        cores,
+        ..
+    } = run;
     assert!(period > 0, "rounds need a period");
     assert!((1..=MAX_FEEDS).contains(&feeds.len()));
     assert!((1..=feeds.len()).contains(&cores));
@@ -418,15 +555,23 @@ pub fn produce<F: FnMut() -> u64>(
         core::array::from_fn(|q| XorShift64::new(warmup_seed(feed_seed(seed, q))));
     let mut rngs: [_; MAX_FEEDS] = core::array::from_fn(|q| XorShift64::new(feed_seed(seed, q)));
 
-    let Batches { room, warm } = Batches::new(dem.n_detectors(), warmup);
+    let Batches { room, warm } = run.batches(warmup);
+    let offsets: [u64; MAX_FEEDS] = core::array::from_fn(|q| run.offset(q));
+    let last_offset = run.offset(feeds.len() - 1);
     let mut result = Punctuality::default();
     let mut batches = 0;
     let mut left = n;
     while left > 0 {
-        // 1. Draw as many shots as fit. The clock isn't running yet.
+        // 1. Draw as many shots as fit, or in a replay, take the ones that are there.
+        //    The clock isn't running yet.
         let shots = warm + left.min((room - warm) as u64) as usize;
         left -= (shots - warm) as u64;
+        let again = run.replay.is_some() && batches > 0;
         for (q, feed) in feeds.iter().enumerate() {
+            if again {
+                feed.rewind(shots, n_words);
+                continue;
+            }
             for s in 0..shots {
                 let rng = if s < warm {
                     &mut warm_rngs[q]
@@ -451,17 +596,26 @@ pub fn produce<F: FnMut() -> u64>(
         batches += 1;
         clock.batch.0.store(batches, Ordering::Release);
 
-        // 3. Every round on time, ready or not.
-        for i in 0..shots * n_rounds {
-            let due = start + i as u64 * period;
+        // 3. Every round on time, ready or not. `next`: the shot and the round that
+        //    each qubit is at.
+        let mut next = [(0, 0); MAX_FEEDS];
+        for i in 0..(shots * n_rounds) as u64 + last_offset {
+            let due = start + i * period;
             let mut t = now();
             while t < due {
                 core::hint::spin_loop();
                 t = now();
             }
-            let (s, r) = (i / n_rounds, i % n_rounds);
-            for feed in feeds {
+            for ((feed, next), &offset) in feeds.iter().zip(&mut next).zip(&offsets) {
+                let (s, r) = *next;
+                if i < offset || s == shots {
+                    continue;
+                }
                 feed.publish(s, n_words, windows.round(r));
+                *next = match r + 1 < n_rounds {
+                    true => (s, r + 1),
+                    false => (s + 1, 0),
+                };
             }
             // An operating system can also stop this program right here, with
             // the round half out. Then it goes out now, not at `t`. Missing
@@ -470,10 +624,10 @@ pub fn produce<F: FnMut() -> u64>(
             if sent - t > period {
                 t = sent;
             }
-            clock.late[i % LATE_ROUNDS]
+            clock.late[i as usize % LATE_ROUNDS]
                 .store((t - due).min(u32::MAX as u64) as u32, Ordering::Relaxed);
-            clock.ready.0.store(i as u64 + 1, Ordering::Release);
-            if s >= warm {
+            clock.ready.0.store(i + 1, Ordering::Release);
+            if i >= (warm * n_rounds) as u64 {
                 result.max_late = result.max_late.max(t - due);
                 result.late += (t - due > period) as u64;
             }
@@ -559,7 +713,7 @@ impl Tally {
     }
 }
 
-/// What a decoder core keeps for each of its qubits while it decodes a shot.
+/// What a decoder core keeps for each of its qubits.
 pub(crate) struct Shot {
     /// This core's own copy of the syndrome, where windows leave their
     /// artificial defects. The feed's copy is only ever read here.
@@ -568,6 +722,11 @@ pub(crate) struct Shot {
     taken: usize,
     /// Whether the corrections so far flip the logical.
     parity: bool,
+    /// The next window: window `k` of shot `s` of the batch, which has to wait for the
+    /// batch's round `awaits`. That is u64::MAX when there are no more.
+    s: usize,
+    k: usize,
+    awaits: u64,
 }
 
 impl Shot {
@@ -575,43 +734,45 @@ impl Shot {
         syndrome: [0; VERTEX_WORDS],
         taken: 0,
         parity: false,
+        s: 0,
+        k: 0,
+        awaits: 0,
     };
+
+    /// Begin with shot `s`.
+    fn begin(&mut self, s: usize, n_words: usize) {
+        self.syndrome[..n_words].fill(0);
+        (self.taken, self.parity) = (0, false);
+        (self.s, self.k) = (s, 0);
+    }
 }
 
 /// A decoder core's side: decode the windows of its qubits as their rounds come
-/// in, until the producer says stop. Core `core` of `cores` (counting from 0)
+/// in, until the producer says stop. Core `core` of `run.cores` (counting from 0)
 /// looks after the qubits, or `feeds`, core, core + cores, core + 2 * cores and
-/// so on. Records, for each window,
-///
-/// * in `latency`, the time from its last round being due to its correction
-///   being committed;
-/// * in `on_time`, what that would have been had the rounds been sent when they
-///   were due (see `OnTime`);
-/// * in `decode_time`, the part of that spent on `decode_window`, counted from
-///   when the core turned to it;
-/// * in `reaction`, if KRUST_SCHED is set, `on_time` once more for the last window of
-///   every urgent shot (see shared.rs), to compare with the other ways of scheduling.
+/// so on. What it records of each window is in `Times`; `reaction` only if KRUST_SCHED
+/// is set, to compare with the other ways of scheduling (see shared.rs).
 ///
 /// It polls, calling `idle` (a spin hint, say) while there's nothing to do.
 /// `count` reads this core's event counters, before and after the recorded part of
 /// each batch; where nothing is counted, it returns `Counts::ZERO`.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
-    dem: &Dem,
-    windows: &Windows,
-    feeds: &[Feed],
+    run: Run,
     core: usize,
-    cores: usize,
-    clock: &Clock,
     scratch: &mut Scratch,
-    latency: &mut Histogram,
-    on_time: &mut Histogram,
-    decode_time: &mut Histogram,
-    reaction: &mut Histogram,
+    times: &mut Times,
     mut now: F,
     mut idle: I,
     mut count: C,
 ) -> Tally {
+    let Run {
+        dem,
+        windows,
+        feeds,
+        clock,
+        cores,
+        ..
+    } = run;
     let Scratch {
         ws,
         shots: my_shots,
@@ -619,101 +780,118 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
         ..
     } = scratch;
     let my_feeds = || feeds.iter().skip(core).step_by(cores);
-    let k = my_feeds().count();
-    assert!((1..=MAX_PER_CORE).contains(&k), "qubits for this core");
-    let my_shots = &mut my_shots[..k];
+    let n_mine = my_feeds().count();
+    assert!((1..=MAX_PER_CORE).contains(&n_mine), "qubits for this core");
+    let my_shots = &mut my_shots[..n_mine];
+    let offsets: [u64; MAX_PER_CORE] = core::array::from_fn(|i| run.offset(core + i * cores));
     let n_words = words(dem.n_detectors());
     let n_rounds = windows.n_rounds();
+    let per_shot = windows.n_windows();
+    // Qubit `offset` rounds behind: the round that its window (s, k) has to wait for.
+    let last_round = |offset, s, k| offset + (s * n_rounds + windows.last_round(k)) as u64;
+
     let mut tally = Tally::default();
     let mut batches = 0;
     let mut shots_before = 0; // in earlier batches
-    loop {
-        while clock.batch.0.load(Ordering::Acquire) == batches {
-            if clock.stop.load(Ordering::Acquire) {
-                return tally;
-            }
-            idle();
-        }
+    let mut run_start = 0;
+    while let Some(batch) = clock.next_batch(batches, &mut idle) {
         batches += 1;
-        let start = clock.start.load(Ordering::Relaxed);
-        let period = clock.period.load(Ordering::Relaxed);
-        let shots = clock.shots.load(Ordering::Relaxed) as usize;
-        let warm = clock.warm.load(Ordering::Relaxed) as usize;
-        let mut before = Counts::ZERO;
+        if batches == 1 {
+            run_start = batch.start;
+        }
+        let mut before = None;
         let mut punctual = OnTime::default();
+        for (shot, &offset) in my_shots.iter_mut().zip(&offsets) {
+            shot.begin(0, n_words);
+            shot.awaits = last_round(offset, 0, 0);
+        }
 
-        for s in 0..shots {
-            let timed = s >= warm;
-            if s == warm {
-                before = count();
+        loop {
+            // The core's next window is the one that falls due first. If there are
+            // several, they are done one after the other.
+            let last = my_shots.iter().fold(u64::MAX, |r, s| r.min(s.awaits));
+            if last == u64::MAX {
+                break;
             }
-            for shot in &mut *my_shots {
-                shot.syndrome[..n_words].fill(0);
-                (shot.taken, shot.parity) = (0, false);
+            let due = batch.start + last * batch.period;
+            if before.is_none()
+                && my_shots
+                    .iter()
+                    .any(|s| s.awaits == last && s.s >= batch.warm)
+            {
+                before = Some(count());
             }
-            for k in 0..windows.n_windows() {
-                let w = windows.window(k);
-                // The round this window has to wait for, counted from the start
-                // of the batch, and when it's due.
-                let last = (s * n_rounds + windows.last_round(k)) as u64;
-                let due = start + last * period;
+            let mut waited = true;
+            while !clock.has(last) {
+                waited = false;
+                idle();
+            }
 
-                let mut waited = true;
-                while clock.ready.0.load(Ordering::Acquire) <= last {
-                    waited = false;
-                    idle();
+            // When each window began and ended is only noted down here: working it
+            // into the histograms would keep the next one waiting.
+            let mut ends = [(0, 0); MAX_PER_CORE];
+            for ((shot, feed), ends) in my_shots.iter_mut().zip(my_feeds()).zip(&mut ends) {
+                if shot.awaits != last {
+                    continue;
                 }
+                let t0 = now();
+                let w = windows.window(shot.k);
+                let syndrome = &mut shot.syndrome[..n_words];
+                feed.take(shot.s, n_words, shot.taken..w.end(), syndrome);
+                shot.taken = w.end();
+                shot.parity ^= decode_window(&w, dem, ws, syndrome, dl);
+                *ends = (t0, now());
+            }
 
-                // This window, for each of the core's qubits. When each began and
-                // ended is only noted down here: working it into the histograms
-                // would keep the next qubit waiting.
-                let mut times = [(0, 0); MAX_PER_CORE];
-                for ((shot, feed), time) in my_shots.iter_mut().zip(my_feeds()).zip(&mut times) {
-                    let t0 = now();
-                    let syndrome = &mut shot.syndrome[..n_words];
-                    feed.take(s, n_words, shot.taken..w.end(), syndrome);
-                    shot.taken = w.end();
-                    shot.parity ^= decode_window(&w, dem, ws, syndrome, dl);
-                    *time = (t0, now());
+            // How late the round was. Only looked up if the decoder had to
+            // wait for it. If not, it was there before the last window was
+            // done, and when exactly doesn't matter; nor does it for the
+            // second qubit's window, which had to wait for the first's.
+            let mut late = if waited { 0 } else { clock.lateness(last) };
+            for (i, (shot, feed)) in my_shots.iter_mut().zip(my_feeds()).enumerate() {
+                if shot.awaits != last {
+                    continue;
                 }
-
-                // How late the round was. Only looked up if the decoder had to
-                // wait for it. If not, it was there before the last window was
-                // done, and when exactly doesn't matter; nor does it for the
-                // second qubit's window, which had to wait for the first's.
-                let mut late = if waited {
-                    0
-                } else {
-                    clock.late[last as usize % LATE_ROUNDS].load(Ordering::Relaxed)
-                };
-                for (i, &(t0, t1)) in times[..my_shots.len()].iter().enumerate() {
-                    let would_be = punctual.latency(due, late as u64, t1);
-                    late = 0;
-                    if timed {
-                        latency.record(t1 - due);
-                        on_time.record(would_be);
-                        decode_time.record(t1 - t0);
-                        tally.windows += 1;
-                        tally.waited += waited as u64;
-                        if SCHED.is_some()
-                            && k + 1 == windows.n_windows()
-                            && urgent(core + i * cores, shots_before + s as u64)
-                        {
-                            reaction.record(would_be);
+                let ((t0, t1), q) = (ends[i], core + i * cores);
+                let would_be = punctual.latency(due, late, t1);
+                late = 0;
+                let (s, k) = (shot.s, shot.k);
+                let shot_done = k + 1 == per_shot;
+                if s >= batch.warm {
+                    times.latency.record(t1 - due);
+                    times.on_time.record(would_be);
+                    times.decode.record(t1 - t0);
+                    let since = due - run_start;
+                    run.compare(times, (q, s, k), batches == 1, since, t1 - due, would_be);
+                    tally.windows += 1;
+                    tally.waited += waited as u64;
+                    if shot_done {
+                        tally.fails += (shot.parity != feed.truth(s)) as u64;
+                        if SCHED.is_some() && urgent(q, shots_before + s as u64) {
+                            times.reaction.record(would_be);
                         }
                     }
                 }
-            }
-            if timed {
-                for (shot, feed) in my_shots.iter().zip(my_feeds()) {
-                    tally.fails += (shot.parity != feed.truth(s)) as u64;
+                if shot_done {
+                    shot.begin(s + 1, n_words);
+                } else {
+                    shot.k += 1;
                 }
+                shot.awaits = match shot.s < batch.shots {
+                    true => last_round(offsets[i], shot.s, shot.k),
+                    false => u64::MAX,
+                };
             }
         }
-        shots_before += shots as u64;
-        tally.counts.add_since(before, count());
-        clock.finished.0.fetch_add(1, Ordering::Release);
+        if run.replay.is_none() {
+            shots_before += batch.shots as u64;
+        }
+        if let Some(before) = before {
+            tally.counts.add_since(before, count());
+        }
+        clock.batch_done();
     }
+    tally
 }
 
 /// Everything there is to say about a run, printed the same way by krust and
@@ -721,26 +899,18 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
 pub struct Report<'a> {
     /// What the DEM is called: its file name.
     pub name: &'a str,
-    pub dem: &'a Dem,
-    pub windows: &'a Windows,
+    pub run: Run<'a>,
     pub n: u64,
     pub seed: u64,
     pub warmup: u64,
     pub period_ns: u64,
     pub period: u64,
-    /// Decoder cores, and logical qubits in all.
-    pub decoders: usize,
-    pub qubits: usize,
     /// What this platform calls the two sides, such as "core 0" and "core".
     pub producer: &'a str,
     pub decoder: &'a str,
     pub punctuality: Punctuality,
     pub tally: Tally,
-    pub latency: &'a Histogram,
-    pub on_time: &'a Histogram,
-    pub decode_time: &'a Histogram,
-    /// Printed only if KRUST_SCHED is set.
-    pub reaction: &'a Histogram,
+    pub times: &'a Times,
     /// Counter ticks per second.
     pub freq: u64,
 }
@@ -748,48 +918,70 @@ pub struct Report<'a> {
 impl Report<'_> {
     pub fn write(&self, w: &mut dyn fmt::Write) -> fmt::Result {
         let ns = |ticks: u64| (ticks as u128 * 1_000_000_000 / self.freq as u128) as u64;
-        let (t, p) = (&self.tally, &self.punctuality);
-        let shots = self.n * self.qubits as u64;
+        let (t, p, times) = (&self.tally, &self.punctuality, self.times);
+        let (dem, windows, decoders) = (self.run.dem, self.run.windows, self.run.cores);
+        let qubits = self.run.feeds.len();
+        let shots = self.n * qubits as u64;
         writeln!(
             w,
             "{}: {} detectors, {} edges, {} mechanisms n={} seed={} warmup={}",
             self.name,
-            self.dem.n_detectors(),
-            self.dem.n_edges(),
-            self.dem.n_mechanisms(),
+            dem.n_detectors(),
+            dem.n_edges(),
+            dem.n_mechanisms(),
             self.n,
             self.seed,
             self.warmup
         )?;
-        writeln!(w, "{}", self.windows)?;
-        writeln!(w, "{}", Batches::new(self.dem.n_detectors(), self.warmup))?;
+        let batches = self.run.batches(self.warmup);
+        writeln!(w, "{}", windows)?;
+        writeln!(w, "{}", batches)?;
         write!(
             w,
             "wstream: one round every {} ns ({} ticks), {} -> {} decoder {}{}, ",
             self.period_ns,
             self.period,
             self.producer,
-            self.decoders,
+            decoders,
             self.decoder,
-            if self.decoders > 1 { "s" } else { "" }
+            if decoders > 1 { "s" } else { "" }
         )?;
-        match (self.qubits / self.decoders, self.qubits % self.decoders) {
+        match (qubits / decoders, qubits % decoders) {
             (1, 0) => writeln!(w, "a logical qubit each")?,
             (each, 0) => writeln!(w, "{each} logical qubits each")?,
-            _ => writeln!(w, "{} logical qubits in all", self.qubits)?,
+            _ => writeln!(w, "{} logical qubits in all", qubits)?,
+        }
+        if self.run.replay.is_some() {
+            writeln!(
+                w,
+                "replay: the same {} shots of each qubit, over and over",
+                self.n.min((batches.room - batches.warm) as u64)
+            )?;
         }
         write!(w, "{}", options::Chosen)?;
+        if self.run.stagger {
+            write!(w, "stagger: the qubits begin at round 0")?;
+            for q in 1..qubits {
+                write!(w, ", {}", self.run.offset(q))?;
+            }
+            writeln!(w)?;
+        }
         writeln!(
             w,
             "logical failures: {} ({} ppm)",
             t.fails,
             t.fails * 1_000_000 / shots.max(1)
         )?;
-        self.latency.report(w, "latency", self.freq)?;
-        self.on_time.report(w, "ontime", self.freq)?;
-        self.decode_time.report(w, "decode", self.freq)?;
+        times.latency.report(w, "latency", self.freq)?;
+        times.on_time.report(w, "ontime", self.freq)?;
+        times.decode.report(w, "decode", self.freq)?;
         if SCHED.is_some() {
-            self.reaction.report(w, "reaction", self.freq)?;
+            times.reaction.report(w, "reaction", self.freq)?;
+        }
+        if self.run.replay.is_some() {
+            times.excess.report(w, "excess", self.freq)?;
+            let ns = (self.n * windows.n_rounds() as u64) as u128 * self.period_ns as u128;
+            times.stalls.report(w, (ns / 1_000_000) as u64, self.freq)?;
         }
         writeln!(
             w,
@@ -818,13 +1010,20 @@ impl Report<'_> {
                 options::URGENT_ONE_IN
             )?;
         }
+        if self.run.replay.is_some() {
+            writeln!(
+                w,
+                "excess: ontime, less the shortest it had been for the same window before"
+            )?;
+        }
         t.counts.report(w, t.windows)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::hist::Histogram;
     use crate::window::tests::{boxed, repetition, windowed, windowed_seed, windows};
     use crate::{flip, get};
     use std::time::Instant;
@@ -882,6 +1081,46 @@ mod tests {
         assert_eq!(seen, [0, 0]);
     }
 
+    /// For another time round, the rounds are hidden again, and the errors stay.
+    #[test]
+    fn a_feed_can_be_rewound() {
+        let feed = boxed(|p| unsafe {
+            Feed::init_at(p);
+        });
+        for s in 0..3 {
+            feed.draw(s, &[1, 1 << 63], s == 1);
+            feed.publish(s, 2, 0..128);
+        }
+        feed.rewind(2, 2);
+        let seen = |s| {
+            let mut seen = [0; 2];
+            feed.take(s, 2, 0..128, &mut seen);
+            seen
+        };
+        assert_eq!([seen(0), seen(1)], [[0, 0]; 2]);
+        assert_eq!(seen(2), [1, 1 << 63], "only the shots it was asked to hide");
+        feed.publish(1, 2, 0..128);
+        assert_eq!(seen(1), [1, 1 << 63]);
+        assert!(feed.truth(1) && !feed.truth(0));
+    }
+
+    /// What counts is the best so far, whenever that was.
+    #[test]
+    fn the_excess_is_over_the_best_so_far() {
+        let feed = boxed(|p| unsafe {
+            Feed::init_at(p);
+        });
+        let excess = |ticks, first| feed.excess(REPLAY_WINDOWS - 1, ticks, first);
+        assert_eq!(excess(50, true), None);
+        assert_eq!(excess(70, false), Some(20));
+        assert_eq!(excess(40, false), Some(0));
+        assert_eq!(excess(70, false), Some(30));
+        assert_eq!(excess(u64::MAX, false), Some(u32::MAX - 40), "or more");
+        // a new run forgets the last one's
+        assert_eq!(excess(90, true), None);
+        assert_eq!(excess(95, false), Some(5));
+    }
+
     /// Run it for real, a thread per core, with `k` qubits on as many cores.
     fn stream(
         dem: &Dem,
@@ -915,30 +1154,27 @@ mod tests {
     ) -> (Vec<Tally>, Histogram, Histogram, Histogram) {
         let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
         let clock = Clock::new();
-        clock.prepare();
+        let run = Run::new(dem, ws, &feeds, &clock, cores);
+        let (tallies, t) = stream_run(run, n, seed, warmup, period);
+        (tallies, t.latency, t.on_time, t.decode)
+    }
+
+    /// Any run, and all that was measured.
+    fn stream_run(run: Run, n: u64, seed: u64, warmup: u64, period: u64) -> (Vec<Tally>, Times) {
+        run.clock.prepare();
         let t0 = Instant::now();
         let now = || t0.elapsed().as_nanos() as u64;
         std::thread::scope(|scope| {
-            let decoders: Vec<_> = (0..cores)
+            let decoders: Vec<_> = (0..run.cores)
                 .map(|core| {
-                    let (clock, feeds) = (&clock, &feeds);
                     scope.spawn(move || {
-                        let mut s = Scratch::boxed();
-                        let (mut lat, mut dec) = (Histogram::new(), Histogram::new());
-                        let mut on_time = Histogram::new();
+                        let mut times = Times::new();
                         let mut readings = 0; // a counter that counts its readings
                         let tally = decode_feeds(
-                            dem,
-                            ws,
-                            feeds,
+                            run,
                             core,
-                            cores,
-                            clock,
-                            &mut s,
-                            &mut lat,
-                            &mut on_time,
-                            &mut dec,
-                            &mut Histogram::new(),
+                            &mut Scratch::boxed(),
+                            &mut times,
                             now,
                             std::thread::yield_now,
                             || {
@@ -946,25 +1182,19 @@ mod tests {
                                 Counts([readings; 7])
                             },
                         );
-                        (tally, lat, on_time, dec)
+                        (tally, times)
                     })
                 })
                 .collect();
-            let mut s = Scratch::boxed();
-            produce(
-                dem, ws, &feeds, cores, &clock, n, seed, warmup, period, &mut s, now,
-            );
-            let (mut lat, mut dec) = (Histogram::new(), Histogram::new());
-            let mut on_time = Histogram::new();
+            produce(run, n, seed, warmup, period, &mut Scratch::boxed(), now);
+            let mut sum = Times::new();
             let mut tallies = Vec::new();
             for d in decoders {
-                let (t, l, o, h) = d.join().unwrap();
-                tallies.push(t);
-                lat.merge(&l);
-                on_time.merge(&o);
-                dec.merge(&h);
+                let (tally, times) = d.join().unwrap();
+                tallies.push(tally);
+                sum.merge(&times);
             }
-            (tallies, lat, on_time, dec)
+            (tallies, sum)
         })
     }
 
@@ -1049,20 +1279,18 @@ mod tests {
     fn the_report_counts_the_qubits() {
         let dem = repetition(3, 5, 0.01);
         let ws = windows(&dem, 3, 3);
-        let h = Histogram::new();
+        let clock = Clock::new();
         let line = |decoders, qubits| {
+            let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
             let mut text = String::new();
             Report {
                 name: "x.dem",
-                dem: &dem,
-                windows: &ws,
+                run: Run::new(&dem, &ws, &feeds, &clock, decoders),
                 n: 100,
                 seed: 1,
                 warmup: 0,
                 period_ns: 1000,
                 period: 54,
-                decoders,
-                qubits,
                 producer: "core 0",
                 decoder: "core",
                 punctuality: Punctuality::default(),
@@ -1070,10 +1298,7 @@ mod tests {
                     fails: qubits as u64,
                     ..Tally::default()
                 },
-                latency: &h,
-                on_time: &h,
-                decode_time: &h,
-                reaction: &h,
+                times: &Times::new(),
                 freq: 54_000_000,
             }
             .write(&mut text)
@@ -1115,7 +1340,8 @@ mod tests {
             t
         };
         let mut s = Scratch::boxed();
-        let p = produce(&dem, &ws, &feeds, 1, &clock, 1, 1, 0, 10, &mut s, now);
+        let run = Run::new(&dem, &ws, &feeds, &clock, 1);
+        let p = produce(run, 1, 1, 0, 10, &mut s, now);
         let late: Vec<u32> = clock.late[..6]
             .iter()
             .map(|l| l.load(Ordering::Relaxed))
@@ -1148,7 +1374,8 @@ mod tests {
             t
         };
         let mut s = Scratch::boxed();
-        let p = produce(&dem, &ws, &feeds, 1, &clock, 1, 1, 0, 10, &mut s, now);
+        let run = Run::new(&dem, &ws, &feeds, &clock, 1);
+        let p = produce(run, 1, 1, 0, 10, &mut s, now);
         let late: Vec<u32> = clock.late[..6]
             .iter()
             .map(|l| l.load(Ordering::Relaxed))
@@ -1178,20 +1405,12 @@ mod tests {
         clock.batch.0.store(1, Ordering::Release);
         clock.stop.store(true, Ordering::Release);
         let time = Cell::new(0);
-        let (mut lat, mut on_time, mut dec) =
-            (Histogram::new(), Histogram::new(), Histogram::new());
+        let mut times = Times::new();
         let tally = decode_feeds(
-            &dem,
-            &ws,
-            &feeds,
+            Run::new(&dem, &ws, &feeds, &clock, 1),
             0,
-            1,
-            &clock,
             &mut Scratch::boxed(),
-            &mut lat,
-            &mut on_time,
-            &mut dec,
-            &mut Histogram::new(),
+            &mut times,
             || {
                 time.set(time.get() + 1);
                 time.get()
@@ -1206,6 +1425,7 @@ mod tests {
         // The first window begins at 1058 and is done at 1059; the second at 1060
         // and 1061. Due at 1050, so 9 and 11 late, or 2 and 4 with the round on
         // time. Each took 1 to decode.
+        let (lat, on_time, dec) = (times.latency, times.on_time, times.decode);
         assert_eq!((lat.min(), lat.max()), (Some(9), Some(11)));
         assert_eq!((on_time.min(), on_time.max()), (Some(2), Some(4)));
         assert_eq!((dec.min(), dec.max()), (Some(1), Some(1)));
@@ -1271,14 +1491,373 @@ mod tests {
         assert!(held_up > 1000, "the stalls must have mattered");
     }
 
+    #[test]
+    fn the_qubits_offsets() {
+        let dem = repetition(5, 29, 0.01);
+        let clock = Clock::new();
+        let offsets = |commit, qubits, stagger| {
+            let ws = windows(&dem, commit, 5);
+            let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
+            let run = Run {
+                stagger,
+                ..Run::new(&dem, &ws, &feeds, &clock, 1)
+            };
+            (0..qubits).map(|q| run.offset(q)).collect::<Vec<_>>()
+        };
+        assert_eq!(offsets(6, 3, false), [0, 0, 0]);
+        assert_eq!(offsets(6, 3, true), [0, 2, 4]);
+        assert_eq!(offsets(7, 6, true), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(offsets(5, 1, true), [0]);
+        assert_eq!(offsets(3, 6, true), [0, 0, 1, 1, 2, 2]);
+        for (commit, qubits) in [(1, 12), (5, 12), (7, 12), (11, 7), (25, 5)] {
+            let o = offsets(commit, qubits, true);
+            assert!(o.is_sorted() && *o.last().unwrap() < commit as u64);
+        }
+    }
+
+    /// Whenever the producer looks at the clock, each qubit has the rounds that it
+    /// should, counted from its own first round, and no more.
+    #[test]
+    fn staggered_rounds_come_when_they_should() {
+        let dem = repetition(3, 11, 0.2); // 12 rounds
+        let ws = windows(&dem, 6, 3);
+        let feeds: Vec<Feed> = (0..3).map(|_| Feed::new()).collect();
+        let clock = Clock::new();
+        clock.prepare();
+        clock.finished.0.store(2, Ordering::Relaxed); // nobody to wait for
+        let run = Run {
+            stagger: true,
+            ..Run::new(&dem, &ws, &feeds, &clock, 2)
+        };
+        let shots = 4;
+        let mut t = 0;
+        let mut seen = 0;
+        let now = || {
+            t += 1;
+            let ready = clock.ready() as usize;
+            let rounds = shots * 12;
+            for (q, feed) in feeds.iter().enumerate() {
+                let out = ready.saturating_sub(2 * q).min(rounds); // offsets 0, 2, 4
+                let word = |of: &[AtomicU64], s: usize| of[s].load(Ordering::Relaxed);
+                for s in 0..shots {
+                    let detectors = match out / 12 {
+                        n if n > s => 0..dem.n_detectors(),
+                        n if n < s || out % 12 == 0 => 0..0,
+                        _ => 0..ws.round(out % 12 - 1).end,
+                    };
+                    let mask = masks(detectors).next().map_or(0, |(_, m)| m);
+                    let arrived = word(&feed.arrived, s);
+                    // The clock is also read right after a round is copied, before it
+                    // is announced.
+                    let next = ws.round(out % 12);
+                    let coming = masks(next).next().map_or(0, |(_, m)| m);
+                    let mine = if out / 12 == s && out < rounds {
+                        coming
+                    } else {
+                        0
+                    };
+                    assert_eq!(arrived & !mine, word(&feed.drawn, s) & mask & !mine);
+                }
+            }
+            seen = seen.max(ready);
+            t
+        };
+        assert_eq!(words(dem.n_detectors()), 1);
+        produce(run, shots as u64, 1, 0, 10, &mut Scratch::boxed(), now);
+        assert_eq!(clock.ready(), 4 * 12 + 4, "the last qubit's rounds too");
+        assert!(seen > 48);
+        for feed in &feeds {
+            for s in 0..shots {
+                let of = |x: &[AtomicU64]| x[s].load(Ordering::Relaxed);
+                assert_eq!(of(&feed.arrived), of(&feed.drawn));
+                assert_ne!(of(&feed.drawn), 0, "nothing to see");
+            }
+        }
+    }
+
+    /// Out of step, every qubit still gets its own shots, decoded right, whether the
+    /// decoders keep up or not, and with a last window that comes sooner than the rest.
+    #[test]
+    fn staggering_does_not_change_the_answers() {
+        let dem = repetition(5, 29, 0.03);
+        let n = 3_000;
+        for (commit, buffer) in [(5, 5), (7, 4), (4, 0)] {
+            let ws = windows(&dem, commit, buffer);
+            let alone: Vec<u64> = (0..7)
+                .map(|q| windowed_seed(&dem, commit, buffer, n, feed_seed(1, q)))
+                .collect();
+            for (cores, qubits, period) in [(1, 1, 20), (1, 4, 1), (3, 6, 400), (2, 5, 50)] {
+                let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
+                let clock = Clock::new();
+                let run = Run {
+                    stagger: true,
+                    ..Run::new(&dem, &ws, &feeds, &clock, cores)
+                };
+                let (t, times) = stream_run(run, n, 1, 50, period);
+                for (core, t) in t.iter().enumerate() {
+                    let mine = (core..qubits).step_by(cores);
+                    assert_eq!(t.windows, (mine.len() * ws.n_windows()) as u64 * n);
+                    assert_eq!(t.fails, mine.map(|q| alone[q]).sum(), "core {core}");
+                    assert_eq!(t.counts, Counts([1; 7]), "one batch");
+                }
+                let all = qubits as u64 * n * ws.n_windows() as u64;
+                assert_eq!(times.latency.count() as u64, all);
+                assert!(times.on_time.max() <= times.latency.max());
+            }
+        }
+    }
+
+    /// A run in which nothing is left to chance: one decoder core, no other thread, and
+    /// a clock that goes one tick further each time it is read. While the decoder has
+    /// nothing to do, `idle` plays the producer: the next round, always on time, or the
+    /// next batch. No errors, so all decoding takes one tick. Between ticks `held.0` and
+    /// `held.0 + held.1`, something else has the core.
+    pub(crate) fn simulated(
+        run: Run,
+        batches: &[usize],
+        warm: usize,
+        period: u64,
+        held: (u64, u64),
+        decode: impl FnOnce(Run, &mut Times, &dyn Fn() -> u64, &dyn Fn()) -> Tally,
+    ) -> (Tally, Times) {
+        use std::cell::Cell;
+        let clock = run.clock;
+        clock.prepare();
+        let time = Cell::new(0);
+        let now = || {
+            let t = time.get();
+            time.set(if (held.0..held.0 + held.1).contains(&t) {
+                held.0 + held.1
+            } else {
+                t + 1
+            });
+            time.get()
+        };
+        let extra = run.offset(run.feeds.len() - 1);
+        let begun = Cell::new(0);
+        let idle = || {
+            let n = clock.batch.0.load(Ordering::Relaxed) as usize;
+            let rounds = |shots| (shots * run.windows.n_rounds()) as u64 + extra;
+            if n > 0 && clock.ready() < rounds(batches[n - 1]) {
+                let due = begun.get() + clock.ready() * period;
+                time.set(time.get().max(due));
+                clock.ready.0.store(clock.ready() + 1, Ordering::Release);
+            } else if clock.finished.0.load(Ordering::Relaxed) == n as u64 {
+                let Some(&shots) = batches.get(n) else {
+                    clock.stop.store(true, Ordering::Release);
+                    return;
+                };
+                clock.ready.0.store(0, Ordering::Relaxed);
+                clock.shots.store(shots as u64, Ordering::Relaxed);
+                clock.warm.store(warm as u64, Ordering::Relaxed);
+                clock.period.store(period, Ordering::Relaxed);
+                begun.set(time.get().next_multiple_of(1000) + 1000);
+                clock.start.store(begun.get(), Ordering::Relaxed);
+                clock.batch.0.store(n as u64 + 1, Ordering::Release);
+            }
+        };
+        let mut times = Times::new();
+        let tally = decode(run, &mut times, &now, &idle);
+        (tally, times)
+    }
+
+    /// `simulated`, with the qubits pinned.
+    fn simulated_pinned(
+        run: Run,
+        batches: &[usize],
+        warm: usize,
+        period: u64,
+        held: (u64, u64),
+    ) -> (Tally, Times) {
+        simulated(run, batches, warm, period, held, |run, times, now, idle| {
+            let s = &mut Scratch::boxed();
+            decode_feeds(run, 0, s, times, now, idle, || Counts::ZERO)
+        })
+    }
+
+    /// Three qubits on a core. In step, two of their three windows have to wait each
+    /// time. Out of step, none does.
+    #[test]
+    fn staggered_qubits_do_not_wait_for_each_other() {
+        let dem = repetition(3, 11, 0.01); // 12 rounds
+        let ws = windows(&dem, 3, 3); // three windows
+        let feeds: Vec<Feed> = (0..3).map(|_| Feed::new()).collect();
+        let clock = Clock::new();
+        let mut run = Run::new(&dem, &ws, &feeds, &clock, 1);
+        let (tally, t) = simulated_pinned(run, &[10], 1, 10, (0, 0));
+        assert_eq!((tally.windows, tally.fails, tally.waited), (81, 0, 0));
+        // begun 1 after they are due, done 2, 4 and 6 after
+        let percentiles = |h: &Histogram| [33_000, 66_000, 99_000].map(|p| h.percentile(p));
+        assert_eq!(percentiles(&t.latency), [Some(2), Some(4), Some(6)]);
+        run.stagger = true;
+        let (tally, t) = simulated_pinned(run, &[10], 1, 10, (0, 0));
+        assert_eq!((tally.windows, tally.fails, tally.waited), (81, 0, 0));
+        assert_eq!((t.latency.min(), t.latency.max()), (Some(2), Some(2)));
+        assert_eq!((t.decode.min(), t.decode.max()), (Some(1), Some(1)));
+    }
+
+    /// Something else has the core for 100 ticks, in the third time round. The windows it
+    /// holds up are late by that much, less the time between them, and all belong to one
+    /// stall.
+    #[test]
+    fn a_replay_finds_a_stall() {
+        let dem = repetition(3, 11, 0.01); // 12 rounds
+        let ws = windows(&dem, 3, 3); // due every 3 rounds: 5, 8, 11, 17 (after 6), ..
+        let feeds = [Feed::new()];
+        let clock = Clock::new();
+        let run = Run {
+            replay: Some(20),
+            ..Run::new(&dem, &ws, &feeds, &clock, 1)
+        };
+        // Batches of 2 shots to warm up and 5 that count, 840 ticks each, start at
+        // 1000, 2000, ...
+        let batches = [7; 5];
+        let (tally, t) = simulated_pinned(run, &batches, 2, 10, (0, 0));
+        assert_eq!((tally.windows, tally.waited), (75, 0));
+        assert_eq!(t.excess.count(), 60, "the first time there is no best yet");
+        assert_eq!((t.excess.max(), t.stalls.list().len()), (Some(0), 0));
+
+        // Batch 3 starts at 3000. Shot 3's rounds are due from 3360 on, and its windows
+        // at 3410, 3440 and 3470; shot 4's at 3530, 3560 and 3590.
+        let (_, t) = simulated_pinned(run, &batches, 2, 10, (3411, 100));
+        // The first was begun at 3411 and is done at 3511, not 3412: 99 late. The next
+        // is done at 3513, not 3442: 71 late. The third at 3515, not 3472: 43 late.
+        let stall = Stall {
+            begin: 2410,
+            end: 2515,
+            worst: 99,
+            windows: 3,
+        };
+        assert_eq!(t.stalls.list(), [stall], "since the first round, at 1000");
+        assert_eq!((t.excess.count(), t.excess.max()), (60, Some(99)));
+        assert_eq!(t.excess.percentile(95_000), Some(0), "57 of 60");
+
+        // In the warm-up, or the first time: nothing to compare with. A window that was
+        // held up the first time has a better best after the second.
+        for held in [3051, 1411] {
+            let (_, t) = simulated_pinned(run, &batches, 2, 10, (held, 100));
+            assert_eq!((t.excess.max(), t.stalls.list().len()), (Some(0), 0));
+        }
+        // and one after that is found all the same
+        let (_, t) = simulated_pinned(run, &batches, 2, 10, (5411, 100));
+        assert_eq!(t.stalls.list().len(), 1);
+    }
+
+    /// A replay's shots are those of a run as long as one batch, as many times.
+    #[test]
+    fn a_replay_repeats_the_first_batch() {
+        let dem = repetition(5, 29, 0.03); // 30 rounds
+        let ws = windows(&dem, 1, 1); // 29 windows a shot
+        let feeds: Vec<Feed> = (0..3).map(|_| Feed::new()).collect();
+        let clock = Clock::new();
+        for stagger in [false, true] {
+            let run = Run {
+                stagger,
+                replay: Some(1_000_000),
+                ..Run::new(&dem, &ws, &feeds, &clock, 2)
+            };
+            let b = run.batches(100);
+            let room = 32768 / 29; // less than there is memory for the shots
+            assert_eq!(b, Batches { room, warm: 100 });
+            let once = (room - 100) as u64;
+            let (first, _) = stream_run(run, once, 1, 100, 20);
+            let alone: u64 = (0..3)
+                .map(|q| windowed_seed(&dem, 1, 1, once, feed_seed(1, q)))
+                .sum();
+            let sum = |t: &[Tally]| t.iter().map(|t| t.fails).sum::<u64>();
+            assert_eq!(sum(&first), alone);
+            assert!(alone > 0);
+            // five times, and then part of it, which takes the same shots again
+            let part = 77;
+            let (short, _) = stream_run(run, part, 1, 100, 20);
+            let (tallies, t) = stream_run(run, 5 * once + part, 1, 100, 20);
+            assert_eq!(sum(&tallies), 5 * alone + sum(&short));
+            let windows = 3 * 29 * (5 * once + part);
+            assert_eq!(t.latency.count() as u64, windows);
+            assert_eq!(t.excess.count() as u64, windows - 3 * 29 * once);
+            assert!(t.excess.max() < t.on_time.max());
+            assert_eq!(
+                t.excess.min(),
+                Some(0),
+                "some window did better than before"
+            );
+            assert_eq!(tallies[0].counts, Counts([6; 7]), "six batches");
+        }
+    }
+
+    #[test]
+    fn a_replay_in_print() {
+        let dem = repetition(3, 11, 0.01);
+        let ws = windows(&dem, 3, 3);
+        let feeds = [Feed::new()];
+        let clock = Clock::new();
+        let run = Run {
+            replay: Some(5_400),
+            ..Run::new(&dem, &ws, &feeds, &clock, 1)
+        };
+        let mut times = Times::new();
+        times.excess.record(10_800);
+        times.stalls.add(Stall {
+            begin: 54_000_000,
+            end: 54_010_800,
+            worst: 10_800,
+            windows: 1,
+        });
+        let text = |run, n| {
+            let mut s = String::new();
+            Report {
+                name: "x.dem",
+                run,
+                n,
+                seed: 1,
+                warmup: 5,
+                period_ns: 1000,
+                period: 54,
+                producer: "core 0",
+                decoder: "core",
+                punctuality: Punctuality::default(),
+                tally: Tally::default(),
+                times: &times,
+                freq: 54_000_000,
+            }
+            .write(&mut s)
+            .unwrap();
+            s
+        };
+        let s = text(run, 1_000_000); // a million times 12 rounds of 1 us
+        for line in [
+            "batches: up to 10922 shots, of which the first 5 aren't recorded",
+            "replay: the same 10917 shots of each qubit, over and over",
+            "excess: 1 samples, 1 >= 1024 ticks",
+            "stalls: 1 of more than 100 us in 12.000 s",
+            "  at 1.000000 s: up to 200 us late, 1 window, over after 200 us",
+        ] {
+            assert!(s.contains(&format!("\n{line}\n")), "{line}\n{s}");
+        }
+        assert!(text(run, 100).contains("replay: the same 100 shots"));
+        let feeds: Vec<Feed> = (0..3).map(|_| Feed::new()).collect();
+        let run = Run {
+            stagger: true,
+            feeds: &feeds,
+            ..run
+        };
+        assert!(text(run, 100).contains("\nstagger: the qubits begin at round 0, 1, 2\n"));
+        let plain = text(Run::new(&dem, &ws, &feeds, &clock, 1), 100);
+        for word in ["replay", "excess", "stalls", "stagger"] {
+            assert!(!plain.contains(word), "{plain}");
+        }
+    }
+
     /// Every batch begins with warm-up shots, at most a quarter of it, and they
     /// change neither the shots that count nor how many windows are recorded.
     #[test]
     fn every_batch_warms_up() {
+        static CLOCK: Clock = Clock::new();
         let dem = repetition(5, 29, 0.03); // 2 words a shot: 16384 shots a batch
         let ws = windows(&dem, 5, 5);
         for (warmup, room, warm) in [(0, 16384, 0), (100, 16384, 100), (9999, 16384, 4096)] {
-            let b = Batches::new(dem.n_detectors(), warmup);
+            let run = Run::new(&dem, &ws, &[], &CLOCK, 1);
+            let b = run.batches(warmup);
             assert_eq!(b, Batches { room, warm });
             let n = 2 * (room - warm) as u64 + 1; // two full batches and one shot
             let (t, lat, _) = stream(&dem, &ws, 1, n, 1, warmup, 20);
@@ -1294,20 +1873,20 @@ mod tests {
     fn report_format() {
         let dem = repetition(3, 11, 0.01);
         let ws = windows(&dem, 3, 3);
-        let mut h = Histogram::new();
-        h.record(54);
+        let feeds: Vec<Feed> = (0..2).map(|_| Feed::new()).collect();
+        let mut times = Times::new();
+        for h in [&mut times.latency, &mut times.on_time, &mut times.decode] {
+            h.record(54);
+        }
         let mut s = String::new();
         Report {
             name: "x.dem",
-            dem: &dem,
-            windows: &ws,
+            run: Run::new(&dem, &ws, &feeds, &Clock::new(), 2),
             n: 10,
             seed: 1,
             warmup: 5,
             period_ns: 1000,
             period: 54,
-            decoders: 2,
-            qubits: 2,
             producer: "core 0",
             decoder: "core",
             punctuality: Punctuality {
@@ -1320,15 +1899,14 @@ mod tests {
                 waited: 4,
                 counts: Counts([90; 7]),
             },
-            latency: &h,
-            on_time: &h,
-            decode_time: &h,
-            reaction: &h,
+            times: &times,
             freq: 54_000_000,
         }
         .write(&mut s)
         .unwrap();
-        let lines: Vec<_> = s.lines().collect();
+        // The tests may have been built with KRUST_SCHED or KRUST_NOISY, which add a line.
+        let chosen = options::Chosen.to_string();
+        let lines: Vec<_> = s.lines().filter(|l| !chosen.contains(l)).collect();
         assert_eq!(
             lines[..5],
             [

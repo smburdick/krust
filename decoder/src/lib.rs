@@ -17,6 +17,7 @@ pub mod shared;
 pub mod sim;
 pub mod stream;
 mod surface;
+pub mod times;
 mod uf;
 pub mod window;
 

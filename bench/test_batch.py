@@ -113,6 +113,15 @@ def window_log(name, n, seed, period, slow, last, count=False, cores=2, qubits=2
     return text + last
 
 
+def replay_log(rounds_s, stalls):
+    """What a replay's report has besides: `stalls` as (at, us late, windows, us long)."""
+    text = f"stalls: {len(stalls)} of more than 100 us in {rounds_s:.3f} s\n"
+    for at, late, windows, over in stalls:
+        text += (f"  at {at:.6f} s: up to {late} us late, {windows} window"
+                 f"{'s' if windows > 1 else ''}, over after {over} us\n")
+    return text + "excess: 9 samples, 0 >= 1024 ticks\n  max   7 ticks  129 ns\n"
+
+
 def move_log(name, n, seed, period, cost, last, cores=2):
     """A `move` run, half of whose windows took `cost` ns longer."""
     k = 9 * n * cores // 2  # a shot has 10 windows, but the first isn't timed
@@ -214,8 +223,10 @@ class Krust(threading.Thread):
                     self.say(window_log(self.dem, int(words[1]), int(words[2]), words[3], 279,
                                         "ran with interrupts masked on every core\n",
                                         "count" in words[8:], cores, qubits))
-                    if words[-1] == "busy" and not self.idle:
+                    if "busy" in words[8:] and not self.idle:
                         self.say("load: core 3 changed a word\n")
+                    if "replay" in words[8:]:
+                        self.say(replay_log(int(words[1]) * 10 * int(words[3]) / 1e9, []))
                 elif words[0] == "noise":
                     self.say(noise_log(int(words[1]), range(4), self.gaps)
                              + "ran with interrupts masked on every core\n")
@@ -277,8 +288,12 @@ if sys.argv[1] == "--dem":
                      cores, qubits), end="")
     if "--busy" in sys.argv:
         print("load: CPU 0 changed a word")
+    if "--replay" in sys.argv:
+        print(replay_log(n * 10 * int(period) / 1e9, [(1.5, 2345, 812, 9876), (70.25, 130, 1, 170)]),
+              end="")
     # built with --sched?
     more = ["reaction"] if os.path.exists("{self.fake}/sched") else []
+    more += ["excess"] if "--replay" in sys.argv else []
     print("".join(hist_log(h, 10 * qubits * n, 600)
                   for h in ("latency", "ontime", "decode", *more)), end="")
     sys.exit(0 if os.path.exists(dem) else 1)
@@ -325,7 +340,7 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         sys.argv = ["batch.py", what, self.dir, *args]
         if what == "run":
             sys.argv += ["--serial", self.krust.path, "--no-build", "--settle", "0"]
-            if "--n" not in args:
+            if "--n" not in args and "--replay" not in args:
                 sys.argv += ["--n", "200000"]
             if "--boots" not in args:
                 sys.argv += ["--boots", "2"]
@@ -494,12 +509,66 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertIn("different --all-qubits", self.batch(*args, "--all-qubits", "8")[1])
         # more shots to draw, more time
         def seconds(**given):
-            a = dict(noise=None, dem=args[1], n=1000, decoders=3, qubits=1, all_qubits=None,
-                     clock=batch.CLOCK_MHZ)
+            a = dict(noise=None, replay=None, dem=args[1], n=1000, decoders=3, qubits=1,
+                     all_qubits=None, clock=batch.CLOCK_MHZ)
             return batch.seconds_for(argparse.Namespace(**{**a, **given}), 1000)
         self.assertEqual(seconds(all_qubits=3), seconds())
         self.assertEqual(seconds(all_qubits=6), seconds(qubits=2))
         self.assertGreater(seconds(all_qubits=7), seconds(qubits=2))
+
+    def test_replay(self):
+        self.write("small.dem", "".join(f"D {r}\n" for r in range(10)) + "M 0.1 0\n" * 9)
+        args = ("--dem", os.path.join(self.fake, "small.dem"), "--window", "5,5", "--boots", "1",
+                "--systems", "krust,tuned", "--periods", "2000,1000", "--decoders", "3",
+                "--all-qubits", "7", "--replay", "2")
+        out, error = self.batch(*args)
+        self.assertIsNone(error, out)
+        # 10 rounds of 1 or 2 us: two minutes are 12 or 6 million shots
+        self.assertEqual(sorted(c for c in self.krust.commands if c.startswith("wstream")),
+                         ["wstream 12000000 1 1000 5 5 3:7 100 replay",
+                          "wstream 6000000 1 2000 5 5 3:7 100 replay"])
+        for args_given in self.read("bench-args").splitlines():
+            self.assertIn("--warmup 100 --dump --replay", args_given)
+            self.assertRegex(args_given, "(12000000 1 .* --stream 1000|6000000 1 .* --stream 2000)")
+        self.assertIn("no stalls in 2.0 minutes", out)
+        self.assertIn("2 stalls in 2.0 minutes, the longest 2.35 ms", out)
+        about = json.loads(self.read("results/batch.json"))
+        self.assertEqual((about["replay"], about["n"]), (2, None))
+        out, error = self.batch(what="summary")
+        self.assertIsNone(error, out)
+        self.assertIn("2 minutes per run, the same shots over and over", out)
+        self.assertIn("| 1 µs | krust | 0.03 | 0 | 0 | – | 0 |", out)
+        self.assertIn("| 2 µs | tuned | 0.03 | 2 | 60 | 2.35 ms | 813 |", out)
+        # it can't become another kind of batch
+        self.assertIn("different --replay", self.batch(*args[:-1], "3")[1])
+        self.assertIn("different --n", self.batch(*args[:-2], "--n", "5000")[1])
+        for wrong in (["--replay", "2", "--n", "5"], ["--replay", "0"], ["--replay", "1441"],
+                      ["--replay", "1440", "--periods", "200"]):
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(self.batch(*args[:-2], *wrong)[1], "2", wrong)
+            self.assertIn("error: --replay", said.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(self.batch(*args[:8], "--move", "--replay", "2")[1], "2")
+        self.assertIn("error: --replay", said.getvalue())
+
+    def test_how_long_a_replay_takes(self):
+        self.write("many.dem", "".join(f"D {i // 24} 0 0 0\n" for i in range(24 * 49))
+                   + "M 0.1 0 1\n" * 30_000)
+        a = argparse.Namespace(noise=None, dem=os.path.join(self.fake, "many.dem"), replay=60,
+                               n=None, decoders=3, qubits=1, all_qubits=6, clock=1500)
+        # An hour of rounds that count, a warm-up of 100 in 1724 shots, and drawing 1724
+        # shots of 6 qubits once, 1.8 ms each.
+        self.assertAlmostEqual(batch.seconds_for(a, 2000), 3 + 3600 * 1.02 * 1724 / 1624, delta=1)
+        self.assertEqual(batch.shots(a, 2000), round(3600e9 / (49 * 2000)))
+
+    def test_stagger(self):
+        args = (*self.small_dem(), "--systems", "krust")
+        out, error = self.batch(*args, "--stagger", "--qubits", "2")
+        self.assertIsNone(error, out)
+        self.assertIs(json.loads(self.read("results/batch.json"))["stagger"], True)
+        self.assertIn("different --stagger", self.batch(*args, "--qubits", "2")[1])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.batch(*args, "--stagger", "--move")[1], "2")
 
     def test_layout(self):
         args = (*self.small_dem(), "--systems", "krust")
@@ -709,13 +778,14 @@ esac
         with mock.patch.object(batch.subprocess, "run", run), \
                 mock.patch.dict(os.environ, KRUST_LARGE="1", KRUST_SCHED="urgent"):
             batch.build(None, sched=None, noisy=None, colors=False, large=False)
-            batch.build(None, sched="shared", noisy=3, colors=True, large=True)
+            batch.build(None, sched="shared", stagger=True, noisy=3, colors=True, large=True)
             batch.build(None, layout="scatter", layout_seed=7)
         # both programs and the image, the same; and nothing that the shell had set
         self.assertEqual(told[:3], [{"KRUST_DEM": ""}] * 3)
         self.assertEqual(told[6:], [{"KRUST_DEM": "", "KRUST_LAYOUT": "scatter",
                                      "KRUST_LAYOUT_SEED": "7"}] * 3)
-        self.assertEqual(told[3:6], [{"KRUST_DEM": "", "KRUST_SCHED": "shared", "KRUST_NOISY": "3",
+        self.assertEqual(told[3:6], [{"KRUST_DEM": "", "KRUST_SCHED": "shared",
+                                     "KRUST_STAGGER": "1", "KRUST_NOISY": "3",
                                      "KRUST_COLORS": "1", "KRUST_LARGE": "1"}] * 3)
 
     def test_sched(self):

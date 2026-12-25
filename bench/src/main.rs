@@ -30,11 +30,12 @@ use decoder::hist::Histogram;
 use decoder::load::Load;
 use decoder::moving::{self, Baton};
 use decoder::noise::{self, Watch};
-use decoder::options::{Sched, SCHED};
+use decoder::options::{Sched, SCHED, STAGGER};
 use decoder::pool::{self, Pool, Times};
-use decoder::rounds::{self, Clock, Feed};
+use decoder::rounds::{self, Clock, Feed, Run};
 use decoder::shared;
 use decoder::sim::{self, Code, Scratch};
+use decoder::times::{self, STALL_NS};
 use decoder::window::{self, Windows};
 use std::sync::Mutex;
 
@@ -77,6 +78,9 @@ usage: bench <rep|surf> <d> <p_ppm> <n> <seed> [options]
   --busy      with --window and --stream: krust's wstream ... busy. An ordinary
               thread keeps the L2 cache and the memory busy meanwhile, on the CPU
               before the producer's
+  --replay    with --window and --stream: krust's wstream ... replay. Draws only the
+              first batch, and streams it over and over. How much longer a window
+              takes than at its best is what the system did to it
   --noise S   krust's noise: --decoders threads, pinned to CPUs N, N+1, ..
               with --cpu N, watch for S seconds for gaps of 500 ns or more in
               which they weren't running
@@ -103,6 +107,7 @@ struct Opts {
     count: bool,
     moves: bool,
     busy: bool,
+    replay: bool,
     noise: Option<u64>, // seconds
 }
 
@@ -111,7 +116,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let (mut warmup, mut dump, mut count) = (sim::DEFAULT_WARMUP, false, false);
     let (mut stream, mut decoders, mut dem, mut window) = (None, 1, None, None);
     let (mut each, mut in_all, mut noise, mut moves) = (1, None, None, false);
-    let (mut contiguous, mut busy) = (false, false);
+    let (mut contiguous, mut busy, mut replay) = (false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -131,6 +136,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--count" => count = true,
             "--move" => moves = true,
             "--busy" => busy = true,
+            "--replay" => replay = true,
             "--cpu" => {
                 let v = it.next().ok_or("--cpu needs a CPU number")?;
                 cpu = Some(v.parse().map_err(|_| format!("bad CPU number: {v}"))?);
@@ -204,6 +210,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 .into(),
         );
     }
+    if replay && (window.is_none() || stream.is_none() || moves) {
+        return Err("--replay needs --window and --stream, and doesn't go with --move".into());
+    }
     if window.is_some() && qubits > rounds::MAX_FEEDS {
         let most = rounds::MAX_FEEDS;
         return Err(format!("at most {most} logical qubits over all decoders"));
@@ -264,6 +273,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         count,
         moves,
         busy,
+        replay,
         noise,
     })
 }
@@ -795,6 +805,12 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
     let batons: Vec<Baton> = (0..o.qubits).map(|_| Baton::new()).collect();
     let clock = Clock::new();
     clock.prepare(); // before any decoder starts
+    let stall = (STALL_NS as u128 * freq as u128 / 1_000_000_000) as u64;
+    let run = Run {
+        stagger: STAGGER,
+        replay: o.replay.then_some(stall.max(1)),
+        ..Run::new(dem, windows, &feeds, &clock, o.decoders)
+    };
 
     // Why a barrier: see `run_stream`.
     let ready = std::sync::Barrier::new(o.decoders + 1);
@@ -817,8 +833,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         let decoders: Vec<_> = (0..o.decoders)
             .map(|w| {
                 let (cpu, fifo) = (o.cpu.map(|c| c + 1 + w), o.fifo);
-                let (feeds, batons, clock) = (&feeds, &batons, &clock);
-                let (ready, count) = (&ready, o.count);
+                let (batons, ready, count) = (&batons, &ready, o.count);
                 scope.spawn(move || {
                     let mut notes = settle(cpu, fifo);
                     // Only this thread's events, and only if asked: the timed
@@ -827,10 +842,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                     let mut failed = counters.as_ref().err().map(|e| e.to_string());
                     let counters = counters.ok().flatten();
                     let scratch = placed_scratch();
-                    let mut latency = Box::new(Histogram::new());
-                    let mut on_time = Box::new(Histogram::new());
-                    let mut decode_time = Box::new(Histogram::new());
-                    let mut reaction = Box::new(Histogram::new());
+                    let mut times = Box::new(times::Times::new());
                     let read_counters = || match counters.as_ref().map(|c| c.read()) {
                         Some(Ok(now)) if failed.is_none() => Counts(now),
                         Some(Err(e)) => {
@@ -843,35 +855,21 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                     let before = sys::current_cpu();
                     let tally = match SCHED {
                         None | Some(Sched::Pinned) => rounds::decode_feeds(
-                            dem,
-                            windows,
-                            feeds,
+                            run,
                             w,
-                            o.decoders,
-                            clock,
                             scratch,
-                            &mut latency,
-                            &mut on_time,
-                            &mut decode_time,
-                            &mut reaction,
+                            &mut times,
                             clock::now,
                             std::hint::spin_loop,
                             read_counters,
                         ),
                         Some(sched) => shared::decode_shared(
-                            dem,
-                            windows,
-                            feeds,
+                            run,
                             batons,
                             w,
-                            o.decoders,
                             sched == Sched::Urgent,
-                            clock,
                             scratch,
-                            &mut latency,
-                            &mut on_time,
-                            &mut decode_time,
-                            &mut reaction,
+                            &mut times,
                             clock::now,
                             std::hint::spin_loop,
                             read_counters,
@@ -881,7 +879,6 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                         notes.push(format!("counting events FAILED ({e})"));
                     }
                     let cpus = (before, sys::current_cpu());
-                    let times = [latency, on_time, decode_time, reaction];
                     (tally, times, cpus, notes)
                 })
             })
@@ -891,57 +888,33 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         ready.wait(); // every decoder on its own CPU
         let irq_before = sys::interrupts();
         let producer_cpu = sys::current_cpu();
-        let punctuality = rounds::produce(
-            dem,
-            windows,
-            &feeds,
-            o.decoders,
-            &clock,
-            o.n,
-            o.seed,
-            o.warmup,
-            period,
-            scratch,
-            clock::now,
-        );
+        let punctuality = rounds::produce(run, o.n, o.seed, o.warmup, period, scratch, clock::now);
         let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
         let load = o.busy.then(|| LOAD.stop(std::thread::yield_now));
         let irq_after = sys::interrupts();
 
         // -- results, as krust prints them --------------------------------
         let mut tally = rounds::Tally::default();
-        let mut latency = Box::new(Histogram::new());
-        let mut on_time = Box::new(Histogram::new());
-        let mut decode_time = Box::new(Histogram::new());
-        let mut reaction = Box::new(Histogram::new());
-        for (t, [l, o, d, r], ..) in &results {
+        let mut times = Box::new(times::Times::new());
+        for (t, each, ..) in &results {
             tally.add(*t);
-            latency.merge(l);
-            on_time.merge(o);
-            decode_time.merge(d);
-            reaction.merge(r);
+            times.merge(each);
         }
         let path = std::path::Path::new(o.dem.as_deref().unwrap_or(""));
         let mut text = String::new();
         rounds::Report {
             name: &path.file_name().unwrap_or_default().to_string_lossy(),
-            dem,
-            windows,
+            run,
             n: o.n,
             seed: o.seed,
             warmup: o.warmup,
             period_ns,
             period,
-            decoders: o.decoders,
-            qubits: o.qubits,
             producer: "producer",
             decoder: "thread",
             punctuality,
             tally,
-            latency: &latency,
-            on_time: &on_time,
-            decode_time: &decode_time,
-            reaction: &reaction,
+            times: &times,
             freq,
         }
         .write(&mut text)
@@ -974,11 +947,14 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         }
         if o.dump {
             let mut text = String::new();
-            latency.dump(&mut text, "latency", freq).unwrap();
-            on_time.dump(&mut text, "ontime", freq).unwrap();
-            decode_time.dump(&mut text, "decode", freq).unwrap();
+            times.latency.dump(&mut text, "latency", freq).unwrap();
+            times.on_time.dump(&mut text, "ontime", freq).unwrap();
+            times.decode.dump(&mut text, "decode", freq).unwrap();
             if SCHED.is_some() {
-                reaction.dump(&mut text, "reaction", freq).unwrap();
+                times.reaction.dump(&mut text, "reaction", freq).unwrap();
+            }
+            if o.replay {
+                times.excess.dump(&mut text, "excess", freq).unwrap();
             }
             print!("{text}");
         }
@@ -997,6 +973,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
     let batons: Vec<Baton> = (0..o.decoders).map(|_| Baton::new()).collect();
     let clock = Clock::new();
     clock.prepare(); // before any decoder starts
+    let run = Run::new(dem, windows, &feeds, &clock, o.decoders);
 
     // Why a barrier: see `run_stream`.
     let ready = std::sync::Barrier::new(o.decoders + 1);
@@ -1004,7 +981,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
         let decoders: Vec<_> = (0..o.decoders)
             .map(|w| {
                 let (cpu, fifo, seed) = (o.cpu.map(|c| c + 1 + w), o.fifo, o.seed);
-                let (feeds, batons, clock, ready) = (&feeds, &batons, &clock, &ready);
+                let (batons, ready) = (&batons, &ready);
                 scope.spawn(move || {
                     let notes = settle(cpu, fifo);
                     let scratch = placed_scratch();
@@ -1013,12 +990,9 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
                     ready.wait();
                     let before = sys::current_cpu();
                     let tally = moving::decode_moving(
-                        dem,
-                        windows,
-                        feeds,
+                        run,
                         batons,
                         w,
-                        clock,
                         seed,
                         scratch,
                         &mut stayed,
@@ -1035,19 +1009,7 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
         ready.wait(); // every decoder on its own CPU
         let irq_before = sys::interrupts();
         let producer_cpu = sys::current_cpu();
-        let punctuality = rounds::produce(
-            dem,
-            windows,
-            &feeds,
-            o.decoders,
-            &clock,
-            o.n,
-            o.seed,
-            o.warmup,
-            period,
-            scratch,
-            clock::now,
-        );
+        let punctuality = rounds::produce(run, o.n, o.seed, o.warmup, period, scratch, clock::now);
         let results: Vec<_> = decoders.into_iter().map(|h| h.join().unwrap()).collect();
         let irq_after = sys::interrupts();
 
@@ -1062,14 +1024,12 @@ fn run_moving(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64)
         let mut text = String::new();
         moving::Report {
             name: &path.file_name().unwrap_or_default().to_string_lossy(),
-            dem,
-            windows,
+            run,
             n: o.n,
             seed: o.seed,
             warmup: o.warmup,
             period_ns,
             period,
-            decoders: o.decoders,
             producer: "producer",
             decoder: "thread",
             punctuality,
@@ -1253,6 +1213,16 @@ mod tests {
             );
         }
         assert!(refused("--dem x 1000 7 --busy").contains("--busy"));
+        let line = "--dem x 1000 7 --window 5 5 --stream 1000 --replay";
+        assert!(opts(line).unwrap().replay && !o.replay);
+        assert!(opts(&format!("{line} --count --cpu 1 --busy")).is_ok());
+        for wrong in [
+            &format!("{line} --decoders 2 --move"),
+            "--dem x 1000 7 --window 5 5 --replay",
+            "surf 5 20000 1000 7 --stream 1000 --replay",
+        ] {
+            assert!(refused(wrong).contains("--replay"), "{wrong}");
+        }
     }
 
     #[test]

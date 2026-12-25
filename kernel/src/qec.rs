@@ -16,12 +16,14 @@ use decoder::dem::Dem;
 use decoder::load::Load;
 use decoder::moving::{self, Baton};
 use decoder::options::{self, Layout, Sched, SCHED};
-use decoder::pool::{self, Pool, Times};
+use decoder::pool::{self, Pool};
 use decoder::rounds::{self, Clock, Feed, Punctuality, Tally, MAX_FEEDS};
 use decoder::shared;
 use decoder::sim::Scratch;
 use decoder::stream::{self, Channel, ProducerReport};
+use decoder::times::Times;
 use decoder::window::Windows;
+use kcore::args::WindowArgs;
 use kcore::pages::Colors;
 
 pub use decoder::sim::Code;
@@ -302,7 +304,7 @@ pub fn produce_pool(
         period,
         &mut scratch,
         &POOL,
-        Times {
+        pool::Times {
             latency,
             decoded,
             decode_time,
@@ -358,9 +360,7 @@ static FEEDS: [Feed; MAX_FEEDS] = [const { Feed::new() }; MAX_FEEDS];
 static CLOCK: Clock = Clock::new();
 
 /// What each decoder core found, for core 0 to add up.
-static WINDOW_LATENCY: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
-static WINDOW_ONTIME: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
-static WINDOW_DECODE: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
+static WINDOW_TIMES: [SpinLock<Times>; 3] = [const { SpinLock::new(Times::new()) }; 3];
 static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
     SpinLock::new(Tally {
         fails: 0,
@@ -369,11 +369,9 @@ static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
         counts: Counts::ZERO,
     })
 }; 3];
-/// Only filled if KRUST_SCHED is set (see decoder/src/options.rs).
-static WINDOW_REACTION: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
 /// What goes with each qubit from core to core, for KRUST_SCHED=shared or urgent and
 /// for `wstream ... move`. For the latter also what each core found. Its times are in
-/// WINDOW_LATENCY (stayed) and WINDOW_DECODE (moved).
+/// WINDOW_TIMES: `latency` for the windows that stayed, `decode` for those that moved.
 static BATONS: [Baton; MAX_FEEDS] = [const { Baton::new() }; MAX_FEEDS];
 static MOVE_TALLY: [SpinLock<Option<moving::Tally>>; 3] = [const { SpinLock::new(None) }; 3];
 /// The run's seed if the qubits should change cores, or 0.
@@ -383,6 +381,8 @@ static COUNT: AtomicBool = AtomicBool::new(false);
 /// The run's decoder cores, and logical qubits: qubit q is core q % CORES's.
 static CORES: AtomicUsize = AtomicUsize::new(0);
 static QUBITS: AtomicUsize = AtomicUsize::new(0);
+/// If the run is a replay, how many ticks late makes a stall. Otherwise 0.
+static REPLAY: AtomicU64 = AtomicU64::new(0);
 
 /// The layout that this boot drew (KRUST_LAYOUT), for the shell to print.
 static LAYOUT_SEED: AtomicU64 = AtomicU64::new(0);
@@ -444,8 +444,10 @@ pub fn place_tables() {
     print_layout();
 }
 
-/// What `place_tables` mapped: each table's name, address and pages.
-static PLACED: SpinLock<[Option<(&str, u64, usize)>; 5]> = SpinLock::new([None; 5]);
+/// A table's name, address and pages.
+type Placed = (&'static str, u64, usize);
+/// What `place_tables` mapped.
+static PLACED: SpinLock<[Option<Placed>; 5]> = SpinLock::new([None; 5]);
 
 /// The shell's `tables`: where each of those tables really is, page by page, as the MMU
 /// sees it. A digit for each page, its color in hexadecimal. smoke.py checks them.
@@ -511,17 +513,32 @@ pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Wind
     }
 }
 
-/// Before a `wstream` run, and before any of its `cores` decoder cores starts.
-/// They share out `qubits` logical qubits between them, unless `moves` holds the run's
-/// seed: then each has one, and which one changes at random.
-pub fn prepare_windows(cores: usize, qubits: usize, count: bool, moves: Option<u64>) {
+/// Before a `wstream` run, and before any of its decoder cores starts. In a replay,
+/// windows more than `stall` ticks later than at their best count as held up.
+pub fn prepare_windows(a: &WindowArgs, stall: u64) {
     // published with the run, like DEM
-    COUNT.store(count, Ordering::Relaxed);
-    MOVES.store(moves.unwrap_or(0), Ordering::Relaxed);
+    COUNT.store(a.count, Ordering::Relaxed);
+    MOVES.store(if a.moves { a.seed } else { 0 }, Ordering::Relaxed);
     BATONS.iter().for_each(Baton::reset);
-    CORES.store(cores, Ordering::Relaxed);
-    QUBITS.store(qubits, Ordering::Relaxed);
+    CORES.store(a.cores, Ordering::Relaxed);
+    QUBITS.store(a.qubits, Ordering::Relaxed);
+    let replay = if a.replay { stall.max(1) } else { 0 };
+    REPLAY.store(replay, Ordering::Relaxed);
     CLOCK.prepare();
+}
+
+/// The run that `prepare_windows` was told about.
+pub fn this_run() -> rounds::Run<'static> {
+    // Safety: see `Table`; `load` has filled both.
+    let (dem, windows) = unsafe { (&*DEM.get(), &*WINDOWS.get()) };
+    let feeds = &FEEDS[..QUBITS.load(Ordering::Relaxed)];
+    let replay = REPLAY.load(Ordering::Relaxed);
+    rounds::Run {
+        // moving.rs has its own order of things
+        stagger: options::STAGGER && MOVES.load(Ordering::Relaxed) == 0,
+        replay: (replay > 0).then_some(replay),
+        ..rounds::Run::new(dem, windows, feeds, &CLOCK, CORES.load(Ordering::Relaxed))
+    }
 }
 
 /// The decoder side of a `wstream` run on `core` (1..=3): decode the windows of
@@ -530,51 +547,28 @@ pub fn decode_windows(core: usize) {
     if MOVES.load(Ordering::Relaxed) != 0 {
         return decode_moving(core);
     }
-    // Safety: see `Table`; a run is on.
-    let (dem, windows) = unsafe { (&*DEM.get(), &*WINDOWS.get()) };
-    let mut latency = WINDOW_LATENCY[core - 1].lock();
-    let mut on_time = WINDOW_ONTIME[core - 1].lock();
-    let mut decode_time = WINDOW_DECODE[core - 1].lock();
-    let mut reaction = WINDOW_REACTION[core - 1].lock();
-    latency.reset();
-    on_time.reset();
-    decode_time.reset();
-    reaction.reset();
+    let run = this_run();
+    let mut times = WINDOW_TIMES[core - 1].lock();
+    times.reset();
     let mut pmu = COUNT.load(Ordering::Relaxed).then(Pmu::start);
     let count = || pmu.as_mut().map_or(Counts::ZERO, Pmu::read);
-    let qubits = QUBITS.load(Ordering::Relaxed);
-    let cores = CORES.load(Ordering::Relaxed);
     let tally = with_scratch(core, |scratch| match SCHED {
         None | Some(Sched::Pinned) => rounds::decode_feeds(
-            dem,
-            windows,
-            &FEEDS[..qubits],
+            run,
             core - 1,
-            cores,
-            &CLOCK,
             scratch,
-            &mut latency,
-            &mut on_time,
-            &mut decode_time,
-            &mut reaction,
+            &mut times,
             crate::timer::now,
             core::hint::spin_loop,
             count,
         ),
         Some(sched) => shared::decode_shared(
-            dem,
-            windows,
-            &FEEDS[..qubits],
-            &BATONS[..qubits],
+            run,
+            &BATONS[..run.feeds.len()],
             core - 1,
-            cores,
             sched == Sched::Urgent,
-            &CLOCK,
             scratch,
-            &mut latency,
-            &mut on_time,
-            &mut decode_time,
-            &mut reaction,
+            &mut times,
             crate::timer::now,
             core::hint::spin_loop,
             count,
@@ -586,25 +580,18 @@ pub fn decode_windows(core: usize) {
 /// The decoder side of a `wstream ... move` run on `core` (1..=3): decode windows
 /// of whichever qubit it gets, and time them.
 fn decode_moving(core: usize) {
-    // Safety: see `Table`; a run is on.
-    let (dem, windows) = unsafe { (&*DEM.get(), &*WINDOWS.get()) };
-    let qubits = QUBITS.load(Ordering::Relaxed);
-    let mut stayed = WINDOW_LATENCY[core - 1].lock();
-    let mut moved = WINDOW_DECODE[core - 1].lock();
-    stayed.reset();
-    moved.reset();
+    let run = this_run();
+    let times = &mut *WINDOW_TIMES[core - 1].lock();
+    times.reset();
     let tally = with_scratch(core, |scratch| {
         moving::decode_moving(
-            dem,
-            windows,
-            &FEEDS[..qubits],
-            &BATONS[..qubits],
+            run,
+            &BATONS[..run.feeds.len()],
             core - 1,
-            &CLOCK,
             MOVES.load(Ordering::Relaxed),
             scratch,
-            &mut stayed,
-            &mut moved,
+            &mut times.latency,
+            &mut times.decode,
             crate::timer::now,
             core::hint::spin_loop,
         )
@@ -612,36 +599,20 @@ fn decode_moving(core: usize) {
     *MOVE_TALLY[core - 1].lock() = Some(tally);
 }
 
-/// After a `wstream ... move` run on `cores` decoder cores: add up what they
-/// counted, and put their times together in the histograms.
-pub fn collect_moves(cores: usize, stayed: &mut Histogram, moved: &mut Histogram) -> moving::Tally {
-    stayed.reset();
-    moved.reset();
+/// After a `wstream ... move` run on `cores` decoder cores: add up what they counted.
+pub fn collect_moves(cores: usize) -> moving::Tally {
     let mut tally = moving::Tally::default();
-    for c in 0..cores {
-        stayed.merge(&WINDOW_LATENCY[c].lock());
-        moved.merge(&WINDOW_DECODE[c].lock());
-        tally.add(MOVE_TALLY[c].lock().take().unwrap_or_default());
+    for found in &MOVE_TALLY[..cores] {
+        tally.add(found.lock().take().unwrap_or_default());
     }
     tally
 }
 
 /// The hardware side of a `wstream` run (core 0), as `prepare_windows` was told.
-pub fn produce_rounds(
-    dem: &Dem,
-    windows: &Windows,
-    n: u64,
-    seed: u64,
-    warmup: u64,
-    period: u64,
-) -> Punctuality {
+pub fn produce_rounds(n: u64, seed: u64, warmup: u64, period: u64) -> Punctuality {
     let mut scratch = SCRATCH.lock();
     rounds::produce(
-        dem,
-        windows,
-        &FEEDS[..QUBITS.load(Ordering::Relaxed)],
-        CORES.load(Ordering::Relaxed),
-        &CLOCK,
+        this_run(),
         n,
         seed,
         warmup,
@@ -651,26 +622,19 @@ pub fn produce_rounds(
     )
 }
 
-/// After a `wstream` run on `cores` decoder cores: add up what they counted,
-/// and put their times together in the histograms.
-pub fn collect_windows(
-    cores: usize,
-    latency: &mut Histogram,
-    on_time: &mut Histogram,
-    decode_time: &mut Histogram,
-    reaction: &mut Histogram,
-) -> Tally {
-    latency.reset();
-    on_time.reset();
-    decode_time.reset();
-    reaction.reset();
+/// After a `wstream` run on `cores` decoder cores: put their times together.
+pub fn collect_times(cores: usize, sum: &mut Times) {
+    sum.reset();
+    for times in &WINDOW_TIMES[..cores] {
+        sum.merge(&times.lock());
+    }
+}
+
+/// Add up what they counted.
+pub fn collect_windows(cores: usize) -> Tally {
     let mut tally = Tally::default();
-    for c in 0..cores {
-        latency.merge(&WINDOW_LATENCY[c].lock());
-        on_time.merge(&WINDOW_ONTIME[c].lock());
-        decode_time.merge(&WINDOW_DECODE[c].lock());
-        reaction.merge(&WINDOW_REACTION[c].lock());
-        tally.add(*WINDOW_TALLY[c].lock());
+    for found in &WINDOW_TALLY[..cores] {
+        tally.add(*found.lock());
     }
     tally
 }

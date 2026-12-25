@@ -6,6 +6,7 @@ use core::fmt::{self, Write};
 /// The histogram lives in the decoder crate so krust and the Linux bench
 /// compute and print latency statistics identically.
 pub use decoder::hist::Histogram;
+use decoder::times::Times;
 
 /// Print a histogram on the UART (the text comes from `Histogram::report`
 /// and `Histogram::dump`; this just routes it to the console).
@@ -55,17 +56,10 @@ impl Write for Crlf {
 // the stack, so they live here, behind locks.
 pub static RTT: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 pub static ON_CORE1: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// Per-decode times for the `decode`, `decode1` and `stream` shell commands, and
-// per window for `wstream`.
-pub static DECODE: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// Due-to-correction times for `stream`, and for `mstream` from when a
-// syndrome was due to its correction being available in order. For `wstream`,
-// from when a window's last round was due to its correction being committed.
-pub static LATENCY: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// `wstream`: LATENCY as it would have been had every round been sent when it was
-// due.
-pub static ONTIME: SpinLock<Histogram> = SpinLock::new(Histogram::new());
-// `wstream`, if KRUST_SCHED is set: ONTIME for the last window of urgent shots.
-pub static REACTION: SpinLock<Histogram> = SpinLock::new(Histogram::new());
+// What the last run measured, for `hist`. `wstream` fills all of it (see
+// decoder/src/times.rs). The others leave their decode times in `decode`, and `stream`
+// and `mstream` in `latency` the time from when a syndrome was due until its correction
+// was available, in order.
+pub static TIMES: SpinLock<Times> = SpinLock::new(Times::new());
 // `mstream`: from when a syndrome was due to its own decode finishing.
 pub static DECODED: SpinLock<Histogram> = SpinLock::new(Histogram::new());

@@ -15,6 +15,7 @@ use crate::{print, println};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 use decoder::rounds::Report;
+use decoder::times::STALL_NS;
 use kcore::args::{
     decode_args, mstream_args, noise_args, parse_hex, stream_args, wstream_args, WindowArgs,
 };
@@ -68,7 +69,7 @@ impl Shell {
                     "\t\t(the same with 1-3 decoder cores sharing the work, released in order)"
                 );
                 println!(
-                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] | warmup move]"
+                    "\twstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] [replay] | warmup move]"
                 );
                 println!(
                     "\t\t(sliding windows of the built-in DEM: a round every period_ns; 3x2: three decoder cores with two logical qubits each; count: cache misses and the like; busy: the next core keeps the L2 cache and the memory busy)"
@@ -296,9 +297,9 @@ impl Shell {
                 match decode_args(&mut tokens) {
                     Some((code, d, p, n, seed, warmup)) => {
                         let fails = if cmd == "decode" {
-                            let mut h = stats::DECODE.lock();
+                            let h = &mut stats::TIMES.lock().decode;
                             h.reset();
-                            Some(qec::run(code, d, p, n, seed, warmup, &mut h))
+                            Some(qec::run(code, d, p, n, seed, warmup, h))
                         } else {
                             run_on_core1(code, d, p, n, seed, warmup)
                         };
@@ -317,7 +318,7 @@ impl Shell {
                                 fails,
                                 fails * 1_000_000 / n
                             );
-                            stats::DECODE.lock().print("decode");
+                            stats::TIMES.lock().decode.print("decode");
                             if cmd == "decode" {
                                 println!("ran on core 0 (timer interrupts on)");
                             } else {
@@ -351,22 +352,26 @@ impl Shell {
                 // had every round been sent when it was due. `stayed` and
                 // `moved`, after wstream ... move: the two kinds of window.
                 // `reaction`, after wstream, if built with KRUST_SCHED: urgent
-                // shots.
+                // shots. `excess`, after wstream ... replay: how much longer
+                // windows took than at their best.
+                let (times, decoded) = (stats::TIMES.lock(), stats::DECODED.lock());
                 let (h, label) = match tokens.next() {
-                    None => (&stats::DECODE, "decode"),
-                    Some("latency") => (&stats::LATENCY, "latency"),
-                    Some("ontime") => (&stats::ONTIME, "ontime"),
-                    Some("reaction") => (&stats::REACTION, "reaction"),
-                    Some("decoded") => (&stats::DECODED, "decoded"),
-                    Some("stayed") => (&stats::LATENCY, "stayed"),
-                    Some("moved") => (&stats::DECODE, "moved"),
+                    None => (&times.decode, "decode"),
+                    Some("latency") => (&times.latency, "latency"),
+                    Some("ontime") => (&times.on_time, "ontime"),
+                    Some("reaction") => (&times.reaction, "reaction"),
+                    Some("excess") => (&times.excess, "excess"),
+                    Some("decoded") => (&*decoded, "decoded"),
+                    Some("stayed") => (&times.latency, "stayed"),
+                    Some("moved") => (&times.decode, "moved"),
                     Some(_) => {
-                        println!("usage: hist [latency|ontime|reaction|decoded|stayed|moved]");
+                        println!(
+                            "usage: hist [latency|ontime|reaction|excess|decoded|stayed|moved]"
+                        );
                         self.escape();
                         return;
                     }
                 };
-                let h = h.lock();
                 if h.count() == 0 {
                     println!("no {} data yet", label);
                 } else {
@@ -413,7 +418,7 @@ impl Shell {
                 }
             }
             "wstream" => {
-                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] | warmup move]:
+                // wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] [replay] | warmup move]:
                 // core 0 publishes the rounds of all logical qubits, one every
                 // period_ns; each decoder core decodes its own qubits in windows,
                 // as soon as each window's last round is in.
@@ -421,7 +426,7 @@ impl Shell {
                     Some(args) => run_wstream(args),
                     None => {
                         println!(
-                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] | warmup move]"
+                            "usage: wstream <n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>] [warmup [count] [busy] [replay] | warmup move]"
                         );
                         println!("  period_ns: between rounds, at least 1");
                         println!("  commit, buffer: rounds each window keeps, and looks beyond");
@@ -433,6 +438,9 @@ impl Shell {
                         println!(
                             "  warmup: shots not recorded, at the start of every batch, up to a quarter of it (default {})",
                             decoder::sim::DEFAULT_WARMUP
+                        );
+                        println!(
+                            "  replay: the first batch over and over, to see what holds up a decoder"
                         );
                         println!(
                             "  the experiment is the DEM in this kernel: {}",
@@ -586,17 +594,15 @@ fn run_mstream(
     }
 
     let (rep, fails) = {
-        let mut lat = stats::LATENCY.lock();
+        let times = &mut *stats::TIMES.lock();
+        let (lat, dt) = (&mut times.latency, &mut times.decode);
         let mut dec = stats::DECODED.lock();
-        let mut dt = stats::DECODE.lock();
         lat.reset();
         dec.reset();
         dt.reset();
         let daif = read_sysreg!("DAIF");
         unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
-        let r = qec::produce_pool(
-            code, d, p, n, seed, warmup, period, &mut lat, &mut dec, &mut dt,
-        );
+        let r = qec::produce_pool(code, d, p, n, seed, warmup, period, lat, &mut dec, dt);
         unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
         r
     };
@@ -627,9 +633,9 @@ fn run_mstream(
         fails,
         fails * 1_000_000 / n
     );
-    stats::LATENCY.lock().print("latency");
+    stats::TIMES.lock().latency.print("latency");
     stats::DECODED.lock().print("decoded");
-    stats::DECODE.lock().print("decode");
+    stats::TIMES.lock().decode.print("decode");
     println!(
         "producer: {} shots more than a period late (latest {} ns), {} waited for a free slot, at most {} in flight",
         rep.late,
@@ -684,7 +690,7 @@ fn decoders_finished(command: &str, job_id: u32, cores: usize) -> bool {
 /// cores 1..=cores decode windows (core 1 through the job queue, cores 2 and 3
 /// through qec::start_window_workers).
 fn run_wstream(a: WindowArgs) {
-    let Some((dem, windows)) = qec::load(a.commit, a.buffer) else {
+    let Some((_, windows)) = qec::load(a.commit, a.buffer) else {
         return;
     };
     if a.n * (windows.n_windows() * a.qubits) as u64 > u32::MAX as u64 {
@@ -705,7 +711,9 @@ fn run_wstream(a: WindowArgs) {
         return;
     }
     // before any decoder core starts
-    qec::prepare_windows(a.cores, a.qubits, a.count, a.moves.then_some(a.seed));
+    let stall = (STALL_NS as u128 * freq as u128 / 1_000_000_000) as u64;
+    qec::prepare_windows(&a, stall);
+    let run = qec::this_run();
     if a.busy {
         qec::LOAD.prepare();
     }
@@ -721,7 +729,7 @@ fn run_wstream(a: WindowArgs) {
 
     let daif = read_sysreg!("DAIF");
     unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
-    let punctuality = qec::produce_rounds(dem, windows, a.n, a.seed, a.warmup, period);
+    let punctuality = qec::produce_rounds(a.n, a.seed, a.warmup, period);
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
     let finished = decoders_finished("wstream", WSTREAM_JOB_ID, a.cores);
     let load = a.busy.then(|| qec::LOAD.stop(core::hint::spin_loop));
@@ -729,31 +737,27 @@ fn run_wstream(a: WindowArgs) {
         return;
     }
 
-    // Left there for `hist latency`, `hist ontime` and `hist`.
-    let mut latency = stats::LATENCY.lock();
-    let mut on_time = stats::ONTIME.lock();
-    let mut decode_time = stats::DECODE.lock();
+    // Left there for `hist`.
+    let mut times = stats::TIMES.lock();
+    qec::collect_times(a.cores, &mut times);
     stats::DECODED.lock().reset(); // an earlier run's
     if a.moves {
-        on_time.reset();
-        let tally = qec::collect_moves(a.cores, &mut latency, &mut decode_time);
+        let tally = qec::collect_moves(a.cores);
         stats::print_with(|w| {
             decoder::moving::Report {
                 name: qec::DEM_NAME,
-                dem,
-                windows,
+                run,
                 n: a.n,
                 seed: a.seed,
                 warmup: a.warmup,
                 period_ns: a.period_ns,
                 period,
-                decoders: a.cores,
                 producer: "core 0",
                 decoder: "core",
                 punctuality,
                 tally,
-                stayed: &latency,
-                moved: &decode_time,
+                stayed: &times.latency,
+                moved: &times.decode,
                 freq,
             }
             .write(w)
@@ -761,34 +765,20 @@ fn run_wstream(a: WindowArgs) {
         println!("ran with interrupts masked on every core");
         return;
     }
-    let mut reaction = stats::REACTION.lock();
-    let tally = qec::collect_windows(
-        a.cores,
-        &mut latency,
-        &mut on_time,
-        &mut decode_time,
-        &mut reaction,
-    );
     stats::print_with(|w| {
         Report {
             name: qec::DEM_NAME,
-            dem,
-            windows,
+            run,
             n: a.n,
             seed: a.seed,
             warmup: a.warmup,
             period_ns: a.period_ns,
             period,
-            decoders: a.cores,
-            qubits: a.qubits,
             producer: "core 0",
             decoder: "core",
             punctuality,
-            tally,
-            latency: &latency,
-            on_time: &on_time,
-            decode_time: &decode_time,
-            reaction: &reaction,
+            tally: qec::collect_windows(a.cores),
+            times: &times,
             freq,
         }
         .write(w)
@@ -901,8 +891,8 @@ fn run_stream(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, period_ns: u
         fails,
         fails * 1_000_000 / n
     );
-    stats::LATENCY.lock().print("latency");
-    stats::DECODE.lock().print("decode");
+    stats::TIMES.lock().latency.print("latency");
+    stats::TIMES.lock().decode.print("decode");
     println!(
         "producer: {} shots more than a period late (latest {} ns), {} waited for a free slot, at most {} in flight",
         rep.late,
@@ -925,7 +915,7 @@ fn run_stream(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, period_ns: u
 }
 
 /// Run a decode batch on core 1 and wait for it (up to 10 minutes: a big
-/// run takes a while). Returns the failure count; times are in stats::DECODE.
+/// run takes a while). Returns the failure count; times are in stats::TIMES.
 fn run_on_core1(code: qec::Code, d: usize, p: u64, n: u64, seed: u64, warmup: u64) -> Option<u64> {
     // decode_args made sure that n and warmup fit in a u32
     let job = Job {

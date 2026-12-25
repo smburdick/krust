@@ -111,10 +111,12 @@ pub struct WindowArgs {
     pub moves: bool,
     /// Keep the next core after the decoders' busy (decoder/src/load.rs).
     pub busy: bool,
+    /// Draw one batch, and stream it over and over (decoder/src/times.rs).
+    pub replay: bool,
 }
 
-/// `<n> <seed> <period_ns> <commit> <buffer> <cores>[x<qubits>] [warmup [count] [busy]]`,
-/// or `move` instead of the last two,
+/// `<n> <seed> <period_ns> <commit> <buffer> <cores>[x<each>|:<qubits>]
+/// [warmup [count] [busy] [replay]]`, or `move` instead of the last three,
 /// with 1..=`max_cores` decoder cores that look after one logical qubit each, or
 /// after `qubits`: `3x2` is three cores with two each. No code, distance or error rate: they are in
 /// the DEM. The rounds need a clock, so the period can't be 0.
@@ -146,16 +148,23 @@ pub fn wstream_args<'a>(
     let warmup = tokens
         .next()
         .map_or(Some(DEFAULT_WARMUP), |w| w.parse().ok())?;
-    let (count, moves, busy) = match [tokens.next(), tokens.next(), tokens.next()] {
-        [None, ..] => (false, false, false),
-        [Some("count"), None, _] => (true, false, false),
-        // from one core to another, with a qubit for each
-        [Some("move"), None, _] if cores > 1 && qubits == cores => (false, true, false),
-        // it takes a core that doesn't decode
-        [Some("busy"), None, _] if cores < max_cores => (false, false, true),
-        [Some("count"), Some("busy"), None] if cores < max_cores => (true, false, true),
-        _ => return None,
-    };
+    let [mut count, mut busy, mut replay, mut moves] = [false; 4];
+    for word in tokens {
+        let flag = match word {
+            "count" => &mut count,
+            "busy" => &mut busy,
+            "replay" => &mut replay,
+            "move" => &mut moves,
+            _ => return None,
+        };
+        if core::mem::replace(flag, true) {
+            return None; // twice
+        }
+    }
+    // It takes a core that doesn't decode.
+    let ok = ok && !(busy && cores == max_cores);
+    // From one core to another, with a qubit for each, and nothing else.
+    let ok = ok && !(moves && (cores == 1 || qubits != cores || count || busy || replay));
     (ok && warmup <= u32::MAX as u64).then_some(WindowArgs {
         n,
         seed,
@@ -168,6 +177,7 @@ pub fn wstream_args<'a>(
         count,
         moves,
         busy,
+        replay,
     })
 }
 
@@ -287,6 +297,7 @@ mod tests {
             count: false,
             moves: false,
             busy: false,
+            replay: false,
         };
         assert_eq!(wstream("1000 7 2000 5 3 2"), Some(args));
         assert_eq!(wstream("1000 7 2000 5 3 2x1"), Some(args));
@@ -386,11 +397,28 @@ mod tests {
                 ..busy
             })
         );
+        let all = WindowArgs {
+            count: true,
+            replay: true,
+            ..busy
+        };
+        for words in [
+            "count busy replay",
+            "replay count busy",
+            "busy replay count",
+        ] {
+            let line = format!("1000 7 2000 5 3 2 10 {words}");
+            assert_eq!(wstream(&line), Some(all), "in any order");
+        }
+        let replay = wstream("1000 7 2000 5 3 3:7 10 replay").unwrap();
+        assert!(replay.replay && !replay.count && !replay.busy && replay.qubits == 7);
         for wrong in [
             "3 10 busy", // no core left for it
             "2 busy",
-            "2 10 busy count",
             "2 10 busy busy",
+            "3 10 replay replay",
+            "2 10 move replay",
+            "2 replay",
             "2 10 move busy",
             "2 10 count move",
             "2 10 count busy 1",

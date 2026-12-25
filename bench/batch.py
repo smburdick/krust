@@ -15,6 +15,9 @@
     # what does it cost to move a logical qubit to another core?
     python3 bench/batch.py run results/pi4/move --dem d5r50.dem --window 5,5 --move
 
+    # the same few thousand shots for an hour: does anything hold up a decoder?
+    python3 bench/batch.py run results/pi4/soak --dem d5r50.dem --window 5,5 --replay 60
+
     # no decoding: does anything ever stop a core? 20 minutes a boot
     python3 bench/batch.py run results/pi4/noise --noise 1200 --boots 3
 
@@ -76,6 +79,7 @@ DRAW = 10e-9  # rough time for the Pi to draw one error mechanism of a DEM, in s
 CLOCK_MHZ = 1500  # --clock changes it
 CORE_MHZ = 500
 WARMUP = 1000
+REPLAY_WARMUP = 100  # of the few thousand shots that a replay goes through again and again
 
 KRUST_CONFIG = f"""enable_uart=1
 dtoverlay=disable-bt
@@ -402,15 +406,34 @@ class Console:
 
 # -- the batch ------------------------------------------------------------
 
+def experiment(dem):
+    """What a DEM file holds: its rounds, detectors and error mechanisms."""
+    with open(dem) as f:
+        lines = f.read().splitlines()
+    detectors = [int(x.split()[1]) for x in lines if x.startswith("D ")]
+    return 1 + max(detectors), len(detectors), sum(x.startswith("M ") for x in lines)
+
+
+def shots(a, period):
+    """How many of each qubit are recorded: with --replay, as many as fit in the time."""
+    if not a.replay:
+        return a.n
+    return max(1, round(a.replay * 60e9 / (experiment(a.dem)[0] * period)))
+
+
+def warmup(a):
+    return REPLAY_WARMUP if a.replay else WARMUP
+
+
 def krust_command(a, period, seed):
     if a.noise:
         return f"noise {a.noise}"
     if a.dem:
         cores = (f"{a.decoders}:{a.all_qubits}" if a.all_qubits else
                  f"{a.decoders}x{a.qubits}" if a.qubits > 1 else a.decoders)
-        return (f"wstream {a.n} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
-                f"{WARMUP}" + (" count" if a.count else "") + (" move" if a.move else "")
-                + (" busy" if a.busy else ""))
+        return (f"wstream {shots(a, period)} {seed} {period} {a.window[0]} {a.window[1]} {cores} "
+                f"{warmup(a)}" + (" count" if a.count else "") + (" move" if a.move else "")
+                + (" busy" if a.busy else "") + (" replay" if a.replay else ""))
     return f"mstream {a.code} {a.d} {a.p} {a.n} {seed} {period} {a.decoders} {WARMUP}"
 
 
@@ -418,15 +441,16 @@ def bench_command(a, period, seed):
     if a.noise:
         return f"$HOME/bench --noise {a.noise} --decoders 3"
     if a.dem:
-        what = (f"--dem $HOME/{os.path.basename(a.dem)} {a.n} {seed} "
+        what = (f"--dem $HOME/{os.path.basename(a.dem)} {shots(a, period)} {seed} "
                 f"--window {a.window[0]} {a.window[1]}")
     else:
         what = f"{a.code} {a.d} {a.p} {a.n} {seed}"
     return (f"$HOME/bench {what} --stream {period} --decoders {a.decoders} "
             + (f"--qubits {a.qubits} " if a.qubits > 1 else "")
             + (f"--all-qubits {a.all_qubits} " if a.all_qubits else "")
-            + f"--warmup {WARMUP} --dump" + (" --count" if a.count else "")
-            + (" --move" if a.move else "") + (" --busy" if a.busy else ""))
+            + f"--warmup {warmup(a)} --dump" + (" --count" if a.count else "")
+            + (" --move" if a.move else "") + (" --busy" if a.busy else "")
+            + (" --replay" if a.replay else ""))
 
 
 def linux_options(a, setup):
@@ -442,11 +466,14 @@ def seconds_for(a, period):
         return a.noise
     if not a.dem:
         return (a.n + WARMUP) * period / 1e9
-    with open(a.dem) as f:
-        lines = f.read().splitlines()
-    rounds = 1 + max(int(x.split()[1]) for x in lines if x.startswith("D "))
-    draws = sum(x.startswith("M ") for x in lines) * (a.all_qubits or a.decoders * a.qubits)
-    return (a.n + WARMUP) * (rounds * period / 1e9 + draws * DRAW * CLOCK_MHZ / a.clock)
+    rounds, detectors, mechanisms = experiment(a.dem)
+    qubits = a.all_qubits or a.decoders * a.qubits
+    draw = mechanisms * qubits * DRAW * CLOCK_MHZ / a.clock  # one shot of each
+    if a.replay:
+        room = 32768 // math.ceil(detectors / 64)  # at most: see Run::batches in rounds.rs
+        warm = min(REPLAY_WARMUP, room // 4)
+        return room * draw + a.replay * 60 * room / (room - warm) * 1.02
+    return (a.n + WARMUP) * (rounds * period / 1e9 + draw)
 
 
 def run_name(a, system, period, boot):
@@ -486,6 +513,8 @@ def save(a, system, period, boot, command, text, extra=()):
     if len(runs) != 1 or set(runs[0]["hists"]) != expected:
         raise Failed(f"{path}.part doesn't hold one complete run")
     r = runs[0]
+    if a.replay and r["stalls"] is None:
+        raise Failed(f"{path}.part: this was no replay")
     if a.count and not r["counts"]:
         raise Failed(f"{system} didn't count anything: see {path}.part")
     if a.dem and r["code"] != os.path.basename(a.dem):
@@ -504,7 +533,8 @@ def save(a, system, period, boot, command, text, extra=()):
     us = {k: v / r["freq"] * 1e6 for k, v in r["summaries"]["latency"].items()}
     say(f"  {period / 1000:g} µs: p50 {us['p50']:.2f}, p99.99 {us['p99.99']:.2f}, "
         f"max {us['max']:.2f} µs, {r['fails']} failures"
-        + (f", {r['waited']:.1%} of windows waited" if a.dem else ""))
+        + (f", {r['waited']:.1%} of windows waited" if a.dem else "")
+        + (f", {plot.stalls_of(r)}" if a.replay else ""))
 
 
 def histograms(a):
@@ -514,7 +544,8 @@ def histograms(a):
     if a.move:
         return ("stayed", "moved")
     if a.dem:
-        return ("latency", "ontime", "decode", *(["reaction"] if a.sched else []))
+        return ("latency", "ontime", "decode", *(["reaction"] if a.sched else []),
+                *(["excess"] if a.replay else []))
     return ("latency", "decoded", "decode")
 
 
@@ -593,7 +624,7 @@ def git_version():
 
 
 # Choices made when building both (decoder/src/options.rs): KRUST_SCHED and so on
-OPTIONS = ("sched", "noisy", "colors", "layout", "layout_seed", "large")
+OPTIONS = ("sched", "stagger", "noisy", "colors", "layout", "layout_seed", "large")
 
 
 def build(dem, **options):
@@ -635,6 +666,8 @@ def prepare(a):
         same["move"] = True
     if a.busy:
         same["busy"] = True
+    if a.replay:
+        same["replay"] = a.replay
     if a.noise:
         same = dict(noise=a.noise)
     if a.clock != CLOCK_MHZ:
@@ -647,8 +680,8 @@ def prepare(a):
             raise Failed(f"{a.dir} holds a batch that ran without core_freq_min={CORE_MHZ}: "
                          "use another directory")
         # left out where they aren't used
-        for k in ("krust_config", "count", "qubits", "all_qubits", "noise", "move", "busy", "clock",
-                  *OPTIONS):
+        for k in ("krust_config", "count", "qubits", "all_qubits", "noise", "move", "busy",
+                  "replay", "clock", *OPTIONS):
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -819,7 +852,9 @@ def summary(a):
                     f"{plot.qubits_of(r)}"
                     if r["window"] else
                     f"{r['code']}, d = {r['d']}, p = {(r['p'] or 0) / 1e4:g}%")
-            key = (f"{what}, {r['n']:,} shots per run", r["period_ns"],
+            long = (f"{r['streamed_s'] / 60:,.4g} minutes per run, the same shots over and over"
+                    if r["stalls"] is not None else f"{r['n']:,} shots per run")
+            key = (f"{what}, {long}", r["period_ns"],
                    system[1] if system else r["label"])
             groups.setdefault(key, []).append(r)
     if not groups:
@@ -854,8 +889,31 @@ def summary(a):
         print("\nWaited: windows whose rounds had all arrived before their decoder was free. Near "
               "100%,\nthe decoder can't keep up, and its latency only measures how long the "
               "run was.")
+    stall_table({k: g for k, g in groups.items() if g[0]["stalls"] is not None}, order)
     count_table({k: [r["counts"] for r in g if r["counts"]] for k, g in groups.items()}, order)
     print()
+
+
+def stall_table(groups, order):
+    """What held up the decoders in a replay, a line per system."""
+    last = None
+    for key in sorted(groups, key=lambda k: (k[0], -k[1], order.get(k[2], 99))):
+        what, period, system = key
+        if what != last:
+            last = what
+            print("\nStalls: when windows took over 0.1 ms longer than the same windows at "
+                  "their best\n")
+            print("| Period | System | Hours | Stalls | Per hour | Longest | Windows held up |")
+            print("| --- " * 7 + "|")
+        runs = groups[key]
+        hours = sum(r["streamed_s"] for r in runs) / 3600
+        stalls = [s for r in runs for s in r["stalls"]]
+        # no more than 1024 of a run are listed
+        more = "over " if any(r["stalls_left_out"] for r in runs) else ""
+        longest = f"{max(s['late_us'] for s in stalls) / 1000:.2f} ms" if stalls else "–"
+        print(f"| {period / 1000:g} µs | {system} | {hours:.2f} | {more}{len(stalls)} | "
+              f"{more}{len(stalls) / hours:.3g} | {longest} | "
+              f"{sum(s['windows'] for s in stalls) + sum(r['stalls_left_out'] for r in runs):,} |")
 
 
 def count_table(groups, order):
@@ -926,6 +984,10 @@ def main():
                    help="with --dem: keep the core that is left over busy meanwhile, with the "
                         "same program on krust and Linux, one that takes the L2 cache and the "
                         "memory away from the decoders as fast as it can")
+    p.add_argument("--replay", type=float, metavar="MINUTES",
+                   help="with --dem, instead of --n: stream the first few thousand shots over "
+                        "and over for so long. Each window comes back thousands of times, so "
+                        "what it takes beyond its best is the system's doing (--metric excess)")
     p.add_argument("--clock", type=int, default=CLOCK_MHZ, metavar="MHZ",
                    choices=range(600, CLOCK_MHZ + 1, 100),
                    help=f"run the cores at 600 to {CLOCK_MHZ} MHz, in steps of 100 (default: "
@@ -935,6 +997,9 @@ def main():
                         "core takes the window due the longest, or the same with urgent shots "
                         "first. All three time urgent shots apart (--metric reaction). pinned is "
                         "also how it works without this")
+    p.add_argument("--stagger", action="store_true",
+                   help="with --dem: build both so that the qubits' windows fall due one after "
+                        "the other, not all at once")
     p.add_argument("--noisy", type=int, choices=range(2, 10), metavar="TIMES",
                    help="with --dem: build both so that qubit 0 has 2 to 9 times the errors")
     p.add_argument("--colors", action="store_true",
@@ -994,8 +1059,19 @@ def main():
             ap.error("--layout and --colors both say where krust's memory should be")
         if a.layout_seed is not None and not (a.layout and 0 < a.layout_seed < 2 ** 64):
             ap.error("--layout-seed goes with --layout, and is a number from 1 up")
-        if (a.sched or a.noisy) and (not a.dem or a.move):
-            ap.error("--sched and --noisy need --dem and --window, and don't go with --move")
+        if (a.sched or a.noisy or a.stagger) and (not a.dem or a.move):
+            ap.error("--sched, --stagger and --noisy need --dem and --window, and don't go with "
+                     "--move")
+        if a.replay is not None:
+            if not a.dem or a.move or a.n or not 0 < a.replay <= 24 * 60:
+                ap.error("--replay takes up to 1440 minutes, needs --dem and --window, and "
+                         "doesn't go with --n or --move")
+            windows = math.ceil((experiment(a.dem)[0] - a.window[1]) / a.window[0])
+            most = max(shots(a, t) for t in a.periods) * max(windows, 1) * (
+                a.all_qubits or a.decoders * a.qubits)
+            if most >= 2 ** 32:
+                ap.error(f"--replay {a.replay:g}: {most:,} windows are more than a run can "
+                         "count (4,294,967,295). More boots do the same")
         if a.busy and (not a.dem or a.move or a.decoders > 2):
             ap.error("--busy needs --dem and --window and a core that is left over, so at most "
                      "2 decoders, and doesn't go with --move")
@@ -1003,7 +1079,7 @@ def main():
             if a.dem or a.count or a.move or not 1 <= a.noise <= 86_400:
                 ap.error("--noise takes 1 to 86400 seconds, and no --dem or --count")
             a.periods = [0]  # one run a boot
-        a.n = a.n or (100_000 if a.dem else 1_000_000)
+        a.n = a.n or (None if a.replay else 100_000 if a.dem else 1_000_000)
     try:
         if a.what == "run":
             run_batch(a)

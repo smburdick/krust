@@ -265,6 +265,12 @@ impl Windows {
         self.n_rounds
     }
 
+    /// Rounds that each window commits, and so the rounds from one to the next (the last
+    /// may come sooner).
+    pub fn commit(&self) -> usize {
+        self.commit
+    }
+
     /// The (global) detectors of round `r`.
     pub fn round(&self, r: usize) -> Range<usize> {
         self.round_start[r] as usize..self.round_start[r + 1] as usize

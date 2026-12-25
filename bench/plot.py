@@ -18,6 +18,8 @@ have more than one histogram each. --metric says which to plot:
     decoded  from when a shot was due until its own decode finished
     ontime   the latency had every round been sent when it was due (windows only)
     latency  from when it was due until its correction was available in order
+    excess   in a replay (`wstream ... replay`, `bench --replay`): how much longer than at
+             its best a window took
 
 In sliding-window runs, each sample is a window, not a shot, and latency counts
 from when the window's last round was due. They have no `decoded`. What sends
@@ -104,6 +106,7 @@ METRICS = {  # histogram label -> how the figure names it
     "latency": "latency",
     "ontime": "latency with every round on time",
     "reaction": "latency of the last window of urgent shots",
+    "excess": "delay beyond the same window's best",
     "stayed": "time for a window of a qubit that stayed on its core",
     "moved": "time for a window of a qubit that changed cores",
 }
@@ -174,7 +177,8 @@ def parse(path):
                 break  # cut short: reported below
             cur = dict(file=path, system=system[1] if system else None, core=None,
                        period_ns=None, decoders=None, qubits=1, logical=None, window=None,
-                       waited=None, hists={}, summaries={}, counts={})
+                       waited=None, hists={}, summaries={}, counts={},
+                       stalls=None, stalls_left_out=0, streamed_s=None)
             counting = False
             starts.append(start)
             if m:
@@ -209,6 +213,15 @@ def parse(path):
             cur["logical"] = cur["decoders"] * cur["qubits"]
             if k := re.search(r", (\d+) logical qubits in all", line):
                 cur["qubits"], cur["logical"] = None, int(k[1])  # not the same for each
+        elif m := re.match(r"stalls: (?:over )?(\d+) of more than \d+ us in (\d+\.\d+) s", line):
+            cur.update(stalls=[], streamed_s=float(m[2]), listed=int(m[1]))
+        elif cur["stalls"] is not None and (m := re.fullmatch(
+                r"  at (\d+\.\d+) s: up to (\d+) us late, (\d+) windows?, over after (\d+) us",
+                line)):
+            cur["stalls"].append(dict(at_s=float(m[1]), late_us=int(m[2]), windows=int(m[3]),
+                                      over_us=int(m[4])))
+        elif m := re.fullmatch(r"  and more, with (\d+) windows", line):
+            cur["stalls_left_out"] = int(m[1])
         elif m := re.match(r"(\w+): \d+ samples", line):
             summary = m[1]
         elif m := re.match(r"\s+(min|p50|p99|p99\.9|p99\.99|max)\s+~?\s*(\d+) ticks", line):
@@ -231,6 +244,8 @@ def parse(path):
     for i, r in enumerate(runs):
         before = text[starts[i - 1] if i else 0:starts[i]]
         after = text[starts[i]:starts[i + 1] if i + 1 < len(runs) else len(text)]
+        if r["stalls"] is not None and len(r["stalls"]) != r.pop("listed"):
+            sys.exit(f"{path}: lines are missing from the list of stalls")
         r["platform"], r["config"] = platform_of(before, after)
         if r["platform"] == "other" and i:  # several runs in one boot
             r["platform"], r["config"] = runs[i - 1]["platform"], runs[i - 1]["config"]
@@ -244,6 +259,15 @@ def qubits_of(run):
     if n == k:
         return f"{k} logical qubit{'s' if k > 1 else ''}"
     return f"{n} logical qubits on {k} core{'s' if k > 1 else ''}"
+
+
+def stalls_of(run):
+    """How often something held up the decoders of a replay, in words."""
+    n, more = len(run["stalls"]), "over " if run["stalls_left_out"] else ""
+    if not n:
+        return f"no stalls in {run['streamed_s'] / 60:.1f} minutes"
+    return (f"{more}{n} stall{'s' if n > 1 else ''} in {run['streamed_s'] / 60:.1f} minutes, "
+            f"the longest {max(s['late_us'] for s in run['stalls']) / 1000:.2f} ms")
 
 
 def select(runs, metric):
