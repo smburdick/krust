@@ -561,6 +561,18 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertAlmostEqual(batch.seconds_for(a, 2000), 3 + 3600 * 1.02 * 1724 / 1624, delta=1)
         self.assertEqual(batch.shots(a, 2000), round(3600e9 / (49 * 2000)))
 
+    def test_the_bench_of_a_stopped_batch_still_runs(self):
+        """Linux doesn't let anybody write to a program while it runs."""
+        self.write("home/bench", "")
+        os.chmod(os.path.join(self.fake, "home/bench"), 0o755)
+        scp = self.read("stubs/scp").replace("cp \"$from\"", """
+case $to in *:bench) echo 'dest open "bench": Failure' >&2; exit 1;; esac
+cp "$from\"""")
+        self.write("stubs/scp", scp)
+        out, error = self.batch("--systems", "tuned", "--boots", "1", "--periods", "1000")
+        self.assertIsNone(error, out)
+        self.assertEqual(self.read("home/bench"), self.read("repo/" + batch.BENCH))
+
     def test_stagger(self):
         args = (*self.small_dem(), "--systems", "krust")
         out, error = self.batch(*args, "--stagger", "--qubits", "2")

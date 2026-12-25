@@ -225,10 +225,13 @@ class Pi:
         return out
 
     def copy(self, local, remote):
-        r = subprocess.run(["scp", "-q", *self.options, local, f"{self.host}:{remote}"],
+        """Copy a file into the home directory there. Under another name first: a program
+        that still runs, from a batch that was stopped, can be replaced but not written to."""
+        r = subprocess.run(["scp", "-q", *self.options, local, f"{self.host}:{remote}.new"],
                            capture_output=True, text=True)
         if r.returncode:
             raise Failed(f"copying {local} failed: {r.stderr.strip()}")
+        self.sh(f"mv -f {remote}.new {remote}")
 
     def write(self, path, text):
         """Write a file as root. The text must not contain a line `EOF`."""
