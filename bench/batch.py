@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run streaming experiments on the Raspberry Pi 4, unattended.
 
+    export KRUST_PI=user@raspberrypi.local               # your Pi; or --host each time
     python3 bench/batch.py check                         # is everything set up?
     python3 bench/batch.py run results/pi4/first         # 1M shots, a boot of each system
     python3 bench/batch.py run results/pi4/first --boots 5     # four more of each
@@ -883,7 +884,8 @@ def main():
         p = sub.add_parser(name, help=text)
         if name == "run":
             p.add_argument("dir", help="results directory")
-        p.add_argument("--host", default="sam@pauli.lan", help="the Pi (default: %(default)s)")
+        p.add_argument("--host", default=os.environ.get("KRUST_PI"), metavar="USER@ADDRESS",
+                       help="the Pi, as ssh takes it (default: KRUST_PI in the environment)")
         p.add_argument("--serial", default=serial, help="serial port (default: the adapter's)")
         p.add_argument("--systems", type=system_list, default=["krust", "stock", "tuned"],
                        help=f"which of {','.join(SYSTEMS)} (default: krust,stock,tuned)")
@@ -941,6 +943,9 @@ def main():
     p.add_argument("dir")
     p.add_argument("--metric", choices=plot.METRICS, default="latency")
     a = ap.parse_args()
+    if a.what in ("run", "check") and not a.host:
+        ap.error("which Pi? Say --host USER@ADDRESS, or once for all: "
+                 "export KRUST_PI=user@raspberrypi.local")
     if a.what == "run":
         if bool(a.dem) != bool(a.window) or (a.window and len(a.window) != 2):
             ap.error("--dem and --window COMMIT,BUFFER go together")

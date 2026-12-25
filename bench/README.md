@@ -59,6 +59,7 @@ in user space, and it powers the VM off when it finishes.
 and Linux, several boots of each in random order, every histogram saved.
 
 ```sh
+export KRUST_PI=user@raspberrypi.local            # your Pi, as ssh takes it; or --host each time
 python3 bench/batch.py check                      # is everything set up?
 python3 bench/batch.py run results/pi4/first      # krust, stock, tuned; 1M shots, a boot each
 python3 bench/batch.py run results/pi4/first --boots 5   # four more of each

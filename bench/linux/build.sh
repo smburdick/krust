@@ -9,7 +9,7 @@
 #
 # Makes <name>.tar.xz in the work directory (default: target/linux-kernels), to
 # copy to the Pi and install there; see README.md next to this file. The source
-# is the release that Pauli's own kernel was built from, so that the comparison
+# is the release that the Pi's own kernel was built from, so that the comparison
 # is between options and not between versions. For another, set TAG.
 #
 # Needs an arm64 or x86-64 Linux machine (macOS can't build Linux; a VM or

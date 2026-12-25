@@ -7,18 +7,19 @@ Two questions need options that Raspberry Pi's kernels are built without:
 | `nohz`    | `bcm2711_defconfig`       | `CONFIG_NO_HZ_FULL`, tracers                |
 | `nohz_rt` | `bcm2711_rt_defconfig`    | the same (their real-time kernel's options) |
 
-The source is the release that Pauli's own kernel (6.18.65) was built from, and
+The source is the release that the Pi's own kernel (6.18.65) was built from, and
 the compiler has the same version (gcc 14.2.0). Both leave out about a thousand
 modules for hardware a bare Pi 4 doesn't have (`fewer_modules.config`): they
 would never be loaded, and take longest to build. That is one more reason for
 the `nohz-off` control below.
 The tracers (osnoise, timerlat, hwlat) do nothing until they're switched on.
 
-`build.sh` builds one, on a Linux machine; it says what it needs. Then:
+`build.sh` builds one, on a Linux machine; it says what it needs. Then, with
+`KRUST_PI` set to your Pi (`user@raspberrypi.local`):
 
 ```sh
-scp target/linux-kernels/nohz.tar.xz sam@pauli.lan:
-ssh -t sam@pauli.lan 'tar xf nohz.tar.xz && sudo nohz/install.sh'
+scp target/linux-kernels/nohz.tar.xz "$KRUST_PI":
+ssh -t "$KRUST_PI" 'tar xf nohz.tar.xz && sudo nohz/install.sh'
 ```
 
 That puts it next to the Pi's own kernel, which stays the default.

@@ -165,6 +165,7 @@ the logs. The Pi's own system stays as it is. What it needs is in
 [bench/README.md](bench/README.md#batches-on-the-raspberry-pi):
 
 ```sh
+export KRUST_PI=user@raspberrypi.local            # your Pi
 python3 bench/batch.py check
 python3 bench/batch.py run results/pi4/d9 --dem d9r35.dem --window 9,9 \
     --periods 3000,1500 --systems krust,nohz --boots 3

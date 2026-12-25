@@ -222,6 +222,9 @@ class Batch(unittest.TestCase):
     def setUp(self):
         self.fake = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.fake, ignore_errors=True)
+        pi = mock.patch.dict(os.environ, KRUST_PI="user@pi.test")
+        pi.start()
+        self.addCleanup(pi.stop)
         self.dir = os.path.join(self.fake, "results")
         for d in ("home", "shm", "stubs", "boot/firmware", "proc/sys/kernel/random",
                   "sys/devices/system/cpu/cpufreq/policy0", "repo/bin",
@@ -721,8 +724,23 @@ esac
         for periods in ("1000", "2000"):
             out, error = self.batch("--systems", "stock", "--boots", "1", "--periods", periods)
             self.assertIsNone(error, out)
-            self.assertNotIn("WARNING: sam@pauli.lan", out)
+            self.assertNotIn("WARNING: user@pi.test", out)
         self.assertEqual(len(self.logs()), 2)
+
+    def test_which_pi(self):
+        """From --host, else from KRUST_PI. Neither has a default."""
+        out, error = self.batch("--systems", "stock", "--boots", "1")
+        self.assertIsNone(error, out)
+        self.assertIn("ready: user@pi.test answers", out)
+        with mock.patch.dict(os.environ):
+            del os.environ["KRUST_PI"]
+            out, error = self.batch("--systems", "stock", "--boots", "1", "--host", "me@other.test")
+            self.assertIsNone(error, out)
+            self.assertIn("ready: me@other.test answers", out)
+            complaint = io.StringIO()
+            with contextlib.redirect_stderr(complaint):
+                self.assertEqual(self.batch("--systems", "stock")[1], "2")
+            self.assertIn("which Pi?", complaint.getvalue())
 
     def test_noise_on_too_few_cores(self):
         self.write("watching", "2")
