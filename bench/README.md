@@ -155,6 +155,19 @@ python3 bench/batch.py summary results/pi4/d7-shared --metric reaction
 decoder cores a quarter of the L2 cache. To build krust alone, `make` takes the same
 choices: `make pi4 DEM=d7r50.dem SCHED=shared NOISY=3 COLORS=1 LARGE=1`.
 
+Two systems a few per cent apart may differ only in where their tables happen to lie in
+memory. Linux gives the bench new pages on every boot, so its boots show how much that
+matters. krust has the same layout each time, unless it's told otherwise:
+
+```sh
+python3 bench/batch.py run results/pi4/d11-shift --systems krust --boots 10 \
+    --dem d11r43.dem --window 11,11 --periods 2600 --layout shift
+```
+
+`shift` moves each table in one piece, as if krust had been built a little differently;
+`scatter` puts every page somewhere else, as Linux does. If the averages of ten boots lie
+further apart than krust and Linux do, the difference between the two says nothing.
+
 A quiet machine flatters the decoders. What if something else runs, too?
 
 ```sh

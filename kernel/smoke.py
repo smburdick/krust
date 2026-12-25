@@ -77,6 +77,7 @@ COMMANDS = {
     "wstream 1000 1 1000 5 5 4": None,  # there is no fourth decoder core
     "wstream 1000 1 1000 5 5 3:2": None,  # nothing for the third core
     "reboot": None,  # comes back to the prompt of the next boot
+    "tables": None,
 }
 TIMEOUT = 120  # seconds per step; QEMU emulates every instruction, so be generous
 
@@ -120,6 +121,50 @@ def run(qemu, cmd):
     qemu.stdin.write(cmd.encode() + b"\r")
     qemu.stdin.flush()
     return read_until_prompt(qemu, cmd)
+
+
+def drawn_colors(kind, seed, table, n):
+    """The colors that a random layout gives the first `n` pages of a table: the same sum
+    as `Colors` in kcore/src/pages.rs, done here once more."""
+    mask = 2 ** 64 - 1
+    x = (seed + (table + 1) * 0x9E3779B97F4A7C15) & mask
+    x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9 & mask
+    x = (x ^ x >> 27) * 0x94D049BB133111EB & mask
+    x = max(x ^ x >> 31, 1)
+    colors = []
+    for _ in range(n):
+        x ^= x << 13 & mask
+        x ^= x >> 7
+        x ^= x << 17 & mask
+        colors.append((x >> 32) % 16)
+    if kind == "shift":
+        return [(colors[0] + i) % 16 for i in range(n)]
+    return colors
+
+
+def table_checks(text):
+    """`tables` prints where every page of the decoder's tables is. Are they where this
+    build should have put them? Yields what is wrong."""
+    text = text.replace("\r", "")
+    if "!" in text:
+        yield f"`tables`: {text.strip()[-200:]}"
+    tables = [(name, int(pages), [int(c, 16) for c in re.sub(r"\s", "", colors)])
+              for name, pages, colors in
+              re.findall(r"^(\w[\w ]*): (\d+) pages, colors\n((?:  [0-9a-f]+\n)+)", text, re.M)]
+    layout = re.search(r"^layout: (\w+) .*, seed (\d+)$", text, re.M)
+    names = ["core 1", "core 2", "core 3"] + (["experiment", "windows"] if layout else [])
+    if [name for name, *_ in tables] != names:
+        yield f"`tables` shows {[name for name, *_ in tables]}, not {names}"
+        return
+    quarters = all(set(c) == set(range(4 * i, 4 * i + 4)) for i, (_, _, c) in enumerate(tables, 1))
+    for number, (name, pages, colors) in enumerate(tables, 1):
+        if len(colors) != pages:
+            yield f"`tables`: {name} has {pages} pages but {len(colors)} colors"
+        elif layout and colors != drawn_colors(layout[1], int(layout[2]), number, pages):
+            yield f"{name} is not where seed {layout[2]} puts it"
+        elif not layout and not quarters and any(
+                b != (a + 1) % 16 for a, b in zip(colors, colors[1:])):
+            yield f"{name} is not in one piece"
 
 
 def shell_checks(outputs):
@@ -171,7 +216,7 @@ def main():
     if "PMM initialized" not in outputs["reboot"]:
         print("smoke: FAIL: `reboot` did not boot again")
         ok = False
-    for problem in shell_checks(outputs):
+    for problem in [*shell_checks(outputs), *table_checks(outputs["tables"])]:
         print(f"smoke: FAIL: {problem}")
         ok = False
     if not re.search(r"read : PA.*\r?\n.*write: fault", outputs["at"]):

@@ -9,8 +9,10 @@ KERNEL_BASE_pi4  = 0x80000
 #            SCHED=shared    who decodes which window: pinned, shared or urgent
 #            NOISY=3         qubit 0 has three times the errors
 #            COLORS=1        a quarter of the L2 cache for each decoder core
+#            LAYOUT=shift    or scatter: put the tables somewhere else on every boot
+#            LAYOUT_SEED=7   ...or always there, to get a layout again
 #            LARGE=1         tables for distances up to 25; needs 512 MB
-OPTIONS = $(foreach o,DEM SCHED NOISY COLORS LARGE,$(if $($(o)),KRUST_$(o)="$($(o))"))
+OPTIONS = $(foreach o,DEM SCHED NOISY COLORS LAYOUT LAYOUT_SEED LARGE,$(if $($(o)),KRUST_$(o)="$($(o))"))
 
 FEATURES_qemu =
 FEATURES_pi4  = --no-default-features --features pi4

@@ -2,7 +2,7 @@
 //! environment, or as arguments to `make`, which hands them on.
 //!
 //! ```sh
-//! make pi4 SCHED=shared NOISY=3 COLORS=1 LARGE=1 DEM=d7r50.dem
+//! make pi4 SCHED=shared NOISY=3 LAYOUT=shift LARGE=1 DEM=d7r50.dem
 //! KRUST_SCHED=shared KRUST_NOISY=3 cargo build -p bench --release
 //! python3 bench/batch.py run DIR --sched shared --noisy 3 ...   # builds both
 //! ```
@@ -51,6 +51,65 @@ pub const NOISY: u32 = match option_env!("KRUST_NOISY") {
 /// (KRUST_COLORS=1). Only krust can do that: Linux doesn't let a program choose where
 /// in memory its pages lie.
 pub const COLORS: bool = on(option_env!("KRUST_COLORS"));
+
+/// Where in memory krust's tables lie (KRUST_LAYOUT): the experiment, its windows, and
+/// each decoder core's working memory. Without it they are where the linker put them,
+/// the same on every boot. That may be a lucky place or an unlucky one, since it
+/// decides which of them get in each other's way in the L2 cache, and then a hundred
+/// boots say no more about it than one. With it, every boot is another place.
+///
+/// Linux gives its programs new pages each time, and so needs nothing like it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Each table stays in one piece, but begins at a random place: what another build
+    /// of krust could have been.
+    Shift,
+    /// Every page of 4 KB is at a random place: what a program gets on Linux.
+    Scatter,
+}
+
+pub const LAYOUT: Option<Layout> = match option_env!("KRUST_LAYOUT") {
+    None => None,
+    Some(name) => match name.as_bytes() {
+        b"" => None,
+        b"shift" => Some(Layout::Shift),
+        b"scatter" => Some(Layout::Scatter),
+        _ => panic!("KRUST_LAYOUT is shift or scatter"),
+    },
+};
+const _: () = assert!(
+    !(COLORS && LAYOUT.is_some()),
+    "KRUST_COLORS and KRUST_LAYOUT both say where the memory should be"
+);
+
+/// The number that the random places come from (KRUST_LAYOUT_SEED). Without one, krust
+/// takes the time since the Pi was turned on, and prints it with every run: to get that
+/// layout again, build with it.
+pub const LAYOUT_SEED: Option<u64> = match option_env!("KRUST_LAYOUT_SEED") {
+    None => None,
+    Some(digits) => number(digits.as_bytes()),
+};
+
+/// A whole number, or None if there is nothing.
+const fn number(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() {
+        return None;
+    }
+    let (mut n, mut i) = (0u64, 0);
+    while i < digits.len() {
+        assert!(digits[i].is_ascii_digit(), "not a whole number");
+        n = match n.checked_mul(10) {
+            Some(tens) => tens,
+            None => panic!("too large a number"),
+        };
+        n = match n.checked_add((digits[i] - b'0') as u64) {
+            Some(n) => n,
+            None => panic!("too large a number"),
+        };
+        i += 1;
+    }
+    Some(n)
+}
 
 /// Every table is eight to ten times as large (KRUST_LARGE=1), for circuit-level noise
 /// up to d = 25 over 74 rounds. krust then needs 512 MB of RAM. Tables further apart
@@ -106,6 +165,18 @@ impl fmt::Display for Chosen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_numbers() {
+        assert_eq!(number(b""), None);
+        assert_eq!(number(b"0"), Some(0));
+        assert_eq!(number(b"0123"), Some(123));
+        assert_eq!(number(b"18446744073709551615"), Some(u64::MAX));
+        for wrong in ["-1", "1 ", "0x10", "1e3", "18446744073709551616"] {
+            let result = std::panic::catch_unwind(|| number(wrong.as_bytes()));
+            assert!(result.is_err(), "{wrong:?}");
+        }
+    }
 
     #[test]
     fn an_option_is_on_unless_it_is_empty_or_zero() {

@@ -1,6 +1,6 @@
 mod arena;
 mod table;
-pub use arena::map_arena;
+pub use arena::{map_arena, map_shared};
 
 use crate::read_sysreg;
 use core::arch::asm;

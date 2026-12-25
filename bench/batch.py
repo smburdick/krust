@@ -593,7 +593,7 @@ def git_version():
 
 
 # Choices made when building both (decoder/src/options.rs): KRUST_SCHED and so on
-OPTIONS = ("sched", "noisy", "colors", "large")
+OPTIONS = ("sched", "noisy", "colors", "layout", "layout_seed", "large")
 
 
 def build(dem, **options):
@@ -940,6 +940,13 @@ def main():
     p.add_argument("--colors", action="store_true",
                    help="build krust so that each decoder core's working memory gets a quarter "
                         "of the L2 cache to itself. Linux has no such thing, and runs as usual")
+    p.add_argument("--layout", choices=["shift", "scatter"],
+                   help="build krust so that its tables are somewhere else in memory on every "
+                        "boot: shift moves each in one piece, scatter every page by itself, as "
+                        "on Linux. Without it all boots have the same layout, and say nothing "
+                        "about how lucky it is. Each log says which `seed` it drew")
+    p.add_argument("--layout-seed", type=int, metavar="SEED",
+                   help="with --layout: always the layout of this seed")
     p.add_argument("--large", action="store_true",
                    help="build both with tables eight times as large, for up to distance 25. That "
                         "can change decode times: compare only batches that all have it")
@@ -983,6 +990,10 @@ def main():
                        or a.decoders < 2):
             ap.error("--move needs --dem and --window and at least 2 decoders, and doesn't go "
                      "with --count or --qubits")
+        if a.layout and a.colors:
+            ap.error("--layout and --colors both say where krust's memory should be")
+        if a.layout_seed is not None and not (a.layout and 0 < a.layout_seed < 2 ** 64):
+            ap.error("--layout-seed goes with --layout, and is a number from 1 up")
         if (a.sched or a.noisy) and (not a.dem or a.move):
             ap.error("--sched and --noisy need --dem and --window, and don't go with --move")
         if a.busy and (not a.dem or a.move or a.decoders > 2):

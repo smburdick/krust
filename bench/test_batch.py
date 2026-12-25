@@ -501,6 +501,20 @@ print(text + "".join(hist_log(h, n, 600) for h in ("latency", "decoded", "decode
         self.assertEqual(seconds(all_qubits=6), seconds(qubits=2))
         self.assertGreater(seconds(all_qubits=7), seconds(qubits=2))
 
+    def test_layout(self):
+        args = (*self.small_dem(), "--systems", "krust")
+        out, error = self.batch(*args, "--layout", "shift")
+        self.assertIsNone(error, out)
+        self.assertEqual(json.loads(self.read("results/batch.json"))["layout"], "shift")
+        self.assertIn("different --layout", self.batch(*args, "--layout", "scatter")[1])
+        self.assertIn("different --layout", self.batch(*args)[1])
+        self.assertIn("different --layout-seed",
+                      self.batch(*args, "--layout", "shift", "--layout-seed", "7")[1])
+        for wrong in (["--layout", "shift", "--colors"], ["--layout-seed", "7"],
+                      ["--layout", "shift", "--layout-seed", "0"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.batch(*args, *wrong)[1], "2", wrong)
+
     def test_qubits_that_do_not_fit(self):
         for wrong in (["--all-qubits", "2"], ["--all-qubits", "13"],
                       ["--all-qubits", "6", "--qubits", "2"]):
@@ -696,9 +710,12 @@ esac
                 mock.patch.dict(os.environ, KRUST_LARGE="1", KRUST_SCHED="urgent"):
             batch.build(None, sched=None, noisy=None, colors=False, large=False)
             batch.build(None, sched="shared", noisy=3, colors=True, large=True)
+            batch.build(None, layout="scatter", layout_seed=7)
         # both programs and the image, the same; and nothing that the shell had set
         self.assertEqual(told[:3], [{"KRUST_DEM": ""}] * 3)
-        self.assertEqual(told[3:], [{"KRUST_DEM": "", "KRUST_SCHED": "shared", "KRUST_NOISY": "3",
+        self.assertEqual(told[6:], [{"KRUST_DEM": "", "KRUST_LAYOUT": "scatter",
+                                     "KRUST_LAYOUT_SEED": "7"}] * 3)
+        self.assertEqual(told[3:6], [{"KRUST_DEM": "", "KRUST_SCHED": "shared", "KRUST_NOISY": "3",
                                      "KRUST_COLORS": "1", "KRUST_LARGE": "1"}] * 3)
 
     def test_sched(self):

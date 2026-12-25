@@ -6,6 +6,9 @@
 //! low bits. The ones above the page offset are the page's color, so pages of
 //! different colors never compete for the same cache sets.
 
+use decoder::options::Layout;
+use decoder::rng::XorShift64;
+
 pub const PAGE_SIZE: u64 = 4096;
 
 /// Tracks up to `WORDS * 64` pages, one bit each (1 = in use).
@@ -83,10 +86,15 @@ impl<const WORDS: usize> PageAllocator<WORDS> {
     /// One page whose color is in `mask` (bit c set = color c allowed), out
     /// of `colors` colors in all.
     pub fn alloc_colored(&mut self, mask: u32, colors: usize) -> Option<u64> {
-        for i in 0..self.pages {
-            if !self.is_set(i) {
+        for word in 0..self.pages.div_ceil(64) {
+            // Thousands of pages are asked for one by one. Don't look at each of those
+            // before it again.
+            if self.bitmap[word] == u64::MAX {
+                continue;
+            }
+            for i in word * 64..(word * 64 + 64).min(self.pages) {
                 let addr = self.base + i as u64 * PAGE_SIZE;
-                if mask & (1 << color_of(addr, colors)) != 0 {
+                if !self.is_set(i) && mask & (1 << color_of(addr, colors)) != 0 {
                     self.free -= 1;
                     self.set(i, true);
                     return Some(addr);
@@ -125,6 +133,51 @@ impl<const WORDS: usize> PageAllocator<WORDS> {
 impl<const WORDS: usize> Default for PageAllocator<WORDS> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The colors for the pages of one table, first to last, in a `Layout` that is new on
+/// every boot. Where a page lies matters only through its color: that decides which
+/// sets of the L2 cache it uses.
+pub struct Colors {
+    layout: Layout,
+    colors: usize,
+    rng: XorShift64,
+    /// `Shift`: the color of the next page.
+    next: usize,
+}
+
+impl Colors {
+    /// For table number `table` of the layout that `seed` stands for, with `colors`
+    /// colors in all. The tables of a layout have nothing to do with each other.
+    pub fn new(layout: Layout, seed: u64, table: usize, colors: usize) -> Self {
+        // Seeds that are close together must not give layouts that are alike: mix the
+        // bits (SplitMix64).
+        let mut x = seed.wrapping_add((table as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut rng = XorShift64::new((x ^ (x >> 31)).max(1));
+        let next = Self::draw(&mut rng, colors);
+        Self {
+            layout,
+            colors,
+            rng,
+            next,
+        }
+    }
+
+    /// The next page's color, as a mask for `alloc_colored`.
+    pub fn next_mask(&mut self) -> u32 {
+        let color = self.next;
+        self.next = match self.layout {
+            Layout::Shift => (color + 1) % self.colors,
+            Layout::Scatter => Self::draw(&mut self.rng, self.colors),
+        };
+        1 << color
+    }
+
+    fn draw(rng: &mut XorShift64, colors: usize) -> usize {
+        ((rng.next_u64() >> 32) as usize) % colors
     }
 }
 
@@ -306,5 +359,107 @@ mod tests {
     #[should_panic(expected = "more pages than the bitmap")]
     fn too_many_pages() {
         pages(16 * 64 + 1);
+    }
+
+    /// Finding a page by skipping full words gives the same one as looking at every
+    /// page, whatever is taken, up to the last page of a word that isn't all there.
+    #[test]
+    fn the_lowest_free_page_of_a_color() {
+        let mut rng = XorShift64::new(5);
+        for n in [1, 63, 64, 65, 200, 640] {
+            let mut a = pages(n);
+            let mut taken = std::collections::BTreeSet::new();
+            loop {
+                let mask = (rng.next_u64() >> 40) as u32 & 0xFFFF;
+                let want = (0..n)
+                    .map(|i| BASE + i * PAGE_SIZE)
+                    .find(|p| !taken.contains(p) && mask & (1 << color_of(*p, 16)) != 0);
+                assert_eq!(a.alloc_colored(mask, 16), want, "{n} pages, mask {mask:#x}");
+                match want {
+                    Some(p) => taken.insert(p),
+                    None if taken.len() as u64 == n => break,
+                    None => continue,
+                };
+                // now and then one comes back, and is the lowest again
+                if rng.next_u64().is_multiple_of(5) {
+                    let p = *taken.iter().nth(taken.len() / 2).unwrap();
+                    a.free(p, 1);
+                    taken.remove(&p);
+                }
+            }
+            assert_eq!(a.stats(), (n as usize, 0));
+        }
+    }
+
+    /// The first `n` colors drawn for a table.
+    fn drawn(layout: Layout, seed: u64, table: usize, n: usize) -> Vec<u32> {
+        let mut c = Colors::new(layout, seed, table, 16);
+        (0..n).map(|_| c.next_mask().trailing_zeros()).collect()
+    }
+
+    /// Shifted: one color after the other, as in memory that is all in one piece, from a
+    /// start that any color can be.
+    #[test]
+    fn a_shifted_table_stays_in_one_piece() {
+        let mut starts = [0; 16];
+        for seed in 0..1_600 {
+            for table in 0..5 {
+                let c = drawn(Layout::Shift, seed, table, 40);
+                assert!(c.windows(2).all(|w| w[1] == (w[0] + 1) % 16), "{c:?}");
+                starts[c[0] as usize] += 1;
+            }
+        }
+        // 500 each if it were quite even
+        assert!(starts.iter().all(|n| (400..600).contains(n)), "{starts:?}");
+    }
+
+    /// Scattered: every color equally often, and no page says anything about the next.
+    #[test]
+    fn a_scattered_table_is_all_over_the_place() {
+        let c = drawn(Layout::Scatter, 7, 0, 64_000);
+        let mut count = [0; 16];
+        let mut step = [0; 16];
+        for w in c.windows(2) {
+            count[w[0] as usize] += 1;
+            step[(w[1] + 16 - w[0]) as usize % 16] += 1;
+        }
+        for n in count.iter().chain(&step) {
+            assert!((3_700..4_300).contains(n), "{count:?} {step:?}");
+        }
+    }
+
+    /// The same seed is the same layout. Another seed, or another table, isn't, not even
+    /// the next number.
+    #[test]
+    fn a_seed_stands_for_a_layout() {
+        for layout in [Layout::Shift, Layout::Scatter] {
+            let of = |seed, table| drawn(layout, seed, table, 20);
+            assert_eq!(of(3, 1), of(3, 1));
+            let same = (0..1_000).filter(|&s| of(s, 0) == of(s + 1, 0)).count();
+            let twins = (0..1_000).filter(|&s| of(s, 0) == of(s, 1)).count();
+            let most = if layout == Layout::Shift { 100 } else { 0 }; // 1 in 16 by chance
+            assert!(same <= most && twins <= most, "{layout:?}: {same}, {twins}");
+            for seed in [0, u64::MAX] {
+                of(seed, 0); // no seed is a bad one
+            }
+        }
+    }
+
+    /// With an allocator: a table gets the colors that were drawn for it, no page twice.
+    #[test]
+    fn a_table_gets_its_colors() {
+        for layout in [Layout::Shift, Layout::Scatter] {
+            let mut a = pages(1_000);
+            let mut seen = std::collections::BTreeSet::new();
+            for table in 0..3 {
+                let want = drawn(layout, 9, table, 200);
+                let mut masks = Colors::new(layout, 9, table, 16);
+                for color in want {
+                    let p = a.alloc_colored(masks.next_mask(), 16).unwrap();
+                    assert_eq!(color_of(p, 16), color as usize);
+                    assert!(seen.insert(p));
+                }
+            }
+        }
     }
 }

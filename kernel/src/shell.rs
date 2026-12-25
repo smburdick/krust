@@ -157,6 +157,7 @@ impl Shell {
                     _ => println!("usage: at <addr>"),
                 }
             }
+            "tables" => qec::print_tables(),
             "overflow" => {
                 // Unbounded on purpose: runs into the guard page to test the
                 // stack overflow report in exception.rs.
@@ -795,6 +796,7 @@ fn run_wstream(a: WindowArgs) {
     if decoder::options::COLORS {
         println!("cache: a quarter of the L2 for each core's working memory");
     }
+    qec::print_layout();
     if let Some(done) = load {
         let who = ["core 2", "core 3"][a.cores - 1];
         stats::print_with(|w| done.write(w, who, freq));

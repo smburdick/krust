@@ -49,24 +49,7 @@ pub extern "C" fn kernel_main() {
     pmm::PMM.init(&layout::layout());
     println!("PMM initialized.");
 
-    let pages = core::mem::size_of::<decoder::sim::Scratch>().div_ceil(4096);
-    // Which of the 16 page colors each decoder core's working memory may have. By
-    // default all of them, so the cores compete for the whole L2, as they do on
-    // Linux. `make COLORS=1` gives each core a quarter of it.
-    let colors = if decoder::options::COLORS {
-        [(1, 0x00F0), (2, 0x0F00), (3, 0xF000)]
-    } else {
-        [(1, 0xFFFF), (2, 0xFFFF), (3, 0xFFFF)]
-    };
-    for (core, colors) in colors {
-        match mmu::map_arena(core, colors, pages) {
-            Some(va) => {
-                qec::use_arena(core, va);
-                println!("arena: core {} at {:#x}, {} pages", core, va, pages);
-            }
-            None => println!("arena: core {} failed (out of colored pages)", core),
-        }
-    }
+    qec::place_tables();
 
     match smp::start_secondaries() {
         Ok(2) => println!("SMP: core 1 online"),

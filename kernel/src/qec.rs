@@ -2,22 +2,27 @@
 //! union-find, checking, timing) is `decoder::sim`, shared with the Linux
 //! bench so both run identical code; krust supplies the clock and memory.
 
+use crate::board::{PAGE_SIZE, RAM_BASE, RAM_SIZE};
+use crate::mmu;
+use crate::pmm::CACHE_COLORS;
 use crate::pmu::Pmu;
 use crate::stats::Histogram;
 use crate::sync::SpinLock;
+use crate::{print, println};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use decoder::counters::Counts;
 use decoder::dem::Dem;
 use decoder::load::Load;
 use decoder::moving::{self, Baton};
-use decoder::options::{Sched, SCHED};
+use decoder::options::{self, Layout, Sched, SCHED};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed, Punctuality, Tally, MAX_FEEDS};
 use decoder::shared;
 use decoder::sim::Scratch;
 use decoder::stream::{self, Channel, ProducerReport};
 use decoder::window::Windows;
+use kcore::pages::Colors;
 
 pub use decoder::sim::Code;
 
@@ -315,7 +320,29 @@ pub const DEM_NAME: &str = env!("KRUST_DEM_NAME");
 
 /// Something that core 0 fills in before a run, and that every decoder core
 /// only reads during one.
-struct Table<T>(UnsafeCell<T>);
+struct Table<T> {
+    /// Where it is unless `moved_to` says otherwise.
+    here: UnsafeCell<T>,
+    /// With KRUST_LAYOUT: its address in memory that was mapped for it at boot. 0: not
+    /// moved.
+    moved_to: AtomicU64,
+}
+
+impl<T> Table<T> {
+    const fn new(empty: T) -> Self {
+        Self {
+            here: UnsafeCell::new(empty),
+            moved_to: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self) -> *mut T {
+        match self.moved_to.load(Ordering::Relaxed) {
+            0 => self.here.get(),
+            address => address as *mut T,
+        }
+    }
+}
 
 // Safety: `load` is the only place that writes, on core 0, between runs, when
 // the decoder cores are idle. They are told about the run afterwards, through
@@ -323,8 +350,8 @@ struct Table<T>(UnsafeCell<T>);
 // Release/Acquire, so they see everything that was written before.
 unsafe impl<T: Sync> Sync for Table<T> {}
 
-static DEM: Table<Dem> = Table(UnsafeCell::new(Dem::new()));
-static WINDOWS: Table<Windows> = Table(UnsafeCell::new(Windows::new()));
+static DEM: Table<Dem> = Table::new(Dem::new());
+static WINDOWS: Table<Windows> = Table::new(Windows::new());
 
 /// Each logical qubit's rounds, and the clock they share.
 static FEEDS: [Feed; MAX_FEEDS] = [const { Feed::new() }; MAX_FEEDS];
@@ -357,6 +384,111 @@ static COUNT: AtomicBool = AtomicBool::new(false);
 static CORES: AtomicUsize = AtomicUsize::new(0);
 static QUBITS: AtomicUsize = AtomicUsize::new(0);
 
+/// The layout that this boot drew (KRUST_LAYOUT), for the shell to print.
+static LAYOUT_SEED: AtomicU64 = AtomicU64::new(0);
+
+/// Give the experiment, its windows and the decoder cores' working memory the places
+/// that KRUST_LAYOUT asks for, or KRUST_COLORS, or neither. Once, at boot, before the
+/// other cores start.
+pub fn place_tables() {
+    let pages = |bytes: usize| bytes.div_ceil(PAGE_SIZE as usize);
+    let scratch = pages(core::mem::size_of::<Scratch>());
+    let layout = options::LAYOUT.map(|layout| {
+        // How long the firmware took is never quite the same.
+        let seed = options::LAYOUT_SEED.unwrap_or_else(crate::timer::now);
+        LAYOUT_SEED.store(seed, Ordering::Relaxed);
+        move |table| Colors::new(layout, seed, table, CACHE_COLORS)
+    });
+    for core in 1..=3 {
+        let place = if let Some(colors) = &layout {
+            let mut colors = colors(core);
+            mmu::map_arena(core, scratch, || colors.next_mask())
+        } else {
+            // Which of the 16 page colors the core's memory may have. By default all
+            // of them, so the cores compete for the whole L2, as they do on Linux.
+            // `make COLORS=1` gives each core a quarter of it.
+            let mask = match options::COLORS {
+                true => 0xF << (4 * core),
+                false => 0xFFFF,
+            };
+            mmu::map_arena(core, scratch, || mask)
+        };
+        match place {
+            Some(va) => {
+                use_arena(core, va);
+                println!("arena: core {} at {:#x}, {} pages", core, va, scratch);
+                let name = ["core 1", "core 2", "core 3"][core - 1];
+                PLACED.lock()[core - 1] = Some((name, va, scratch));
+            }
+            None => println!("arena: core {} failed (out of colored pages)", core),
+        }
+    }
+    let Some(colors) = layout else {
+        return;
+    };
+    for (table, name, moved_to, bytes) in [
+        (0, "experiment", &DEM.moved_to, size_of::<Dem>()),
+        (1, "windows", &WINDOWS.moved_to, size_of::<Windows>()),
+    ] {
+        let mut colors = colors(4 + table);
+        // Zeroed pages are an empty `Dem`, and empty `Windows` (see their `init_at`).
+        match mmu::map_shared(table, pages(bytes), || colors.next_mask()) {
+            Some(va) => {
+                moved_to.store(va, Ordering::Relaxed);
+                PLACED.lock()[3 + table] = Some((name, va, pages(bytes)));
+                println!("{}: at {:#x}, {} pages", name, va, pages(bytes));
+            }
+            None => println!("{}: not moved (out of pages)", name),
+        }
+    }
+    print_layout();
+}
+
+/// What `place_tables` mapped: each table's name, address and pages.
+static PLACED: SpinLock<[Option<(&str, u64, usize)>; 5]> = SpinLock::new([None; 5]);
+
+/// The shell's `tables`: where each of those tables really is, page by page, as the MMU
+/// sees it. A digit for each page, its color in hexadecimal. smoke.py checks them.
+pub fn print_tables() {
+    const WORDS: usize = (RAM_SIZE / PAGE_SIZE) as usize / 64;
+    static SEEN: SpinLock<[u64; WORDS]> = SpinLock::new([0; WORDS]);
+    let mut seen = SEEN.lock();
+    seen.fill(0);
+    for (name, va, pages) in PLACED.lock().iter().flatten() {
+        print!("{}: {} pages, colors", name, pages);
+        for p in 0..*pages {
+            if p % 64 == 0 {
+                print!("\r\n  ");
+            }
+            let va = va + p as u64 * PAGE_SIZE;
+            let Ok(there) = mmu::translate(va, mmu::Access::Write) else {
+                println!("\r\n{:#x} is not mapped!", va);
+                return;
+            };
+            let page = ((there.pa - RAM_BASE) / PAGE_SIZE) as usize;
+            if seen[page / 64] >> (page % 64) & 1 == 1 {
+                println!("\r\n{:#x} is there twice!", there.pa);
+                return;
+            }
+            seen[page / 64] |= 1 << (page % 64);
+            print!("{:x}", crate::pmm::color_of(there.pa));
+        }
+        print!("\r\n");
+    }
+    print_layout();
+}
+
+/// Say which layout this is, if it's a random one: with every run, so that a log has it.
+pub fn print_layout() {
+    let what = match options::LAYOUT {
+        None => return,
+        Some(Layout::Shift) => "shift (each table in one piece, from a random place on)",
+        Some(Layout::Scatter) => "scatter (every page at a random place)",
+    };
+    let seed = LAYOUT_SEED.load(Ordering::Relaxed);
+    println!("layout: {}, seed {}", what, seed);
+}
+
 /// Get the tables ready for a `wstream` run: parse the DEM, the first time, and
 /// cut it into windows. Prints what is wrong if it can't. Core 0 only, with no
 /// run going on.
@@ -364,18 +496,18 @@ pub fn load(commit: usize, buffer: usize) -> Option<(&'static Dem, &'static Wind
     // Safety: see `Table`. The references made here end before the shared ones
     // returned below begin.
     unsafe {
-        let dem = &mut *DEM.0.get();
+        let dem = &mut *DEM.get();
         if dem.n_detectors() == 0 {
             if let Err(e) = dem.parse(DEM_TEXT) {
                 crate::println!("{}: {}", DEM_NAME, e);
                 return None;
             }
         }
-        if let Err(e) = (*WINDOWS.0.get()).build(dem, commit, buffer) {
+        if let Err(e) = (*WINDOWS.get()).build(dem, commit, buffer) {
             crate::println!("windows of {} + {} rounds: {}", commit, buffer, e);
             return None;
         }
-        Some((&*DEM.0.get(), &*WINDOWS.0.get()))
+        Some((&*DEM.get(), &*WINDOWS.get()))
     }
 }
 
@@ -399,7 +531,7 @@ pub fn decode_windows(core: usize) {
         return decode_moving(core);
     }
     // Safety: see `Table`; a run is on.
-    let (dem, windows) = unsafe { (&*DEM.0.get(), &*WINDOWS.0.get()) };
+    let (dem, windows) = unsafe { (&*DEM.get(), &*WINDOWS.get()) };
     let mut latency = WINDOW_LATENCY[core - 1].lock();
     let mut on_time = WINDOW_ONTIME[core - 1].lock();
     let mut decode_time = WINDOW_DECODE[core - 1].lock();
@@ -455,7 +587,7 @@ pub fn decode_windows(core: usize) {
 /// of whichever qubit it gets, and time them.
 fn decode_moving(core: usize) {
     // Safety: see `Table`; a run is on.
-    let (dem, windows) = unsafe { (&*DEM.0.get(), &*WINDOWS.0.get()) };
+    let (dem, windows) = unsafe { (&*DEM.get(), &*WINDOWS.get()) };
     let qubits = QUBITS.load(Ordering::Relaxed);
     let mut stayed = WINDOW_LATENCY[core - 1].lock();
     let mut moved = WINDOW_DECODE[core - 1].lock();
