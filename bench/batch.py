@@ -511,7 +511,9 @@ def histograms(a):
         return ()
     if a.move:
         return ("stayed", "moved")
-    return ("latency", "ontime", "decode") if a.dem else ("latency", "decoded", "decode")
+    if a.dem:
+        return ("latency", "ontime", "decode", *(["reaction"] if a.sched else []))
+    return ("latency", "decoded", "decode")
 
 
 def krust_config(a):
@@ -588,13 +590,19 @@ def git_version():
     return r.stdout.strip() or "unknown"
 
 
-def build(dem, large=False):
+# Choices made when building both (decoder/src/options.rs): KRUST_SCHED and so on
+OPTIONS = ("sched", "noisy", "colors", "large")
+
+
+def build(dem, **options):
+    chosen = {k: "1" if v is True else str(v) for k, v in options.items() if v}
     say("building krust and the bench" + (f", with {dem} in krust" if dem else "")
-        + (" and large tables" if large else ""))
+        + "".join(f", {k.upper()}={v}" for k, v in chosen.items()))
     env = dict(os.environ, KRUST_DEM=os.path.abspath(dem) if dem else "")
-    env.pop("KRUST_LARGE", None)  # the decoder looks only at whether it's there
-    if large:
-        env["KRUST_LARGE"] = "1"
+    for k in OPTIONS:  # not what the shell may have set for something else
+        env.pop(f"KRUST_{k.upper()}", None)
+        if k in chosen:
+            env[f"KRUST_{k.upper()}"] = chosen[k]
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
     for command in (["make", "-s", "BOARD=pi4", "all"],
                     ["aarch64-elf-objcopy", "-O", "binary", "bin/kernel.elf", KRUST],
@@ -627,8 +635,7 @@ def prepare(a):
         same = dict(noise=a.noise)
     if a.clock != CLOCK_MHZ:
         same["clock"] = a.clock
-    if a.large:
-        same["large"] = True
+    same.update({k: getattr(a, k) for k in OPTIONS if getattr(a, k)})
     if os.path.exists(path):
         with open(path) as f:
             before = json.load(f)
@@ -637,7 +644,7 @@ def prepare(a):
                          "use another directory")
         # left out where they aren't used
         for k in ("krust_config", "count", "qubits", "noise", "move", "busy", "clock",
-                  "large"):
+                  *OPTIONS):
             same.setdefault(k, None)
         if changed := [k for k in same if before.get(k) != same[k]]:
             raise Failed(f"{a.dir} holds a batch with a different --{changed[0].replace('_', '-')} "
@@ -652,7 +659,7 @@ def prepare(a):
         return krust, bench
 
     if not a.no_build:
-        build(a.dem, a.large)
+        build(a.dem, **{k: getattr(a, k) for k in OPTIONS})
     git = git_version()
     if git.endswith("-dirty") or git == "unknown":
         say("WARNING: there are uncommitted changes, so these results can't be traced to a "
@@ -919,6 +926,16 @@ def main():
                    choices=range(600, CLOCK_MHZ + 1, 100),
                    help=f"run the cores at 600 to {CLOCK_MHZ} MHz, in steps of 100 (default: "
                         f"{CLOCK_MHZ}). The memory and its bus stay as fast as they are")
+    p.add_argument("--sched", choices=["pinned", "shared", "urgent"],
+                   help="with --dem: build both so that every core has its own qubits, any free "
+                        "core takes the window due the longest, or the same with urgent shots "
+                        "first. All three time urgent shots apart (--metric reaction). pinned is "
+                        "also how it works without this")
+    p.add_argument("--noisy", type=int, choices=range(2, 10), metavar="TIMES",
+                   help="with --dem: build both so that qubit 0 has 2 to 9 times the errors")
+    p.add_argument("--colors", action="store_true",
+                   help="build krust so that each decoder core's working memory gets a quarter "
+                        "of the L2 cache to itself. Linux has no such thing, and runs as usual")
     p.add_argument("--large", action="store_true",
                    help="build both with tables eight times as large, for up to distance 25. That "
                         "can change decode times: compare only batches that all have it")
@@ -956,6 +973,8 @@ def main():
         if a.move and (not a.dem or a.count or a.qubits > 1 or a.decoders < 2):
             ap.error("--move needs --dem and --window and at least 2 decoders, and doesn't go "
                      "with --count or --qubits")
+        if (a.sched or a.noisy) and (not a.dem or a.move):
+            ap.error("--sched and --noisy need --dem and --window, and don't go with --move")
         if a.busy and (not a.dem or a.move or a.decoders > 2):
             ap.error("--busy needs --dem and --window and a core that is left over, so at most "
                      "2 decoders, and doesn't go with --move")

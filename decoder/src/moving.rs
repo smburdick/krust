@@ -18,7 +18,8 @@
 //! * whose turn it is, so that no two cores decode the same window, and none
 //!   starts on one before the one before it is done.
 //!
-//! At distance 5 that is 24 bytes, 8 and 8: all of it on one 64-byte cache line.
+//! At distance 5 that is 24 bytes, 8 and 8: all of it on one 64-byte cache line. (So are
+//! the 16 bytes that `shared` adds, for its bookkeeping.)
 //!
 //! # How it's measured
 //!
@@ -69,6 +70,10 @@ pub struct Baton {
     turn: AtomicU64,
     /// Whether the shot's corrections so far flip the logical (0 or 1).
     flipped: AtomicU64,
+    /// When the qubit's last window was done, and when it would have been (see
+    /// `rounds::OnTime`). Only `shared` keeps them.
+    done: AtomicU64,
+    would_be: AtomicU64,
     /// The syndrome words that the next window shares with the last one, from the
     /// first such word on.
     carried: [AtomicU64; VERTEX_WORDS],
@@ -79,17 +84,44 @@ impl Baton {
         Self {
             turn: AtomicU64::new(0),
             flipped: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            would_be: AtomicU64::new(0),
             carried: [const { AtomicU64::new(0) }; VERTEX_WORDS],
         }
     }
 
     /// Before a run: window 0 is next. No decoder core may be running.
     pub fn reset(&self) {
+        self.set_times((0, 0));
         self.turn.store(0, Ordering::Release);
     }
 
+    /// The window that waits for a core, or None while one decodes it. By the time you
+    /// `claim` it, somebody else may have.
+    pub(crate) fn waiting(&self) -> Option<u64> {
+        let turn = self.turn.load(Ordering::Relaxed);
+        turn.is_multiple_of(2).then_some(turn / 2)
+    }
+
+    /// Whether every window before `end` is done, or some core is on it.
+    pub(crate) fn handed_out(&self, end: u64) -> bool {
+        self.turn.load(Ordering::Relaxed) + 1 >= 2 * end
+    }
+
+    /// For the core that has claimed a window: when the last one was done, and when it
+    /// would have been.
+    pub(crate) fn times(&self) -> (u64, u64) {
+        let load = |t: &AtomicU64| t.load(Ordering::Relaxed);
+        (load(&self.done), load(&self.would_be))
+    }
+
+    pub(crate) fn set_times(&self, (done, would_be): (u64, u64)) {
+        self.done.store(done, Ordering::Relaxed);
+        self.would_be.store(would_be, Ordering::Relaxed);
+    }
+
     /// Take window `w`, if the one before it is done and nobody else has it.
-    fn claim(&self, w: u64) -> bool {
+    pub(crate) fn claim(&self, w: u64) -> bool {
         // Look before trying: a failed exchange would still take the cache line away
         // from the core that is about to write to it.
         self.turn.load(Ordering::Relaxed) == 2 * w
@@ -101,7 +133,7 @@ impl Baton {
 
     /// Having claimed a window: add what the last one left on these detectors to
     /// `syndrome`. Returns whether the corrections so far flip the logical.
-    fn pick_up(&self, detectors: Range<usize>, syndrome: &mut [u64]) -> bool {
+    pub(crate) fn pick_up(&self, detectors: Range<usize>, syndrome: &mut [u64]) -> bool {
         let first = detectors.start / 64;
         for (i, _) in masks(detectors) {
             syndrome[i] ^= self.carried[i - first].load(Ordering::Relaxed);
@@ -112,12 +144,22 @@ impl Baton {
     /// Done with window `w`: move what it left on these detectors out of
     /// `syndrome`, and let another core have the next window.
     fn put_back(&self, w: u64, detectors: Range<usize>, syndrome: &mut [u64], flipped: bool) {
+        self.leave(detectors, syndrome, flipped);
+        self.pass(w);
+    }
+
+    /// The first half of that: move everything back.
+    pub(crate) fn leave(&self, detectors: Range<usize>, syndrome: &mut [u64], flipped: bool) {
         let first = detectors.start / 64;
         for (i, mask) in masks(detectors) {
             self.carried[i - first].store(syndrome[i] & mask, Ordering::Relaxed);
             syndrome[i] &= !mask;
         }
         self.flipped.store(flipped as u64, Ordering::Relaxed);
+    }
+
+    /// The second half: window `w` is done, and another core can have the next one.
+    pub(crate) fn pass(&self, w: u64) {
         self.turn.store(2 * (w + 1), Ordering::Release);
     }
 }
@@ -562,7 +604,7 @@ mod tests {
         assert!(baton.claim(2));
         assert!(!baton.pick_up(128..128, &mut other));
 
-        let used = |detectors: usize| 16 + detectors.div_ceil(64) * 8;
+        let used = |detectors: usize| 32 + detectors.div_ceil(64) * 8;
         assert!(used(5 * 24) <= 64, "one line at distance 5");
         assert_eq!(core::mem::align_of::<Baton>(), 64);
     }

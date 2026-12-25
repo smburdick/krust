@@ -7,6 +7,7 @@ use decoder::dem::{self, Dem, DemError};
 use decoder::hist::Histogram;
 use decoder::moving::{decode_moving, Baton};
 use decoder::rounds::{decode_feeds, produce, Clock, Feed};
+use decoder::shared::decode_shared;
 use decoder::sim::Scratch;
 use decoder::window::{self, Windows};
 use std::alloc::{alloc, handle_alloc_error, Layout};
@@ -98,6 +99,7 @@ fn streamed(
                         latency,
                         on_time,
                         decode,
+                        &mut Histogram::new(),
                         now,
                         std::thread::yield_now,
                         || decoder::counters::Counts::ZERO,
@@ -176,6 +178,55 @@ fn moved(dem: &Dem, w: &Windows, cores: usize, n: u64, period: u64) -> u64 {
     })
 }
 
+/// Logical failures of `qubits` qubits decoded by a pool of `cores` threads.
+fn shared(
+    dem: &Dem,
+    w: &Windows,
+    (cores, qubits): (usize, usize),
+    urgent_first: bool,
+    n: u64,
+    period: u64,
+) -> u64 {
+    let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
+    let batons: Vec<Baton> = (0..qubits).map(|_| Baton::new()).collect();
+    let rounds = Clock::new();
+    rounds.prepare();
+    let now = clock();
+    std::thread::scope(|s| {
+        let decoders: Vec<_> = (0..cores)
+            .map(|core| {
+                let (feeds, batons, rounds) = (&feeds, &batons, &rounds);
+                s.spawn(move || {
+                    let mut hists = [(); 4].map(|()| Histogram::new());
+                    let [latency, on_time, decode, reaction] = &mut hists;
+                    decode_shared(
+                        dem,
+                        w,
+                        feeds,
+                        batons,
+                        core,
+                        cores,
+                        urgent_first,
+                        rounds,
+                        &mut scratch(),
+                        latency,
+                        on_time,
+                        decode,
+                        reaction,
+                        now,
+                        std::thread::yield_now,
+                        || decoder::counters::Counts::ZERO,
+                    )
+                    .fails
+                })
+            })
+            .collect();
+        let s = &mut scratch();
+        produce(dem, w, &feeds, cores, &rounds, n, 1, 10, period, s, now);
+        decoders.into_iter().map(|d| d.join().unwrap()).sum()
+    })
+}
+
 /// Each logical qubit has its shots, and so its number of failures. Neither the
 /// clock, nor how the qubits are shared out, nor moving them may change it.
 #[test]
@@ -211,6 +262,14 @@ fn the_same_failures_however_it_is_run() {
             want,
             "moving between {cores}"
         );
+    }
+    for (cores, qubits, period) in [(1, 3, 1), (2, 6, 1), (3, 6, 1_000), (3, 4, 1)] {
+        let want: u64 = each[..qubits].iter().sum();
+        for urgent_first in [false, true] {
+            let sizes = (cores, qubits);
+            let got = shared(&dem, &w, sizes, urgent_first, n, period);
+            assert_eq!(got, want, "a pool of {cores} for {qubits}");
+        }
     }
 }
 

@@ -93,7 +93,7 @@ to the same: once interrupts are off, nobody adds measurable time to a decode.
 * Boots in QEMU (`virt`, `raspi4b`) and on a Raspberry Pi 4, with a shell on the serial port
 * Identity-mapped MMU with caches, no page both writable and executable, a guard page under
   the boot core's stack, and a page allocator that can color pages by L2 cache set (coloring
-  has been off in every result above: `kernel/src/kernel.rs`)
+  has been off in every result above; `make COLORS=1` turns it on)
 * GICv2 and GICv3, found at boot; a 1 Hz tick on core 0; none on cores 1 to 3, which wait
   for work with interrupts masked
 * The decoder: union-find [Delfosse & Nickerson 2021] for repetition and rotated surface codes,

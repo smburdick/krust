@@ -11,8 +11,10 @@ use decoder::counters::Counts;
 use decoder::dem::Dem;
 use decoder::load::Load;
 use decoder::moving::{self, Baton};
+use decoder::options::{Sched, SCHED};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed, Punctuality, Tally, MAX_FEEDS};
+use decoder::shared;
 use decoder::sim::Scratch;
 use decoder::stream::{self, Channel, ProducerReport};
 use decoder::window::Windows;
@@ -340,10 +342,12 @@ static WINDOW_TALLY: [SpinLock<Tally>; 3] = [const {
         counts: Counts::ZERO,
     })
 }; 3];
-/// For `wstream ... move`: what goes with each qubit from core to core, and what
-/// each core found. Its times are in WINDOW_LATENCY (stayed) and WINDOW_DECODE
-/// (moved).
-static BATONS: [Baton; 3] = [const { Baton::new() }; 3];
+/// Only filled if KRUST_SCHED is set (see decoder/src/options.rs).
+static WINDOW_REACTION: [SpinLock<Histogram>; 3] = [const { SpinLock::new(Histogram::new()) }; 3];
+/// What goes with each qubit from core to core, for KRUST_SCHED=shared or urgent and
+/// for `wstream ... move`. For the latter also what each core found. Its times are in
+/// WINDOW_LATENCY (stayed) and WINDOW_DECODE (moved).
+static BATONS: [Baton; MAX_FEEDS] = [const { Baton::new() }; MAX_FEEDS];
 static MOVE_TALLY: [SpinLock<Option<moving::Tally>>; 3] = [const { SpinLock::new(None) }; 3];
 /// The run's seed if the qubits should change cores, or 0.
 static MOVES: AtomicU64 = AtomicU64::new(0);
@@ -399,26 +403,50 @@ pub fn decode_windows(core: usize) {
     let mut latency = WINDOW_LATENCY[core - 1].lock();
     let mut on_time = WINDOW_ONTIME[core - 1].lock();
     let mut decode_time = WINDOW_DECODE[core - 1].lock();
+    let mut reaction = WINDOW_REACTION[core - 1].lock();
     latency.reset();
     on_time.reset();
     decode_time.reset();
+    reaction.reset();
     let mut pmu = COUNT.load(Ordering::Relaxed).then(Pmu::start);
-    let tally = with_scratch(core, |scratch| {
-        rounds::decode_feeds(
+    let count = || pmu.as_mut().map_or(Counts::ZERO, Pmu::read);
+    let qubits = QUBITS.load(Ordering::Relaxed);
+    let cores = CORES.load(Ordering::Relaxed);
+    let tally = with_scratch(core, |scratch| match SCHED {
+        None | Some(Sched::Pinned) => rounds::decode_feeds(
             dem,
             windows,
-            &FEEDS[..QUBITS.load(Ordering::Relaxed)],
+            &FEEDS[..qubits],
             core - 1,
-            CORES.load(Ordering::Relaxed),
+            cores,
             &CLOCK,
             scratch,
             &mut latency,
             &mut on_time,
             &mut decode_time,
+            &mut reaction,
             crate::timer::now,
             core::hint::spin_loop,
-            || pmu.as_mut().map_or(Counts::ZERO, Pmu::read),
-        )
+            count,
+        ),
+        Some(sched) => shared::decode_shared(
+            dem,
+            windows,
+            &FEEDS[..qubits],
+            &BATONS[..qubits],
+            core - 1,
+            cores,
+            sched == Sched::Urgent,
+            &CLOCK,
+            scratch,
+            &mut latency,
+            &mut on_time,
+            &mut decode_time,
+            &mut reaction,
+            crate::timer::now,
+            core::hint::spin_loop,
+            count,
+        ),
     });
     *WINDOW_TALLY[core - 1].lock() = tally;
 }
@@ -498,15 +526,18 @@ pub fn collect_windows(
     latency: &mut Histogram,
     on_time: &mut Histogram,
     decode_time: &mut Histogram,
+    reaction: &mut Histogram,
 ) -> Tally {
     latency.reset();
     on_time.reset();
     decode_time.reset();
+    reaction.reset();
     let mut tally = Tally::default();
     for c in 0..cores {
         latency.merge(&WINDOW_LATENCY[c].lock());
         on_time.merge(&WINDOW_ONTIME[c].lock());
         decode_time.merge(&WINDOW_DECODE[c].lock());
+        reaction.merge(&WINDOW_REACTION[c].lock());
         tally.add(*WINDOW_TALLY[c].lock());
     }
     tally

@@ -99,6 +99,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::counters::Counts;
 use crate::dem::Dem;
 use crate::hist::Histogram;
+use crate::options::{self, urgent, NOISY, SCHED};
 use crate::rng::XorShift64;
 use crate::sim::{warmup_seed, Scratch, VERTEX_WORDS};
 use crate::window::{decode_window, Windows};
@@ -289,6 +290,8 @@ impl Clock {
             idle();
         }
         Some(Batch {
+            start: self.start.load(Ordering::Relaxed),
+            period: self.period.load(Ordering::Relaxed),
             shots: self.shots.load(Ordering::Relaxed) as usize,
             warm: self.warm.load(Ordering::Relaxed) as usize,
         })
@@ -299,14 +302,27 @@ impl Clock {
         self.ready.0.load(Ordering::Acquire) > r
     }
 
+    /// How long after it was due round `r`, which is out, was sent. 0 if so many have
+    /// gone by since that it's forgotten.
+    pub(crate) fn lateness(&self, r: u64) -> u64 {
+        if self.ready.0.load(Ordering::Acquire) > r + LATE_ROUNDS as u64 {
+            return 0;
+        }
+        self.late[r as usize % LATE_ROUNDS].load(Ordering::Relaxed) as u64
+    }
+
     /// A decoder core is through with the batch.
     pub(crate) fn batch_done(&self) {
         self.finished.0.fetch_add(1, Ordering::Release);
     }
 }
 
-/// What `moving` needs to know about a batch. `decode_feeds` looks it up itself.
+/// What `moving` and `shared` need to know about a batch. `decode_feeds` looks it up
+/// itself.
 pub(crate) struct Batch {
+    /// Counter value at which round 0 is due, and ticks between rounds.
+    pub start: u64,
+    pub period: u64,
     pub shots: usize,
     /// The first so many are for warming up.
     pub warm: usize,
@@ -417,7 +433,8 @@ pub fn produce<F: FnMut() -> u64>(
                 } else {
                     &mut rngs[q]
                 };
-                dem.sample(rng, errors);
+                let times = if q == 0 { NOISY } else { 1 };
+                dem.sample_noisy(times, rng, errors);
                 g.syndrome(errors, syndrome);
                 feed.draw(s, syndrome, g.logical_parity(errors));
             }
@@ -490,7 +507,7 @@ pub fn produce<F: FnMut() -> u64>(
 /// hardware catches up, it sends many rounds at once, and the windows after the
 /// first also wait for each other.
 #[derive(Clone, Copy, Debug, Default)]
-struct OnTime {
+pub(crate) struct OnTime {
     /// When the window before was done, and when it would have been.
     done: u64,
     would_be: u64,
@@ -500,11 +517,22 @@ impl OnTime {
     /// The next window's latency on the second timeline. Its last round was due
     /// at `due` and sent `late` ticks after that, and it was done at `done`.
     /// Never more than its real latency, `done - due`.
-    fn latency(&mut self, due: u64, late: u64, done: u64) -> u64 {
+    pub(crate) fn latency(&mut self, due: u64, late: u64, done: u64) -> u64 {
         let own = done - self.done.max(due + late).min(done);
         self.would_be = self.would_be.max(due) + own;
         self.done = done;
         self.would_be - due
+    }
+
+    /// When the window before was done, on both timelines.
+    pub(crate) fn times(&self) -> (u64, u64) {
+        (self.done, self.would_be)
+    }
+
+    /// The next window also has to wait for another one, which was done at `times`.
+    pub(crate) fn not_before(&mut self, (done, would_be): (u64, u64)) {
+        self.done = self.done.max(done);
+        self.would_be = self.would_be.max(would_be);
     }
 }
 
@@ -560,7 +588,9 @@ impl Shot {
 /// * in `on_time`, what that would have been had the rounds been sent when they
 ///   were due (see `OnTime`);
 /// * in `decode_time`, the part of that spent on `decode_window`, counted from
-///   when the core turned to it.
+///   when the core turned to it;
+/// * in `reaction`, if KRUST_SCHED is set, `on_time` once more for the last window of
+///   every urgent shot (see shared.rs), to compare with the other ways of scheduling.
 ///
 /// It polls, calling `idle` (a spin hint, say) while there's nothing to do.
 /// `count` reads this core's event counters, before and after the recorded part of
@@ -577,6 +607,7 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
     latency: &mut Histogram,
     on_time: &mut Histogram,
     decode_time: &mut Histogram,
+    reaction: &mut Histogram,
     mut now: F,
     mut idle: I,
     mut count: C,
@@ -595,6 +626,7 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
     let n_rounds = windows.n_rounds();
     let mut tally = Tally::default();
     let mut batches = 0;
+    let mut shots_before = 0; // in earlier batches
     loop {
         while clock.batch.0.load(Ordering::Acquire) == batches {
             if clock.stop.load(Ordering::Acquire) {
@@ -654,7 +686,7 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
                 } else {
                     clock.late[last as usize % LATE_ROUNDS].load(Ordering::Relaxed)
                 };
-                for &(t0, t1) in &times[..my_shots.len()] {
+                for (i, &(t0, t1)) in times[..my_shots.len()].iter().enumerate() {
                     let would_be = punctual.latency(due, late as u64, t1);
                     late = 0;
                     if timed {
@@ -663,6 +695,12 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
                         decode_time.record(t1 - t0);
                         tally.windows += 1;
                         tally.waited += waited as u64;
+                        if SCHED.is_some()
+                            && k + 1 == windows.n_windows()
+                            && urgent(core + i * cores, shots_before + s as u64)
+                        {
+                            reaction.record(would_be);
+                        }
                     }
                 }
             }
@@ -672,6 +710,7 @@ pub fn decode_feeds<F: FnMut() -> u64, I: FnMut(), C: FnMut() -> Counts>(
                 }
             }
         }
+        shots_before += shots as u64;
         tally.counts.add_since(before, count());
         clock.finished.0.fetch_add(1, Ordering::Release);
     }
@@ -700,6 +739,8 @@ pub struct Report<'a> {
     pub latency: &'a Histogram,
     pub on_time: &'a Histogram,
     pub decode_time: &'a Histogram,
+    /// Printed only if KRUST_SCHED is set.
+    pub reaction: &'a Histogram,
     /// Counter ticks per second.
     pub freq: u64,
 }
@@ -736,6 +777,7 @@ impl Report<'_> {
             1 => writeln!(w, "a logical qubit each")?,
             k => writeln!(w, "{k} logical qubits each")?,
         }
+        write!(w, "{}", options::Chosen)?;
         writeln!(
             w,
             "logical failures: {} ({} ppm)",
@@ -745,6 +787,9 @@ impl Report<'_> {
         self.latency.report(w, "latency", self.freq)?;
         self.on_time.report(w, "ontime", self.freq)?;
         self.decode_time.report(w, "decode", self.freq)?;
+        if SCHED.is_some() {
+            self.reaction.report(w, "reaction", self.freq)?;
+        }
         writeln!(
             w,
             "producer: {} rounds more than a period late (latest {} ns)",
@@ -765,6 +810,13 @@ impl Report<'_> {
             "ontime: the same, had every round been sent when it was due;"
         )?;
         writeln!(w, "decode: the decoding alone")?;
+        if SCHED.is_some() {
+            writeln!(
+                w,
+                "reaction: ontime, for the last window of one shot in {}, picked at random",
+                options::URGENT_ONE_IN
+            )?;
+        }
         t.counts.report(w, t.windows)
     }
 }
@@ -885,6 +937,7 @@ mod tests {
                             &mut lat,
                             &mut on_time,
                             &mut dec,
+                            &mut Histogram::new(),
                             now,
                             std::thread::yield_now,
                             || {
@@ -1079,6 +1132,7 @@ mod tests {
             &mut lat,
             &mut on_time,
             &mut dec,
+            &mut Histogram::new(),
             || {
                 time.set(time.get() + 1);
                 time.get()
@@ -1210,6 +1264,7 @@ mod tests {
             latency: &h,
             on_time: &h,
             decode_time: &h,
+            reaction: &h,
             freq: 54_000_000,
         }
         .write(&mut s)

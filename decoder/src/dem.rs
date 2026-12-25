@@ -338,10 +338,15 @@ impl Dem {
     /// straight to the next mechanism that fires (geometric skipping), if
     /// the producer ever can't keep up.
     pub fn sample(&self, rng: &mut XorShift64, errors: &mut [u64]) {
+        self.sample_noisy(1, rng, errors);
+    }
+
+    /// The same with every mechanism `times` as likely, though never more than sure.
+    pub fn sample_noisy(&self, times: u32, rng: &mut XorShift64, errors: &mut [u64]) {
         errors[..words(self.n_edges())].fill(0);
         for m in 0..self.n_mechanisms {
             let r = (rng.next_u64() >> 32) as u32;
-            if r < self.threshold[m] {
+            if r < self.threshold[m].saturating_mul(times) {
                 let a = self.start[m] as usize;
                 let b = self.start[m + 1] as usize;
                 let my_edges = &self.mech_edges[a..b]; // this mechanism's edge numbers

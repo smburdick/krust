@@ -269,8 +269,10 @@ if sys.argv[1] == "--dem":
                      cores, each), end="")
     if "--busy" in sys.argv:
         print("load: CPU 0 changed a word")
+    # built with --sched?
+    more = ["reaction"] if os.path.exists("{self.fake}/sched") else []
     print("".join(hist_log(h, 10 * cores * each * n, 600)
-                  for h in ("latency", "ontime", "decode")), end="")
+                  for h in ("latency", "ontime", "decode", *more)), end="")
     sys.exit(0 if os.path.exists(dem) else 1)
 _, _, _, n, seed, _, period = sys.argv[1:8]
 n, seed = int(n), int(seed)
@@ -644,14 +646,39 @@ esac
         self.assertIsNone(self.batch(*args, "--large")[1])
         self.assertTrue(json.loads(self.read("results/batch.json"))["large"])
         self.assertIn("different --large", self.batch(*args)[1])
-        # what the two builds are told; the shell might have it set from before
+
+    def test_what_the_builds_are_told(self):
         told = []
-        with mock.patch.object(batch.subprocess, "run",
-                               lambda command, cwd, env: (told.append(env), mock.Mock(returncode=0))[1]), \
-                mock.patch.dict(os.environ, KRUST_LARGE="1"):
-            batch.build(None)
-            batch.build(None, large=True)
-        self.assertEqual(["KRUST_LARGE" in env for env in told], [False] * 3 + [True] * 3)
+
+        def run(command, cwd, env):
+            told.append({k: v for k, v in env.items() if k.startswith("KRUST_") and k != "KRUST_PI"})
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(batch.subprocess, "run", run), \
+                mock.patch.dict(os.environ, KRUST_LARGE="1", KRUST_SCHED="urgent"):
+            batch.build(None, sched=None, noisy=None, colors=False, large=False)
+            batch.build(None, sched="shared", noisy=3, colors=True, large=True)
+        # both programs and the image, the same; and nothing that the shell had set
+        self.assertEqual(told[:3], [{"KRUST_DEM": ""}] * 3)
+        self.assertEqual(told[3:], [{"KRUST_DEM": "", "KRUST_SCHED": "shared", "KRUST_NOISY": "3",
+                                     "KRUST_COLORS": "1", "KRUST_LARGE": "1"}] * 3)
+
+    def test_sched(self):
+        args = (*self.small_dem(), "--systems", "krust,tuned", "--qubits", "2")
+        self.write("sched", "")
+        out, error = self.batch(*args, "--sched", "shared", "--noisy", "3")
+        self.assertIsNone(error, out)
+        settings = json.loads(self.read("results/batch.json"))
+        self.assertEqual((settings["sched"], settings["noisy"]), ("shared", 3))
+        self.assertNotIn("colors", settings)
+        self.assertIn("hist reaction", self.krust.commands)
+        import plot
+        for log in self.logs():
+            self.assertIn("reaction", plot.parse(os.path.join(self.dir, log))[0]["hists"])
+        self.assertIn("different --sched", self.batch(*args, "--noisy", "3")[1])
+        self.assertIn("different --noisy", self.batch(*args, "--sched", "shared")[1])
+        self.assertIn("different --colors",
+                      self.batch(*args, "--sched", "shared", "--noisy", "3", "--colors")[1])
 
     def test_moves(self):
         dem = os.path.join(self.fake, "small.dem")

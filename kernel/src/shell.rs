@@ -349,15 +349,18 @@ impl Shell {
                 // due-to-correction times. `ontime`, after wstream: the same,
                 // had every round been sent when it was due. `stayed` and
                 // `moved`, after wstream ... move: the two kinds of window.
+                // `reaction`, after wstream, if built with KRUST_SCHED: urgent
+                // shots.
                 let (h, label) = match tokens.next() {
                     None => (&stats::DECODE, "decode"),
                     Some("latency") => (&stats::LATENCY, "latency"),
                     Some("ontime") => (&stats::ONTIME, "ontime"),
+                    Some("reaction") => (&stats::REACTION, "reaction"),
                     Some("decoded") => (&stats::DECODED, "decoded"),
                     Some("stayed") => (&stats::LATENCY, "stayed"),
                     Some("moved") => (&stats::DECODE, "moved"),
                     Some(_) => {
-                        println!("usage: hist [latency|ontime|decoded|stayed|moved]");
+                        println!("usage: hist [latency|ontime|reaction|decoded|stayed|moved]");
                         self.escape();
                         return;
                     }
@@ -757,7 +760,14 @@ fn run_wstream(a: WindowArgs) {
         println!("ran with interrupts masked on every core");
         return;
     }
-    let tally = qec::collect_windows(a.cores, &mut latency, &mut on_time, &mut decode_time);
+    let mut reaction = stats::REACTION.lock();
+    let tally = qec::collect_windows(
+        a.cores,
+        &mut latency,
+        &mut on_time,
+        &mut decode_time,
+        &mut reaction,
+    );
     stats::print_with(|w| {
         Report {
             name: qec::DEM_NAME,
@@ -777,10 +787,14 @@ fn run_wstream(a: WindowArgs) {
             latency: &latency,
             on_time: &on_time,
             decode_time: &decode_time,
+            reaction: &reaction,
             freq,
         }
         .write(w)
     });
+    if decoder::options::COLORS {
+        println!("cache: a quarter of the L2 for each core's working memory");
+    }
     if let Some(done) = load {
         let who = ["core 2", "core 3"][a.cores - 1];
         stats::print_with(|w| done.write(w, who, freq));

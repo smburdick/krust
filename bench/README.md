@@ -131,6 +131,28 @@ Before each window, at random, the qubits stay where they are or change cores, a
 the two kinds of window are timed apart (`decoder/src/moving.rs`; `wstream ... 1000
 move` on krust and `bench --move`).
 
+It costs little, so let them. These build krust and the bench in another way each, and
+so each needs a directory of its own:
+
+```sh
+for s in pinned shared urgent; do
+  python3 bench/batch.py run results/pi4/d7-$s --systems krust,nohz-bare \
+      --dem d7r50.dem --window 7,7 --periods 2000 --decoders 3 --qubits 2 --sched $s
+done
+python3 bench/batch.py summary results/pi4/d7-shared --metric reaction
+```
+
+* `pinned`: every core has its own qubits, as without `--sched`.
+* `shared`: any free core takes the window that has been due the longest
+  (`decoder/src/shared.rs`).
+* `urgent`: the same, but one shot in eight is urgent and goes first, as if a logical
+  gate were waiting for it. All three time the last windows of the same shots apart,
+  as `reaction`.
+
+`--noisy 3` gives qubit 0 three times the errors. `--colors` gives each of krust's
+decoder cores a quarter of the L2 cache. To build krust alone, `make` takes the same
+choices: `make pi4 DEM=d7r50.dem SCHED=shared NOISY=3 COLORS=1 LARGE=1`.
+
 A quiet machine flatters the decoders. What if something else runs, too?
 
 ```sh

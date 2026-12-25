@@ -30,8 +30,10 @@ use decoder::hist::Histogram;
 use decoder::load::Load;
 use decoder::moving::{self, Baton};
 use decoder::noise::{self, Watch};
+use decoder::options::{Sched, SCHED};
 use decoder::pool::{self, Pool, Times};
 use decoder::rounds::{self, Clock, Feed};
+use decoder::shared;
 use decoder::sim::{self, Code, Scratch};
 use decoder::window::{self, Windows};
 use std::sync::Mutex;
@@ -774,6 +776,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
     }
     let qubits = o.decoders * o.qubits;
     let feeds: Vec<Feed> = (0..qubits).map(|_| Feed::new()).collect();
+    let batons: Vec<Baton> = (0..qubits).map(|_| Baton::new()).collect();
     let clock = Clock::new();
     clock.prepare(); // before any decoder starts
 
@@ -798,7 +801,8 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         let decoders: Vec<_> = (0..o.decoders)
             .map(|w| {
                 let (cpu, fifo) = (o.cpu.map(|c| c + 1 + w), o.fifo);
-                let (feeds, clock, ready, count) = (&feeds, &clock, &ready, o.count);
+                let (feeds, batons, clock) = (&feeds, &batons, &clock);
+                let (ready, count) = (&ready, o.count);
                 scope.spawn(move || {
                     let mut notes = settle(cpu, fifo);
                     // Only this thread's events, and only if asked: the timed
@@ -810,35 +814,59 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
                     let mut latency = Box::new(Histogram::new());
                     let mut on_time = Box::new(Histogram::new());
                     let mut decode_time = Box::new(Histogram::new());
+                    let mut reaction = Box::new(Histogram::new());
+                    let read_counters = || match counters.as_ref().map(|c| c.read()) {
+                        Some(Ok(now)) if failed.is_none() => Counts(now),
+                        Some(Err(e)) => {
+                            failed = Some(e.to_string());
+                            Counts::ZERO
+                        }
+                        _ => Counts::ZERO,
+                    };
                     ready.wait();
                     let before = sys::current_cpu();
-                    let tally = rounds::decode_feeds(
-                        dem,
-                        windows,
-                        feeds,
-                        w,
-                        o.decoders,
-                        clock,
-                        scratch,
-                        &mut latency,
-                        &mut on_time,
-                        &mut decode_time,
-                        clock::now,
-                        std::hint::spin_loop,
-                        || match counters.as_ref().map(|c| c.read()) {
-                            Some(Ok(now)) if failed.is_none() => Counts(now),
-                            Some(Err(e)) => {
-                                failed = Some(e.to_string());
-                                Counts::ZERO
-                            }
-                            _ => Counts::ZERO,
-                        },
-                    );
+                    let tally = match SCHED {
+                        None | Some(Sched::Pinned) => rounds::decode_feeds(
+                            dem,
+                            windows,
+                            feeds,
+                            w,
+                            o.decoders,
+                            clock,
+                            scratch,
+                            &mut latency,
+                            &mut on_time,
+                            &mut decode_time,
+                            &mut reaction,
+                            clock::now,
+                            std::hint::spin_loop,
+                            read_counters,
+                        ),
+                        Some(sched) => shared::decode_shared(
+                            dem,
+                            windows,
+                            feeds,
+                            batons,
+                            w,
+                            o.decoders,
+                            sched == Sched::Urgent,
+                            clock,
+                            scratch,
+                            &mut latency,
+                            &mut on_time,
+                            &mut decode_time,
+                            &mut reaction,
+                            clock::now,
+                            std::hint::spin_loop,
+                            read_counters,
+                        ),
+                    };
                     if let Some(e) = failed {
                         notes.push(format!("counting events FAILED ({e})"));
                     }
                     let cpus = (before, sys::current_cpu());
-                    (tally, latency, on_time, decode_time, cpus, notes)
+                    let times = [latency, on_time, decode_time, reaction];
+                    (tally, times, cpus, notes)
                 })
             })
             .collect();
@@ -869,11 +897,13 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         let mut latency = Box::new(Histogram::new());
         let mut on_time = Box::new(Histogram::new());
         let mut decode_time = Box::new(Histogram::new());
-        for (t, l, o, d, ..) in &results {
+        let mut reaction = Box::new(Histogram::new());
+        for (t, [l, o, d, r], ..) in &results {
             tally.add(*t);
             latency.merge(l);
             on_time.merge(o);
             decode_time.merge(d);
+            reaction.merge(r);
         }
         let path = std::path::Path::new(o.dem.as_deref().unwrap_or(""));
         let mut text = String::new();
@@ -895,6 +925,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             latency: &latency,
             on_time: &on_time,
             decode_time: &decode_time,
+            reaction: &reaction,
             freq,
         }
         .write(&mut text)
@@ -911,7 +942,7 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
         // -- where everything ran, and what the OS did meanwhile ----------
         let cpu = |c: Option<usize>| c.map_or("?".to_string(), |c| c.to_string());
         println!("bench: producer on CPU {}", cpu(producer_cpu));
-        for (w, (_, _, _, _, (a, b), notes)) in results.iter().enumerate() {
+        for (w, (_, _, (a, b), notes)) in results.iter().enumerate() {
             println!(
                 "bench: decoder {} on CPU {} (start) / {} (end)",
                 w + 1,
@@ -930,6 +961,9 @@ fn run_windows(o: &Opts, dem: &Dem, windows: &Windows, period_ns: u64, freq: u64
             latency.dump(&mut text, "latency", freq).unwrap();
             on_time.dump(&mut text, "ontime", freq).unwrap();
             decode_time.dump(&mut text, "decode", freq).unwrap();
+            if SCHED.is_some() {
+                reaction.dump(&mut text, "reaction", freq).unwrap();
+            }
             print!("{text}");
         }
     });

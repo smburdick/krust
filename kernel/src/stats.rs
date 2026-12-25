@@ -65,5 +65,7 @@ pub static LATENCY: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // `wstream`: LATENCY as it would have been had every round been sent when it was
 // due.
 pub static ONTIME: SpinLock<Histogram> = SpinLock::new(Histogram::new());
+// `wstream`, if KRUST_SCHED is set: ONTIME for the last window of urgent shots.
+pub static REACTION: SpinLock<Histogram> = SpinLock::new(Histogram::new());
 // `mstream`: from when a syndrome was due to its own decode finishing.
 pub static DECODED: SpinLock<Histogram> = SpinLock::new(Histogram::new());

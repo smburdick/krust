@@ -4,13 +4,21 @@ BOARD ?= qemu
 KERNEL_BASE_qemu = 0x40080000
 KERNEL_BASE_pi4  = 0x80000
 
+# What to build, if not the usual (see decoder/src/options.rs). Each can be left out:
+#   make pi4 DEM=d7r50.dem   the experiment that goes into the image
+#            SCHED=shared    who decodes which window: pinned, shared or urgent
+#            NOISY=3         qubit 0 has three times the errors
+#            COLORS=1        a quarter of the L2 cache for each decoder core
+#            LARGE=1         tables for distances up to 25; needs 512 MB
+OPTIONS = $(foreach o,DEM SCHED NOISY COLORS LARGE,$(if $($(o)),KRUST_$(o)="$($(o))"))
+
 FEATURES_qemu =
 FEATURES_pi4  = --no-default-features --features pi4
 
 all:
 	mkdir -p bin
 	clang --target=aarch64-none-elf -c kernel/src/boot.S -o bin/boot.o
-	KRUST_GIT=$$(git describe --always --dirty) cargo build -p krust --release \
+	KRUST_GIT=$$(git describe --always --dirty) $(OPTIONS) cargo build -p krust --release \
 		--target aarch64-unknown-none-softfloat $(FEATURES_$(BOARD))
 	aarch64-elf-gcc -nostdlib -Wl,--defsym=KERNEL_BASE=$(KERNEL_BASE_$(BOARD)) \
 		-T kernel/src/linker.ld \
@@ -21,7 +29,7 @@ qemu: all
 	qemu-system-aarch64 \
     -machine virt,gic-version=2 \
     -cpu cortex-a57 \
-    -m 128M \
+    -m $(if $(LARGE)$(KRUST_LARGE),512M,128M) \
 	-smp 4 \
     -serial stdio \
     -display none \

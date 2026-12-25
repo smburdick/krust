@@ -7,23 +7,21 @@ pub mod hist;
 pub mod load;
 pub mod moving;
 pub mod noise;
+pub mod options;
 pub mod pool;
 pub mod queue;
 mod repetition;
 pub mod rng;
 pub mod rounds;
+pub mod shared;
 pub mod sim;
 pub mod stream;
 mod surface;
 mod uf;
 pub mod window;
 
+pub use options::LARGE;
 pub use uf::{decode, decode_list, Workspace};
-
-/// Built with KRUST_LARGE=1 in the environment: every table is eight to ten times as large,
-/// for circuit-level noise up to d = 25 over 74 rounds. krust then needs 512 MB of RAM.
-/// Tables further apart can change decode times, so compare runs of one size only.
-pub const LARGE: bool = option_env!("KRUST_LARGE").is_some();
 
 /// A decoding graph: vertices are checks (stabilizers) plus boundary nodes,
 /// edges are data qubits. An error on qubit q flips the two checks at the
